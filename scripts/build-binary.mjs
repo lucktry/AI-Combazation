@@ -8,6 +8,20 @@ const rootDir = process.cwd();
 const distDir = path.join(rootDir, 'dist');
 fs.mkdirSync(distDir, { recursive: true });
 
+function parseOutName(argv) {
+  for (let i = 0; i < argv.length; i += 1) {
+    if (argv[i] === '--out-name' && argv[i + 1]) {
+      return argv[i + 1].trim();
+    }
+    if (argv[i].startsWith('--out-name=')) {
+      return argv[i].slice('--out-name='.length).trim();
+    }
+  }
+  return 'ai-combazation';
+}
+
+const outBaseName = parseOutName(process.argv.slice(2)) || 'ai-combazation';
+
 console.log('[build] 1/5 Embedding web and bridge assets...');
 execFileSync(process.execPath, [path.join(rootDir, 'scripts', 'embed-assets.mjs')], {
   stdio: 'inherit',
@@ -55,7 +69,8 @@ execFileSync(process.execPath, ['--experimental-sea-config', seaConfigPath], {
 
 console.log('[build] 4/5 Creating standalone executable and injecting SEA blob...');
 const isWin = process.platform === 'win32';
-const outExe = path.join(distDir, isWin ? 'ai-combazation.exe' : 'ai-combazation');
+const safeBase = outBaseName.replace(/\.exe$/i, '');
+const outExe = path.join(distDir, isWin ? `${safeBase}.exe` : safeBase);
 fs.copyFileSync(process.execPath, outExe);
 
 if (!isWin) {

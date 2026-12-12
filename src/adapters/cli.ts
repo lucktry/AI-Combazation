@@ -8,7 +8,7 @@ import {
   detectDeepSeekHarness,
   detectNodeExecutable,
 } from '../detector';
-import type { AgentConfig } from '../types';
+import type { AgentConfig, CodexSandboxMode } from '../types';
 import type { AdapterContext } from './api';
 
 function killProcessTree(pid: number | undefined): void {
@@ -182,7 +182,10 @@ async function runDshCli(
   }
 
   const cwd = resolveCliCwd(agent, ctx);
-  const timeoutMs = (agent.config.cliTimeoutSec ?? 900) * 1000 || ctx.timeoutMs;
+  const timeoutMs =
+    ctx.timeoutOverrideMs && ctx.timeoutOverrideMs > 0
+      ? ctx.timeoutOverrideMs
+      : (agent.config.cliTimeoutSec ?? 900) * 1000 || ctx.timeoutMs;
   const useJson = agent.config.cliUseJsonEvents !== false;
   const provider = agent.config.dshProvider?.trim() || detected.defaultProvider || 'deepseek-account';
   const model = agent.config.cliModel?.trim() || detected.defaultModel || 'deepseek-flash';
@@ -223,6 +226,7 @@ async function runDshCli(
   let finalJsonText = '';
   const textChunks: string[] = [];
   let jsonErrorMsg = '';
+  let capturedUsage: { inputTokens?: number; outputTokens?: number; totalTokens?: number } | undefined;
 
   try {
     const res = await spawnAndStream({
@@ -240,6 +244,21 @@ async function runDshCli(
         try {
           const ev = JSON.parse(line) as Record<string, unknown>;
           const evType = String(ev.type || '');
+          if (ev.usage && typeof ev.usage === 'object') {
+            const u = ev.usage as Record<string, unknown>;
+            const inp = Number(u.input_tokens ?? u.prompt_tokens ?? NaN);
+            const outp = Number(u.output_tokens ?? u.completion_tokens ?? NaN);
+            const tot = Number(
+              u.total_tokens ?? (Number.isFinite(inp) && Number.isFinite(outp) ? inp + outp : NaN)
+            );
+            if (Number.isFinite(inp) || Number.isFinite(outp) || Number.isFinite(tot)) {
+              capturedUsage = {
+                inputTokens: Number.isFinite(inp) ? inp : undefined,
+                outputTokens: Number.isFinite(outp) ? outp : undefined,
+                totalTokens: Number.isFinite(tot) ? tot : undefined,
+              };
+            }
+          }
           if (evType === 'session' && typeof ev.sessionId === 'string') {
             capturedSessionId = ev.sessionId;
             ctx.onLog?.('event', `[dsh] session=${ev.sessionId}`);
@@ -299,6 +318,7 @@ async function runDshCli(
         authSource,
         billingSource,
         sessionId: capturedSessionId,
+        usage: capturedUsage,
         exitCode: res.code,
       },
     };
@@ -328,10 +348,15 @@ async function runCodexCli(
   }
 
   const cwd = resolveCliCwd(agent, ctx);
-  const timeoutMs = (agent.config.cliTimeoutSec ?? 900) * 1000 || ctx.timeoutMs;
+  const timeoutMs =
+    ctx.timeoutOverrideMs && ctx.timeoutOverrideMs > 0
+      ? ctx.timeoutOverrideMs
+      : (agent.config.cliTimeoutSec ?? 900) * 1000 || ctx.timeoutMs;
   const useJson = agent.config.cliUseJsonEvents !== false;
-  const sandbox =
-    agent.config.codexSandbox || (ctx.stepType === 'audit' ? 'read-only' : 'workspace-write');
+  const forceReadOnly = ctx.forceReadOnly === true || ctx.stepId === 'readonly-review';
+  const sandbox: CodexSandboxMode = forceReadOnly
+    ? 'read-only'
+    : agent.config.codexSandbox || (ctx.stepType === 'audit' ? 'read-only' : 'workspace-write');
   const model = agent.config.cliModel?.trim() || detected.defaultModel || '';
   const sessionId =
     agent.config.cliReuseSession && ctx.sessionId?.trim()
@@ -364,6 +389,7 @@ async function runCodexCli(
   let capturedSessionId = sessionId;
   let lastAgentMsg = '';
   let jsonErrorMsg = '';
+  let capturedUsage: { inputTokens?: number; outputTokens?: number; totalTokens?: number } | undefined;
 
   try {
     const res = await spawnAndStream({
@@ -381,6 +407,22 @@ async function runCodexCli(
         try {
           const ev = JSON.parse(line) as Record<string, unknown>;
           const evType = String(ev.type || '');
+          if (evType === 'turn.completed' && ev.usage && typeof ev.usage === 'object') {
+            const u = ev.usage as Record<string, unknown>;
+            const inp = Number(u.input_tokens ?? NaN);
+            const outp = Number(u.output_tokens ?? NaN);
+            const tot =
+              Number.isFinite(inp) && Number.isFinite(outp)
+                ? inp + outp
+                : Number(u.total_tokens ?? NaN);
+            if (Number.isFinite(inp) || Number.isFinite(outp) || Number.isFinite(tot)) {
+              capturedUsage = {
+                inputTokens: Number.isFinite(inp) ? inp : undefined,
+                outputTokens: Number.isFinite(outp) ? outp : undefined,
+                totalTokens: Number.isFinite(tot) ? tot : undefined,
+              };
+            }
+          }
           if (evType === 'thread.started' && typeof ev.thread_id === 'string') {
             capturedSessionId = ev.thread_id;
             ctx.onLog?.('event', `[codex] thread_id=${ev.thread_id}`);
@@ -444,6 +486,7 @@ async function runCodexCli(
         authSource: detected.authMethod || 'ChatGPT 登录授权',
         billingSource: detected.billingSource || 'ChatGPT 订阅额度',
         sessionId: capturedSessionId,
+        usage: capturedUsage,
         exitCode: res.code,
       },
     };
@@ -478,7 +521,10 @@ async function runGenericCli(
   }
 
   const cwd = ctx.workspaceDir?.trim() || agent.config.cliCwd?.trim() || process.cwd();
-  const timeoutMs = (agent.config.cliTimeoutSec ?? 180) * 1000 || ctx.timeoutMs;
+  const timeoutMs =
+    ctx.timeoutOverrideMs && ctx.timeoutOverrideMs > 0
+      ? ctx.timeoutOverrideMs
+      : (agent.config.cliTimeoutSec ?? 180) * 1000 || ctx.timeoutMs;
 
   ctx.onLog?.('info', `[cli] 启动: ${command} ${args.join(' ')} (cwd=${cwd})`);
 

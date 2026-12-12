@@ -5,9 +5,11 @@ export interface AdapterContext {
   stepId: string;
   fromAgentId: string;
   timeoutMs: number;
+  timeoutOverrideMs?: number;
   signal: AbortSignal;
   workspaceDir?: string;
   stepType?: 'work' | 'audit' | 'notify';
+  forceReadOnly?: boolean;
   sessionId?: string;
   onLog?: (stream: 'stdout' | 'stderr' | 'event' | 'info', text: string) => void;
 }

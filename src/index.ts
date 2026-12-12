@@ -111,7 +111,7 @@ function openBrowserUrl(url: string): void {
 }
 
 function printHelp(): void {
-  console.log(`AI Combazation v1.0.0 - Multi-Agent Communication & Orchestration Hub
+  console.log(`AI Combazation v2.0.0-p0 - Multi-Agent Communication & Orchestration Hub
 
 Usage:
   ai-combazation [options]
@@ -134,7 +134,7 @@ async function main(): Promise<void> {
   const args = parseArgs(process.argv.slice(2));
 
   if (args.version) {
-    console.log('1.0.0');
+    console.log('2.0.0-p0');
     return;
   }
   if (args.help) {
@@ -161,7 +161,7 @@ async function main(): Promise<void> {
 
   console.log('');
   console.log('  ============================================================');
-  console.log('   AI Combazation Hub v1.0.0 已启动');
+  console.log('   AI Combazation Hub v2.0.0-p0 已启动');
   console.log(`   Web 仪表盘:    ${server.url}`);
   console.log(`   Browser Bridge: ${server.url.replace(/^http/, 'ws')}/ws/bridge`);
   console.log(`   MCP Streamable: ${server.url}/mcp`);

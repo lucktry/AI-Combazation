@@ -8,7 +8,9 @@ import { WebSocket } from 'ws';
 
 const rootDir = process.cwd();
 const bundlePath = path.join(rootDir, 'dist', 'bundle.cjs');
-const exeName = process.platform === 'win32' ? 'ai-combazation.exe' : 'ai-combazation';
+const exeV1Name = process.platform === 'win32' ? 'ai-combazation.exe' : 'ai-combazation';
+const exeV1Path = path.join(rootDir, 'dist', exeV1Name);
+const exeName = process.platform === 'win32' ? 'ai-combazation-v2.exe' : 'ai-combazation-v2';
 const exePath = path.join(rootDir, 'dist', exeName);
 
 function makeTempDir(prefix) {
@@ -69,6 +71,62 @@ async function runTests() {
   const tempDataDir = makeTempDir('combazation-test-');
   console.log(`[test] Using temp dataDir: ${tempDataDir}`);
 
+  // Seed a historical V1 failed Minesweeper record matching real run_3a26ed1c3318.json
+  const seededRunsDir = path.join(tempDataDir, 'runs');
+  fs.mkdirSync(seededRunsDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(seededRunsDir, 'run_3a26ed1c3318.json'),
+    JSON.stringify(
+      {
+        id: 'run_3a26ed1c3318',
+        pipelineId: 'dev-audit-loop',
+        pipelineName: '开发 → 审计自动返工闭环',
+        initiatorAgentId: 'human',
+        input: '制作一个扫雷网页版',
+        contextText: '',
+        status: 'failed',
+        currentStepId: 'implement',
+        round: 1,
+        maxRounds: 3,
+        messages: [
+          {
+            id: 'msg_init_1',
+            runId: 'run_3a26ed1c3318',
+            stepId: 'init',
+            round: 1,
+            fromAgentId: 'human',
+            toAgentId: 'hub',
+            role: 'user',
+            content: '制作一个扫雷网页版',
+            timestamp: '2026-12-12T16:38:13.739Z',
+          },
+          {
+            id: 'msg_disp_1',
+            runId: 'run_3a26ed1c3318',
+            stepId: 'implement',
+            round: 1,
+            fromAgentId: 'human',
+            toAgentId: 'deepseek-fish',
+            role: 'system',
+            content: '【来自 human 的开发任务（第 1/3 轮）】\n\n## 原始需求\n制作一个扫雷网页版',
+            metadata: { kind: 'dispatch', stepName: '开发实现 / 返工修复', adapter: 'cli' },
+            timestamp: '2026-12-12T16:38:13.746Z',
+          },
+        ],
+        logs: [],
+        roundSnapshots: [],
+        sessions: {},
+        finalOutput: '',
+        createdAt: '2026-12-12T16:38:13.735Z',
+        updatedAt: '2026-12-12T16:43:14.076Z',
+        error: 'CLI command "node.exe" timed out after 300s',
+      },
+      null,
+      2
+    ),
+    'utf8'
+  );
+
   const hubProc = spawn(
     process.execPath,
     [bundlePath, '--port', '0', '--data-dir', tempDataDir, '--no-open'],
@@ -89,7 +147,37 @@ async function runTests() {
       const stateRes = await apiJson(baseUrl, '/api/state');
       assert.equal(stateRes.status, 200);
       assert.equal(stateRes.data.agents.length, 3, 'Should seed 3 default agents');
-      assert.equal(stateRes.data.pipelines.length, 3, 'Should seed 3 default pipelines');
+      assert.equal(stateRes.data.pipelines.length, 4, 'Should seed 4 default pipelines including code-review-only');
+      assert.ok(
+        stateRes.data.pipelines.some((p) => p.id === 'code-review-only'),
+        'Should include built-in code-review-only pipeline'
+      );
+
+      // Verify strict 6-state status: detected auth alone must NOT be marked verified
+      const codexStatus = stateRes.data.statuses.find((s) => s.agentId === 'gpt-astra');
+      assert.ok(codexStatus, 'Codex status must exist');
+      assert.equal(
+        codexStatus.state,
+        'auth_detected',
+        `Detected Codex auth without live test must be auth_detected, got ${codexStatus.state}`
+      );
+      assert.equal(codexStatus.stateLabel, '已检测到登录信息');
+      assert.equal(codexStatus.online, false);
+
+      // Verify historical failed Minesweeper run diagnosis enrichment
+      const histRunRes = await apiJson(baseUrl, '/api/runs/run_3a26ed1c3318');
+      assert.equal(histRunRes.status, 200);
+      const histRun = histRunRes.data.run;
+      assert.equal(histRun.title, '制作一个扫雷网页版');
+      assert.equal(histRun.errorInfo?.category, 'timeout');
+      assert.ok(
+        histRun.errorInfo?.title.includes('DeepSeek 执行超时，已等待 5 分钟'),
+        `Unexpected timeout diagnosis title: ${histRun.errorInfo?.title}`
+      );
+      assert.equal(histRun.errorInfo?.failedStageLabel, 'AI 开发（第 1 / 3 轮）');
+      assert.equal(histRun.errorInfo?.elapsedText, '5 分 00 秒');
+      assert.ok(histRun.errorInfo?.recoveryActions?.length >= 6);
+      console.log('[test] PASS: Historical run_3a26ed1c3318 Chinese timeout diagnosis & strict 6-state status');
 
       const clientsRes = await apiJson(baseUrl, '/api/clients');
       assert.equal(clientsRes.status, 200);
@@ -129,6 +217,12 @@ async function runTests() {
       });
       assert.equal(testRes.status, 200);
       assert.ok(testRes.data.reply.includes('CLI_OK:HELLO_WORLD'));
+
+      // After live test succeeds, agent status transitions to 'verified'
+      const afterTestAgents = await apiJson(baseUrl, '/api/agents');
+      const workerStatus = afterTestAgents.data.statuses.find((s) => s.agentId === 'cli-worker');
+      assert.equal(workerStatus?.state, 'verified');
+      assert.equal(workerStatus?.stateLabel, '连接验证通过');
 
       // Non-zero exit test
       await apiJson(baseUrl, '/api/agents', {
@@ -287,8 +381,13 @@ async function runTests() {
       });
       assert.equal(takeoverRes.status, 200);
       assert.equal(takeoverRes.data.run.status, 'completed');
+      assert.equal(takeoverRes.data.run.forceApproved, true);
 
-      console.log('[test] PASS: Audit format retry, review_failed state, and human takeover');
+      const exportMdRes = await fetch(`${baseUrl}/api/runs/${rfRun.id}/export`);
+      const exportMd = await exportMdRes.text();
+      assert.ok(exportMd.includes('人工强制放行'), 'Force-approved markdown export must clearly mark override');
+
+      console.log('[test] PASS: Audit format retry, review_failed state, and force-approve disclosure');
     }
 
     // 4. folder_bridge + web_bridge REJECT Round 1 -> Rework -> APPROVE Round 2
@@ -420,12 +519,126 @@ async function runTests() {
       assert.equal(lines.length, 2);
       console.log('[test] PASS: MCP Streamable HTTP & --mcp-stdio');
     }
+
+    // 5b. V2 P0 Features: Projects CRUD, PATCH Run Meta, Read-Only Code Review, Retry, Safe Web Preview
+    {
+      const demoProjDir = path.join(tempDataDir, 'demo-web-project');
+      const createProj = await apiJson(baseUrl, '/api/projects', {
+        method: 'POST',
+        body: JSON.stringify({
+          name: '扫雷演示项目',
+          path: demoProjDir,
+          description: 'V2 P0 集成测试项目',
+          createDir: true,
+        }),
+      });
+      assert.equal(createProj.status, 200);
+      assert.ok(fs.existsSync(demoProjDir), 'createDir=true should create directory');
+      fs.writeFileSync(path.join(demoProjDir, 'index.html'), '<!doctype html><h1>Minesweeper Demo</h1>', 'utf8');
+      fs.writeFileSync(path.join(demoProjDir, 'app.js'), 'export function check() { return true; }\n', 'utf8');
+      fs.writeFileSync(path.join(demoProjDir, 'blocked.exe'), 'MZ_FAKE', 'utf8');
+
+      // Pin project and verify list
+      const pinProj = await apiJson(baseUrl, `/api/projects/${createProj.data.project.id}`, {
+        method: 'PUT',
+        body: JSON.stringify({ pinned: true }),
+      });
+      assert.equal(pinProj.status, 200);
+      assert.equal(pinProj.data.project.pinned, true);
+
+      // Run metadata PATCH (rename/pin/archive)
+      const patchRun = await apiJson(baseUrl, '/api/runs/run_3a26ed1c3318', {
+        method: 'PATCH',
+        body: JSON.stringify({ title: '扫雷网页版（历史超时）', pinned: true }),
+      });
+      assert.equal(patchRun.status, 200);
+      assert.equal(patchRun.data.run.title, '扫雷网页版（历史超时）');
+      assert.equal(patchRun.data.run.pinned, true);
+
+      // P0 Read-Only Code Review pipeline with mock reviewer
+      await apiJson(baseUrl, '/api/agents', {
+        method: 'POST',
+        body: JSON.stringify({
+          id: 'mock-reviewer',
+          name: 'Mock ReadOnly Reviewer',
+          role: '代码审计员',
+          adapter: 'cli',
+          systemPrompt: '',
+          config: {
+            cliPreset: 'generic',
+            cliCommand: process.execPath,
+            cliArgs: [
+              '-e',
+              `console.log("## 总体评估\\n发现两处问题。\\n\\n## 问题清单\\n- [高危] app.js:1 缺少输入校验\\n  修复建议：补充参数类型检查\\n- [建议] index.html:1 建议补充 viewport 元标签\\n  修复建议：添加 meta viewport");`,
+            ],
+            cliInputMode: 'stdin',
+          },
+        }),
+      });
+      const beforeMtime = fs.statSync(path.join(demoProjDir, 'app.js')).mtimeMs;
+      const reviewStart = await apiJson(baseUrl, '/api/runs', {
+        method: 'POST',
+        body: JSON.stringify({
+          pipelineId: 'code-review-only',
+          collabMode: 'code_review',
+          reviewScope: 'project',
+          input: '检查项目代码安全性与规范',
+          workspaceDir: demoProjDir,
+          roleAssignments: { reviewer: 'mock-reviewer' },
+        }),
+      });
+      assert.equal(reviewStart.status, 201);
+      const reviewRun = await waitForRunEnd(baseUrl, reviewStart.data.run.id);
+      assert.equal(reviewRun.status, 'completed');
+      assert.equal(reviewRun.collabMode, 'code_review');
+      assert.ok(
+        Array.isArray(reviewRun.delivery?.reviewIssues) && reviewRun.delivery.reviewIssues.length >= 2,
+        `Expected >= 2 parsed review issues, got: ${JSON.stringify(reviewRun.delivery?.reviewIssues)}`
+      );
+      assert.equal(fs.statSync(path.join(demoProjDir, 'app.js')).mtimeMs, beforeMtime, 'Read-only review must not modify files');
+
+      // Workspace endpoint & Safe Local Static Preview + Traversal/Binary Blocking
+      const wsInfo = await apiJson(baseUrl, `/api/runs/${reviewRun.id}/workspace`);
+      assert.equal(wsInfo.status, 200);
+      assert.equal(wsInfo.data.exists, true);
+      assert.equal(wsInfo.data.previewEntry, 'index.html');
+
+      const previewOk = await fetch(`${baseUrl}/preview/${reviewRun.id}/index.html`);
+      assert.equal(previewOk.status, 200);
+      const previewHtml = await previewOk.text();
+      assert.ok(previewHtml.includes('Minesweeper Demo'));
+
+      const previewBlockedExe = await fetch(`${baseUrl}/preview/${reviewRun.id}/blocked.exe`);
+      assert.equal(previewBlockedExe.status, 403, 'Preview must block .exe files');
+
+      const previewTraversal = await fetch(`${baseUrl}/preview/${reviewRun.id}/..%2f..%2fpackage.json`);
+      assert.equal(previewTraversal.status, 403, 'Preview must block path traversal');
+
+      // Retry failed historical run with overrideAgentId
+      const retryRes = await apiJson(baseUrl, '/api/runs/run_3a26ed1c3318/retry', {
+        method: 'POST',
+        body: JSON.stringify({
+          mode: 'extend_timeout',
+          timeoutSec: 900,
+          overrideAgentId: 'cli-worker',
+          workspaceDir: demoProjDir,
+        }),
+      });
+      assert.equal(retryRes.status, 201);
+      assert.equal(retryRes.data.run.sourceRunId, 'run_3a26ed1c3318');
+      await apiJson(baseUrl, `/api/runs/${retryRes.data.run.id}/abort`, { method: 'POST', body: '{}' });
+
+      console.log('[test] PASS: Projects CRUD, Run PATCH, Read-Only Code Review, Retry, and Safe Web Preview');
+    }
   } finally {
     hubProc.kill();
   }
 
-  // 6. Standalone built binary (.exe) smoke test
-  assert.ok(fs.existsSync(exePath), `Built executable missing at ${exePath}`);
+  // 6. Standalone built V2 binary (.exe) smoke test & V1 preservation check
+  assert.ok(fs.existsSync(exePath), `Built V2 executable missing at ${exePath}`);
+  if (fs.existsSync(exeV1Path)) {
+    assert.ok(fs.statSync(exeV1Path).size > 10 * 1024 * 1024, 'V1 executable must remain intact');
+  }
   const exeDataDir = makeTempDir('combazation-exe-test-');
   const exeProc = spawn(
     exePath,
@@ -440,7 +653,12 @@ async function runTests() {
     const htmlRes = await fetch(`${exeBaseUrl}/`);
     assert.equal(htmlRes.status, 200);
     const html = await htmlRes.text();
-    assert.ok(html.includes('本机客户端自动检测'));
+    assert.ok(html.includes('多 AI 协作工作台'), 'V2 HTML shell should be served');
+
+    const appJsRes = await fetch(`${exeBaseUrl}/app.js`);
+    assert.equal(appJsRes.status, 200);
+    const appJs = await appJsRes.text();
+    assert.ok(appJs.includes('今天想让 AI 团队完成什么？'), 'V2 home workbench copy should be embedded');
 
     const stateRes = await fetch(`${exeBaseUrl}/api/state`);
     const stateJson = await stateRes.json();
@@ -452,7 +670,7 @@ async function runTests() {
     assert.equal(astra.config.cliPreset, 'codex');
     assert.equal(astra.config.codexSandbox, 'read-only');
 
-    console.log(`[test] PASS: Standalone binary (${exeName}) auto-seeds native DSH + Codex CLI and serves updated UI`);
+    console.log(`[test] PASS: Standalone V2 binary (${exeName}) auto-seeds native DSH + Codex CLI and serves V2 UI`);
   } finally {
     exeProc.kill();
     try {

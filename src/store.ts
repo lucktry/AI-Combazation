@@ -1,12 +1,14 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { classifyRunError, generateConciseTitle, inferCollabMode } from './diagnostics';
 import type {
   AgentConfig,
   AppConfig,
   AppSettings,
   DetectedClientInfo,
   PipelineConfig,
+  ProjectRecord,
   RunRecord,
 } from './types';
 
@@ -240,6 +242,45 @@ export function createDefaultPipelines(): PipelineConfig[] {
         },
       ],
     },
+    {
+      id: 'code-review-only',
+      name: '只读代码审查',
+      description:
+        '在严格只读沙箱中检查项目代码、指定文件或 Git 未提交变更，按严重程度输出问题清单与修改建议，绝不修改任何项目文件。',
+      steps: [
+        {
+          id: 'readonly-review',
+          name: '只读代码审查',
+          agentId: 'gpt-astra',
+          stepType: 'work',
+          promptTemplate: [
+            '【严格只读代码审查任务】',
+            '注意：本次为严格只读审查模式，严禁修改、创建或删除工作目录中的任何文件。',
+            '',
+            '## 审查目标与关注点',
+            '{{input}}',
+            '',
+            '{{#if review_scope}}## 审查范围',
+            '{{review_scope}}',
+            '{{/if}}',
+            '{{#if context}}## 代码与变更上下文',
+            '{{context}}',
+            '{{/if}}',
+            '{{#if changed_files}}## 未提交变更文件',
+            '{{changed_files}}',
+            '{{/if}}',
+            '{{#if git_diff}}## Git 未提交变更 Diff',
+            '{{git_diff}}',
+            '{{/if}}',
+            '',
+            '请输出结构化的中文代码审查报告，严格包含以下部分：',
+            '1. **总体评估**：简要说明当前代码质量与主要风险。',
+            '2. **问题清单**：每条问题以 `- [高危]`、`- [中危]` 或 `- [建议]` 开头，注明 `文件路径:行号`、问题描述及 `修复建议：...`。',
+            '3. **后续建议**：按优先级给出修复顺序建议。',
+          ].join('\n'),
+        },
+      ],
+    },
   ];
 }
 
@@ -248,6 +289,11 @@ export function createDefaultSettings(): AppSettings {
     clipboardWatcherEnabled: true,
     defaultWorkspaceDir: '',
     defaultTimeoutSec: 900,
+    theme: 'system',
+    uiMode: 'simple',
+    rightPanelWidth: 380,
+    leftSidebarCollapsed: false,
+    lastCollabMode: 'auto_dev_audit',
   };
 }
 
@@ -292,11 +338,23 @@ export class Store {
             Array.isArray(parsed.pipelines) && parsed.pipelines.length > 0
               ? parsed.pipelines
               : createDefaultPipelines(),
+          projects: Array.isArray(parsed.projects) ? parsed.projects : [],
           settings: {
             ...createDefaultSettings(),
             ...(parsed.settings ?? {}),
           },
         };
+
+        // Ensure new built-in code-review-only pipeline is available without touching user pipelines
+        const hasCodeReview = seeded.pipelines.some((p) => p.id === 'code-review-only');
+        let configDirty = false;
+        if (!hasCodeReview) {
+          const builtInReview = createDefaultPipelines().find((p) => p.id === 'code-review-only');
+          if (builtInReview) {
+            seeded.pipelines.push(builtInReview);
+            configDirty = true;
+          }
+        }
 
         // Migrate v1 clipboard_relay default configs to detected native CLI
         if (rawVersion < 2) {
@@ -334,6 +392,10 @@ export class Store {
           }
 
           seeded.version = 2;
+          configDirty = true;
+        }
+
+        if (configDirty) {
           atomicWriteJson(this.configPath, seeded);
         }
 
@@ -347,6 +409,7 @@ export class Store {
       version: 2,
       agents: createDefaultAgents(this.dataDir, detectedClients),
       pipelines: createDefaultPipelines(),
+      projects: [],
       settings: createDefaultSettings(),
     };
     atomicWriteJson(this.configPath, initial);
@@ -455,21 +518,117 @@ export class Store {
     return false;
   }
 
+  private enrichRun(run: RunRecord): RunRecord {
+    const copy = structuredClone(run);
+    copy.logs = Array.isArray(copy.logs) ? copy.logs : [];
+    copy.roundSnapshots = Array.isArray(copy.roundSnapshots) ? copy.roundSnapshots : [];
+    copy.sessions = copy.sessions && typeof copy.sessions === 'object' ? copy.sessions : {};
+    if (!copy.title || !copy.title.trim()) {
+      copy.title = generateConciseTitle(copy.input, copy.pipelineName);
+    }
+    if (!copy.collabMode) {
+      copy.collabMode = inferCollabMode(copy.pipelineId);
+    }
+    copy.errorInfo = classifyRunError(copy, this.config.agents);
+    return copy;
+  }
+
+  listProjects(): ProjectRecord[] {
+    const list = Array.isArray(this.config.projects) ? this.config.projects : [];
+    return structuredClone(list).sort((a, b) => {
+      if (Boolean(b.pinned) !== Boolean(a.pinned)) return b.pinned ? 1 : -1;
+      return (b.lastUsedAt || b.createdAt).localeCompare(a.lastUsedAt || a.createdAt);
+    });
+  }
+
+  getProject(id: string): ProjectRecord | undefined {
+    const list = Array.isArray(this.config.projects) ? this.config.projects : [];
+    const found = list.find((p) => p.id === id);
+    return found ? structuredClone(found) : undefined;
+  }
+
+  upsertProject(project: ProjectRecord): ProjectRecord {
+    if (!Array.isArray(this.config.projects)) {
+      this.config.projects = [];
+    }
+    const copy = structuredClone(project);
+    const idx = this.config.projects.findIndex((p) => p.id === copy.id);
+    if (idx >= 0) {
+      this.config.projects[idx] = copy;
+    } else {
+      this.config.projects.push(copy);
+    }
+    this.saveConfig();
+    return structuredClone(copy);
+  }
+
+  deleteProject(id: string): boolean {
+    if (!Array.isArray(this.config.projects)) return false;
+    const prevLen = this.config.projects.length;
+    this.config.projects = this.config.projects.filter((p) => p.id !== id);
+    if (this.config.projects.length !== prevLen) {
+      this.saveConfig();
+      return true;
+    }
+    return false;
+  }
+
+  touchProjectByPath(dirPath: string): ProjectRecord | undefined {
+    if (!dirPath || !Array.isArray(this.config.projects)) return undefined;
+    const norm = path.resolve(dirPath).toLowerCase();
+    const found = this.config.projects.find((p) => path.resolve(p.path).toLowerCase() === norm);
+    if (!found) return undefined;
+    found.lastUsedAt = new Date().toISOString();
+    this.saveConfig();
+    return structuredClone(found);
+  }
+
   saveRun(run: RunRecord): void {
     const copy = structuredClone(run);
+    if (!copy.title || !copy.title.trim()) {
+      copy.title = generateConciseTitle(copy.input, copy.pipelineName);
+    }
+    if (!copy.collabMode) {
+      copy.collabMode = inferCollabMode(copy.pipelineId);
+    }
+    copy.errorInfo = classifyRunError(copy, this.config.agents);
     this.runsCache.set(copy.id, copy);
     atomicWriteJson(path.join(this.runsDir, `${copy.id}.json`), copy);
   }
 
-  getRun(id: string): RunRecord | undefined {
+  updateRunMeta(
+    id: string,
+    patch: { title?: string; pinned?: boolean; archived?: boolean }
+  ): RunRecord | undefined {
     const found = this.runsCache.get(id);
-    return found ? structuredClone(found) : undefined;
+    if (!found) return undefined;
+    const updated = structuredClone(found);
+    if (typeof patch.title === 'string' && patch.title.trim()) {
+      updated.title = patch.title.trim().slice(0, 80);
+    }
+    if (typeof patch.pinned === 'boolean') {
+      updated.pinned = patch.pinned;
+    }
+    if (typeof patch.archived === 'boolean') {
+      updated.archived = patch.archived;
+    }
+    updated.updatedAt = new Date().toISOString();
+    this.saveRun(updated);
+    return this.getRun(id);
   }
 
-  listRuns(limit = 30): RunRecord[] {
+  getRun(id: string): RunRecord | undefined {
+    const found = this.runsCache.get(id);
+    return found ? this.enrichRun(found) : undefined;
+  }
+
+  listRuns(limit = 50): RunRecord[] {
     return Array.from(this.runsCache.values())
-      .sort((a, b) => (b.updatedAt || b.createdAt).localeCompare(a.updatedAt || a.createdAt))
+      .sort((a, b) => {
+        if (Boolean(b.pinned) !== Boolean(a.pinned)) return b.pinned ? 1 : -1;
+        return (b.updatedAt || b.createdAt).localeCompare(a.updatedAt || a.createdAt);
+      })
       .slice(0, limit)
-      .map((r) => structuredClone(r));
+      .map((r) => this.enrichRun(r));
   }
 }

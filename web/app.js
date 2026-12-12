@@ -1,950 +1,2437 @@
-(() => {
+/* ==========================================================================
+   AI Combazation V2.0 (Phase P0) — Production Frontend Application
+   100% wired to local Hub REST & WebSocket APIs. Zero fake statuses/progress.
+   ========================================================================== */
+
+(function () {
   'use strict';
 
-  const ADAPTER_LABELS = {
-    mcp: 'MCP 接口',
-    web_bridge: '浏览器桥接',
-    clipboard_relay: '剪贴板中继',
-    folder_bridge: '文件夹桥接',
-    cli: '原生 CLI',
-    api: 'REST API',
-    desktop_ui: '桌面模拟(备用)',
+  // ------------------------------------------------------------------------
+  // 1. Unified Lucide SVG Icon Library (Zero Emojis)
+  // ------------------------------------------------------------------------
+  const ICONS = {
+    zap: '<path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z"/>',
+    plus: '<path d="M5 12h14"/><path d="M12 5v14"/>',
+    panelLeft: '<rect width="18" height="18" x="3" y="3" rx="2"/><path d="M9 3v18"/>',
+    panelRight: '<rect width="18" height="18" x="3" y="3" rx="2"/><path d="M15 3v18"/>',
+    layout: '<rect width="7" height="9" x="3" y="3" rx="1"/><rect width="7" height="5" x="14" y="3" rx="1"/><rect width="7" height="9" x="14" y="12" rx="1"/><rect width="7" height="5" x="3" y="16" rx="1"/>',
+    folder: '<path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/>',
+    folderOpen: '<path d="m6 14 1.5-2.9A2 2 0 0 1 9.24 10H20a2 2 0 0 1 1.94 2.5l-1.54 6a2 2 0 0 1-1.95 1.5H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H18a2 2 0 0 1 2 2v2"/>',
+    users: '<path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/>',
+    workflow: '<circle cx="6" cy="6" r="3"/><circle cx="18" cy="6" r="3"/><circle cx="12" cy="18" r="3"/><path d="M8.5 7.5 10.5 15"/><path d="M15.5 7.5 13.5 15"/>',
+    history: '<path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l4 2"/>',
+    package: '<path d="m7.5 4.27 9 5.15"/><path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"/><path d="m3.3 7 8.7 5 8.7-5"/><path d="M12 22V12"/>',
+    settings: '<path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/>',
+    search: '<circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/>',
+    chevronLeft: '<path d="m15 18-6-6 6-6"/>',
+    chevronRight: '<path d="m9 18 6-6-6-6"/>',
+    menu: '<line x1="4" x2="20" y1="12" y2="12"/><line x1="4" x2="20" y1="6" y2="6"/><line x1="4" x2="20" y1="18" y2="18"/>',
+    play: '<polygon points="6 3 20 12 6 21 6 3"/>',
+    pause: '<rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/>',
+    square: '<rect width="14" height="14" x="5" y="5" rx="2"/>',
+    paperclip: '<path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48"/>',
+    sliders: '<path d="M20 7h-9"/><path d="M14 17H5"/><circle cx="17" cy="17" r="3"/><circle cx="7" cy="7" r="3"/>',
+    alertCircle: '<circle cx="12" cy="12" r="10"/><line x1="12" x2="12" y1="8" y2="12"/><line x1="12" x2="12.01" y1="16" y2="16"/>',
+    alertTriangle: '<path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/><path d="M12 9v4"/><path d="M12 17h.01"/>',
+    checkCircle: '<path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><path d="m9 11 3 3L22 4"/>',
+    shield: '<path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/>',
+    clock: '<circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/>',
+    refresh: '<path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/>',
+    terminal: '<polyline points="4 17 10 11 4 5"/><line x1="12" x2="20" y1="19" y2="19"/>',
+    fileCode: '<path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/><path d="m10 13-2 2 2 2"/><path d="m14 17 2-2-2-2"/>',
+    fileText: '<path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/><path d="M10 9H8"/><path d="M16 13H8"/><path d="M16 17H8"/>',
+    download: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" x2="12" y1="15" y2="3"/>',
+    externalLink: '<path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/>',
+    sun: '<circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/>',
+    moon: '<path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/>',
+    monitor: '<rect width="20" height="14" x="2" y="3" rx="2"/><line x1="8" x2="16" y1="21" y2="21"/><line x1="12" x2="12" y1="17" y2="21"/>',
+    tablet: '<rect width="16" height="20" x="4" y="2" rx="2" ry="2"/><line x1="12" x2="12.01" y1="18" y2="18"/>',
+    smartphone: '<rect width="14" height="20" x="5" y="2" rx="2" ry="2"/><path d="M12 18h.01"/>',
+    edit: '<path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/>',
+    pin: '<line x1="12" x2="12" y1="17" y2="22"/><path d="M5 17h14v-1.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V6h1a2 2 0 0 0 0-4H8a2 2 0 0 0 0 4h1v4.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24Z"/>',
+    archive: '<rect width="20" height="5" x="2" y="3" rx="1"/><path d="M4 8v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8"/><path d="M10 12h4"/>',
+    trash: '<path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/>',
+    send: '<path d="m22 2-7 20-4-9-9-4Z"/><path d="M22 2 11 13"/>',
+    copy: '<rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/>',
+    eye: '<path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/>',
+    x: '<path d="M18 6 6 18"/><path d="m6 6 12 12"/>',
+    gitCompare: '<circle cx="18" cy="18" r="3"/><circle cx="6" cy="6" r="3"/><path d="M13 6h3a2 2 0 0 1 2 2v7"/><path d="M11 18H8a2 2 0 0 1-2-2V9"/>',
+    wrench: '<path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/>',
   };
 
+  function icon(name, sizeClass = '') {
+    const body = ICONS[name] || ICONS.zap;
+    return `<svg class="svg-icon ${sizeClass}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${body}</svg>`;
+  }
+
+  function escapeHtml(str) {
+    return String(str ?? '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  function jsArg(val) {
+    return escapeHtml(JSON.stringify(val));
+  }
+
+  function formatRelativeTime(iso) {
+    if (!iso) return '—';
+    const ms = Date.parse(iso);
+    if (!Number.isFinite(ms)) return '—';
+    const diff = Date.now() - ms;
+    if (diff < 60_000) return '刚刚';
+    if (diff < 3600_000) return `${Math.floor(diff / 60_000)} 分钟前`;
+    if (diff < 86400_000) return `${Math.floor(diff / 3600_000)} 小时前`;
+    return new Date(ms).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' });
+  }
+
+  function formatDuration(ms) {
+    const safe = Number.isFinite(ms) && ms > 0 ? ms : 0;
+    const sec = Math.round(safe / 1000);
+    if (sec < 60) return `${sec} 秒`;
+    if (sec < 3600) {
+      const m = Math.floor(sec / 60);
+      const s = sec % 60;
+      return `${m} 分 ${String(s).padStart(2, '0')} 秒`;
+    }
+    const h = Math.floor(sec / 3600);
+    const m = Math.floor((sec % 3600) / 60);
+    return `${h} 小时 ${m} 分`;
+  }
+
+  function agentMonogram(agent) {
+    if (!agent) return 'AI';
+    if (agent.id === 'gemini-hydrogen') return 'G4';
+    if (agent.id === 'deepseek-fish') return 'DS';
+    if (agent.id === 'gpt-astra') return 'CX';
+    const raw = (agent.avatar || agent.name || 'AI').replace(/[^\w\u4e00-\u9fa5]/g, '');
+    return (raw.slice(0, 2) || 'AI').toUpperCase();
+  }
+
+  // ------------------------------------------------------------------------
+  // 2. Application State & Persistence
+  // ------------------------------------------------------------------------
+  const LS = {
+    theme: 'combazation.theme',
+    uiMode: 'combazation.uiMode',
+    sidebarCollapsed: 'combazation.sidebarCollapsed',
+    rightWidth: 'combazation.rightWidth',
+    activeProjectPath: 'combazation.activeProjectPath',
+    activeProjectName: 'combazation.activeProjectName',
+    lastCollabMode: 'combazation.lastCollabMode',
+    lastRoles: 'combazation.lastRoles',
+    lastRoute: 'combazation.lastRoute',
+  };
+
+  function readStorage(key, fallback) {
+    try {
+      const v = localStorage.getItem(key);
+      return v !== null ? v : fallback;
+    } catch {
+      return fallback;
+    }
+  }
+
+  function writeStorage(key, val) {
+    try {
+      if (val === undefined || val === null) localStorage.removeItem(key);
+      else localStorage.setItem(key, String(val));
+    } catch {
+      // ignore storage quota errors
+    }
+  }
+
   const state = {
+    connected: false,
     agents: [],
     statuses: [],
     detectedClients: [],
     pipelines: [],
-    settings: {},
-    pendingTasks: [],
+    projects: [],
     runs: [],
-    clipboardCandidate: null,
+    pendingTasks: [],
+    settings: {
+      clipboardWatcherEnabled: true,
+      defaultWorkspaceDir: '',
+      defaultTimeoutSec: 900,
+      theme: 'system',
+      uiMode: 'simple',
+      rightPanelWidth: 380,
+      leftSidebarCollapsed: false,
+    },
     serverInfo: null,
-    selectedRunId: null,
-    selectedPipelineId: 'dev-audit-loop',
+
+    // UI State
+    route: { page: 'home', id: null },
+    themePref: readStorage(LS.theme, 'system'),
+    uiMode: readStorage(LS.uiMode, 'simple'),
+    sidebarCollapsed: readStorage(LS.sidebarCollapsed, 'false') === 'true',
+    mobileSidebarOpen: false,
+    inspectorOpen: false, // Folded by default per confirmed V2.0 spec!
+    inspectorWidth: Math.min(640, Math.max(300, Number(readStorage(LS.rightWidth, '380')) || 380)),
+    inspectorTab: 'progress',
+    resumeBannerDismissed: false,
+    sidebarQuery: '',
+    historyFilter: 'all',
+    historyQuery: '',
+    runRoundFilter: 'all',
+    previewViewport: 'desktop',
+    testingAgents: new Set(),
+    workspaceCache: new Map(), // runId -> workspace API response
+
+    // Home Composer Drafts (never clobbered by background WS events)
+    draft: {
+      prompt: '',
+      workspaceMode: readStorage(LS.activeProjectPath, '') ? 'selected' : 'auto',
+      workspacePath: readStorage(LS.activeProjectPath, ''),
+      projectName: readStorage(LS.activeProjectName, '自动独立工作区'),
+      collabMode: readStorage(LS.lastCollabMode, 'auto_dev_audit'),
+      reviewScope: 'project',
+      reviewFilesText: '',
+      contextFiles: [],
+      showFilesInput: false,
+      showAdvanced: false,
+      testCommand: '',
+      maxRounds: 3,
+      timeoutMin: 15,
+      includeGitDiff: true,
+      roles: (() => {
+        try {
+          return JSON.parse(readStorage(LS.lastRoles, '{}')) || {};
+        } catch {
+          return {};
+        }
+      })(),
+      chatInput: '',
+    },
   };
 
-  const $ = (id) => document.getElementById(id);
-
-  function escapeHtml(str) {
-    return String(str)
-      .replaceAll('&', '&amp;')
-      .replaceAll('<', '&lt;')
-      .replaceAll('>', '&gt;')
-      .replaceAll('"', '&quot;')
-      .replaceAll("'", '&#39;');
-  }
-
-  function renderSafeMarkdown(text) {
-    const escaped = escapeHtml(text || '');
-    const codeBlocks = [];
-    const withPlaceholders = escaped.replace(/```([a-zA-Z0-9_-]*)\n([\s\S]*?)```/g, (_m, lang, code) => {
-      const idx = codeBlocks.length;
-      codeBlocks.push(
-        `<pre><div style="font-size:10px;color:#94a3b8;margin-bottom:4px;">${lang || 'code'}</div><code>${code}</code></pre>`
-      );
-      return `@@CODEBLOCK_${idx}@@`;
-    });
-
-    let html = withPlaceholders
-      .replace(/`([^`\n]+)`/g, '<code>$1</code>')
-      .replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>')
-      .replace(/^### (.+)$/gm, '<h4 style="margin:6px 0;">$1</h4>')
-      .replace(/^## (.+)$/gm, '<h3 style="margin:8px 0;">$1</h3>')
-      .replace(/\n/g, '<br/>');
-
-    codeBlocks.forEach((block, idx) => {
-      html = html.replace(`@@CODEBLOCK_${idx}@@`, block);
-    });
-    return html;
-  }
-
-  function toast(msg) {
-    const el = document.createElement('div');
-    el.className = 'toast';
-    el.textContent = msg;
-    $('toastContainer').appendChild(el);
-    setTimeout(() => el.remove(), 3800);
-  }
-
-  async function api(path, options = {}) {
-    const res = await fetch(path, {
-      headers: { 'Content-Type': 'application/json' },
+  // ------------------------------------------------------------------------
+  // 3. API & WebSocket Layer
+  // ------------------------------------------------------------------------
+  async function api(route, options = {}) {
+    const res = await fetch(route, {
+      headers: { 'Content-Type': 'application/json', ...(options.headers || {}) },
       ...options,
     });
-    const data = await res.json().catch(() => ({}));
+    const text = await res.text();
+    let data = {};
+    try {
+      data = text ? JSON.parse(text) : {};
+    } catch {
+      data = { raw: text };
+    }
     if (!res.ok) {
-      throw new Error(data.error || `HTTP ${res.status}`);
+      throw new Error(data.error || `请求失败 (HTTP ${res.status})`);
     }
     return data;
+  }
+
+  function showToast(message, type = 'info') {
+    const root = document.getElementById('toastRoot');
+    if (!root) return;
+    const el = document.createElement('div');
+    el.className = `toast toast-${type}`;
+    const ic = type === 'success' ? 'checkCircle' : type === 'error' ? 'alertCircle' : 'zap';
+    el.innerHTML = `${icon(ic, 'svg-icon-sm')}<span>${escapeHtml(message)}</span>`;
+    root.appendChild(el);
+    setTimeout(() => {
+      el.style.opacity = '0';
+      el.style.transition = 'opacity 0.2s';
+      setTimeout(() => el.remove(), 220);
+    }, 3400);
+  }
+
+  let ws = null;
+  let wsReconnectTimer = null;
+
+  function connectWs() {
+    const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const url = `${proto}//${location.host}/ws/ui`;
+    try {
+      ws = new WebSocket(url);
+    } catch {
+      scheduleReconnect();
+      return;
+    }
+
+    ws.onopen = () => {
+      state.connected = true;
+      renderTopBar();
+    };
+
+    ws.onclose = () => {
+      state.connected = false;
+      renderTopBar();
+      scheduleReconnect();
+    };
+
+    ws.onmessage = (ev) => {
+      try {
+        const msg = JSON.parse(ev.data);
+        handleWsEvent(msg.event, msg.payload);
+      } catch {
+        // ignore malformed message
+      }
+    };
+  }
+
+  function scheduleReconnect() {
+    if (wsReconnectTimer) return;
+    wsReconnectTimer = setTimeout(() => {
+      wsReconnectTimer = null;
+      connectWs();
+    }, 2000);
+  }
+
+  function applySnapshot(snap) {
+    if (!snap) return;
+    if (Array.isArray(snap.agents)) state.agents = snap.agents;
+    if (Array.isArray(snap.statuses)) state.statuses = snap.statuses;
+    if (Array.isArray(snap.detectedClients)) state.detectedClients = snap.detectedClients;
+    if (Array.isArray(snap.pipelines)) state.pipelines = snap.pipelines;
+    if (Array.isArray(snap.projects)) state.projects = snap.projects;
+    if (Array.isArray(snap.runs)) state.runs = snap.runs;
+    if (Array.isArray(snap.pendingTasks)) state.pendingTasks = snap.pendingTasks;
+    if (snap.settings) {
+      state.settings = { ...state.settings, ...snap.settings };
+      if (!localStorage.getItem(LS.theme) && snap.settings.theme) {
+        applyTheme(snap.settings.theme, false);
+      }
+      if (!localStorage.getItem(LS.uiMode) && snap.settings.uiMode) {
+        state.uiMode = snap.settings.uiMode;
+      }
+    }
+    if (snap.serverInfo) state.serverInfo = snap.serverInfo;
+
+    ensureDefaultRoleDrafts();
+    renderChrome();
+    renderResumeBanner();
+    // Never interrupt typing on home or settings
+    if (state.route.page !== 'home' && state.route.page !== 'settings') {
+      renderCurrentPage();
+    } else if (!document.getElementById('mainContent')?.innerHTML.trim()) {
+      renderCurrentPage();
+    }
+  }
+
+  function handleWsEvent(event, payload) {
+    if (event === 'state:snapshot') {
+      applySnapshot(payload);
+      return;
+    }
+    if (event === 'agents:status' && Array.isArray(payload)) {
+      state.statuses = payload;
+      renderTopBar();
+      if (state.route.page === 'team') renderCurrentPage();
+      return;
+    }
+    if (event === 'clients:detected' && Array.isArray(payload)) {
+      state.detectedClients = payload;
+      if (state.route.page === 'team' || state.route.page === 'settings') renderCurrentPage();
+      return;
+    }
+    if (event === 'run:updated' && payload && payload.id) {
+      const idx = state.runs.findIndex((r) => r.id === payload.id);
+      if (idx >= 0) state.runs[idx] = payload;
+      else state.runs.unshift(payload);
+      renderSidebarLists();
+      renderTopBar();
+      renderResumeBanner();
+      if ((state.route.page === 'run' || state.route.page === 'delivery') && state.route.id === payload.id) {
+        if (payload.status === 'completed' || payload.status === 'failed' || payload.status === 'review_failed') {
+          void fetchRunWorkspace(payload.id, true);
+        }
+        renderCurrentPage();
+        renderRightInspector();
+      } else if (state.route.page === 'history') {
+        renderCurrentPage();
+      }
+      return;
+    }
+    if (event === 'run:log' && payload && payload.runId) {
+      const run = state.runs.find((r) => r.id === payload.runId);
+      if (run) {
+        run.logs = Array.isArray(run.logs) ? run.logs : [];
+        if (!run.logs.some((l) => l.id === payload.id)) {
+          run.logs.push(payload);
+        }
+        if (state.route.page === 'run' && state.route.id === payload.runId) {
+          renderCurrentPage();
+          renderRightInspector();
+        }
+      }
+      return;
+    }
+    if (event === 'task:created' || event === 'task:updated' || event === 'task:resolved') {
+      void refreshStateSilent();
+    }
+  }
+
+  async function refreshStateSilent() {
+    try {
+      const snap = await api('/api/state');
+      applySnapshot(snap);
+    } catch {
+      // ignore transient error
+    }
+  }
+
+  async function fetchRunWorkspace(runId, force = false) {
+    if (!runId) return null;
+    if (!force && state.workspaceCache.has(runId)) {
+      return state.workspaceCache.get(runId);
+    }
+    try {
+      const info = await api(`/api/runs/${encodeURIComponent(runId)}/workspace`);
+      state.workspaceCache.set(runId, info);
+      if ((state.route.page === 'run' || state.route.page === 'delivery') && state.route.id === runId) {
+        renderRightInspector();
+        if (state.route.page === 'delivery') renderCurrentPage();
+      }
+      return info;
+    } catch {
+      return null;
+    }
+  }
+
+  function ensureDefaultRoleDrafts() {
+    if (state.agents.length === 0) return;
+    const findId = (preferred, fallbackIdx = 0) =>
+      state.agents.some((a) => a.id === preferred)
+        ? preferred
+        : state.agents[fallbackIdx]?.id || state.agents[0].id;
+
+    if (!state.draft.roles.developer) state.draft.roles.developer = findId('deepseek-fish', 0);
+    if (!state.draft.roles.auditor) state.draft.roles.auditor = findId('gpt-astra', state.agents.length - 1);
+    if (!state.draft.roles.reviewer) state.draft.roles.reviewer = findId('gpt-astra', state.agents.length - 1);
+    if (!state.draft.roles.single) state.draft.roles.single = findId('deepseek-fish', 0);
+    if (!state.draft.roles.participant_a) state.draft.roles.participant_a = findId('deepseek-fish', 0);
+    if (!state.draft.roles.participant_b) state.draft.roles.participant_b = findId('gpt-astra', state.agents.length - 1);
+  }
+
+  // ------------------------------------------------------------------------
+  // 4. Theme & UI Mode Management
+  // ------------------------------------------------------------------------
+  function resolveTheme(pref) {
+    if (pref === 'dark' || pref === 'light') return pref;
+    return window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+  }
+
+  function applyTheme(pref, persistBackend = true) {
+    state.themePref = pref || 'system';
+    const resolved = resolveTheme(state.themePref);
+    document.documentElement.dataset.theme = resolved;
+    document.documentElement.dataset.themePref = state.themePref;
+    writeStorage(LS.theme, state.themePref);
+    renderTopBar();
+    if (state.route.page === 'settings') renderCurrentPage();
+    if (persistBackend) {
+      void api('/api/settings', {
+        method: 'PUT',
+        body: JSON.stringify({ theme: state.themePref }),
+      }).catch(() => {});
+    }
+  }
+
+  function cycleTheme() {
+    const sysResolved = resolveTheme('system');
+    const order = sysResolved === 'dark' ? ['system', 'light', 'dark'] : ['system', 'dark', 'light'];
+    const next = order[(order.indexOf(state.themePref) + 1) % order.length];
+    const labels = { system: '跟随系统', dark: '深色模式', light: '浅色模式' };
+    applyTheme(next, true);
+    showToast(`已切换主题：${labels[next]}`, 'info');
+  }
+
+  function setUiMode(mode, persistBackend = true) {
+    state.uiMode = mode === 'pro' ? 'pro' : 'simple';
+    writeStorage(LS.uiMode, state.uiMode);
+    renderTopBar();
+    renderCurrentPage();
+    renderRightInspector();
+    if (persistBackend) {
+      void api('/api/settings', {
+        method: 'PUT',
+        body: JSON.stringify({ uiMode: state.uiMode }),
+      }).catch(() => {});
+    }
+  }
+
+  // ------------------------------------------------------------------------
+  // 5. Routing (Hash-based, survives F5 refresh cleanly)
+  // ------------------------------------------------------------------------
+  function parseHash() {
+    const raw = (location.hash || '').replace(/^#\/?/, '').trim();
+    if (!raw) return { page: 'home', id: null };
+    const [page, ...rest] = raw.split('/');
+    const id = rest.length ? decodeURIComponent(rest.join('/')) : null;
+    const valid = ['home', 'run', 'delivery', 'projects', 'team', 'workflows', 'history', 'settings'];
+    return { page: valid.includes(page) ? page : 'home', id };
+  }
+
+  function navigate(page, id = null) {
+    const hash = id ? `#/${page}/${encodeURIComponent(id)}` : `#/${page}`;
+    writeStorage(LS.lastRoute, hash);
+    if (location.hash !== hash) {
+      location.hash = hash;
+    } else {
+      handleRouteChange();
+    }
+  }
+
+  function handleRouteChange() {
+    state.route = parseHash();
+    state.mobileSidebarOpen = false;
+    state.runRoundFilter = 'all';
+    if ((state.route.page === 'run' || state.route.page === 'delivery') && state.route.id) {
+      void fetchRunWorkspace(state.route.id, false);
+    }
+    // Hide inspector on non-run/delivery pages
+    if (state.route.page !== 'run' && state.route.page !== 'delivery') {
+      state.inspectorOpen = false;
+    }
+    renderChrome();
+    renderCurrentPage();
+    renderRightInspector();
+    window.scrollTo({ top: 0, behavior: 'instant' });
+  }
+
+  // ------------------------------------------------------------------------
+  // 6. Chrome Rendering (Resume Banner, Sidebar, Top Bar)
+  // ------------------------------------------------------------------------
+  function getRunById(id) {
+    return state.runs.find((r) => r.id === id);
   }
 
   function getAgent(id) {
     return state.agents.find((a) => a.id === id);
   }
 
-  function getStatus(id) {
+  function getAgentStatus(id) {
     return state.statuses.find((s) => s.agentId === id);
   }
 
-  function renderDetectedClients() {
-    const grid = $('detectedClientsGrid');
-    grid.innerHTML = '';
-    if (!state.detectedClients || state.detectedClients.length === 0) {
-      grid.innerHTML = '<div class="hint-text">正在检测本机客户端...</div>';
+  function runStatusMeta(run) {
+    switch (run.status) {
+      case 'running':
+        return { label: '执行中', badge: 'badge-primary', dot: 'dot-primary' };
+      case 'paused':
+        return { label: '已暂停', badge: 'badge-warning', dot: 'dot-warning' };
+      case 'waiting_input':
+        return { label: '等待人工处理', badge: 'badge-warning', dot: 'dot-warning' };
+      case 'completed':
+        if (run.forceApproved) return { label: '人工强制放行', badge: 'badge-warning', dot: 'dot-warning' };
+        if (run.collabMode === 'code_review' || run.pipelineId === 'code-review-only') {
+          return { label: '审查完成', badge: 'badge-purple', dot: 'dot-purple' };
+        }
+        return { label: '已完成', badge: 'badge-success', dot: 'dot-success' };
+      case 'review_failed':
+        return { label: '审计未通过', badge: 'badge-warning', dot: 'dot-warning' };
+      case 'failed':
+        return { label: run.errorInfo?.categoryLabel || '执行失败', badge: 'badge-error', dot: 'dot-error' };
+      case 'aborted':
+        return { label: '已中止', badge: 'badge-muted', dot: 'dot-muted' };
+      default:
+        return { label: run.status || '未知', badge: 'badge-muted', dot: 'dot-muted' };
+    }
+  }
+
+  function renderResumeBanner() {
+    const el = document.getElementById('resumeBanner');
+    if (!el) return;
+    if (state.resumeBannerDismissed) {
+      el.classList.add('hidden');
       return;
     }
-
-    for (const c of state.detectedClients) {
-      const tile = document.createElement('div');
-      tile.className = 'client-tile';
-      const authOk = c.authStatus === 'authenticated';
-      const pathText = c.entryPath || c.executablePath || '未检测到';
-      const channelsText = (c.availableChannels || [])
-        .map((ch) => ADAPTER_LABELS[ch] || ch)
-        .join(' / ');
-
-      tile.innerHTML = `
-        <div class="client-tile-head">
-          <div style="display:flex;align-items:center;gap:6px;font-weight:700;font-size:13px;">
-            <span class="status-dot ${c.installed ? 'online' : ''}"></span>
-            <span>${escapeHtml(c.name)}</span>
-          </div>
-          <span class="adapter-tag">${escapeHtml(c.version || (c.installed ? '已安装' : '未安装'))}</span>
-        </div>
-        <span class="client-auth-pill ${authOk ? 'ok' : 'warn'}">${escapeHtml(c.authMethod || c.authStatus)}</span>
-        <div class="client-meta">路径: ${escapeHtml(pathText)}</div>
-        <div class="client-meta">费用/额度: ${escapeHtml(c.billingSource || '-')} · 模型: ${escapeHtml(c.defaultModel || '-')}</div>
-        <div class="client-meta">可用通道: ${escapeHtml(channelsText)}</div>
-        <div class="client-actions">
-          <button class="btn-xs secondary test-client-btn">🧪 测试连接</button>
-          <button class="btn-xs apply-client-btn">${c.id === 'antigravity' ? '⚡ 一键写入 MCP' : '⚡ 一键设为原生 CLI'}</button>
-        </div>
-      `;
-
-      const testBtn = tile.querySelector('.test-client-btn');
-      testBtn.addEventListener('click', async () => {
-        testBtn.disabled = true;
-        try {
-          const res = await api(`/api/clients/${encodeURIComponent(c.id)}/test`, {
-            method: 'POST',
-            body: JSON.stringify({ livePromptTest: false }),
-          });
-          toast(res.message || (res.ok ? '检测通过' : '未就绪'));
-        } catch (err) {
-          toast(`测试失败: ${err.message}`);
-        } finally {
-          testBtn.disabled = false;
-        }
-      });
-
-      const applyBtn = tile.querySelector('.apply-client-btn');
-      applyBtn.addEventListener('click', async () => {
-        applyBtn.disabled = true;
-        try {
-          const res = await api(`/api/clients/${encodeURIComponent(c.id)}/apply`, {
-            method: 'POST',
-            body: JSON.stringify({ writeAntigravityMcpFile: c.id === 'antigravity' }),
-          });
-          toast(res.message || '已配置');
-        } catch (err) {
-          toast(`配置失败: ${err.message}`);
-        } finally {
-          applyBtn.disabled = false;
-        }
-      });
-
-      grid.appendChild(tile);
+    const candidate = state.runs.find(
+      (r) =>
+        !r.archived &&
+        (r.status === 'running' ||
+          r.status === 'paused' ||
+          r.status === 'waiting_input' ||
+          r.status === 'review_failed' ||
+          r.status === 'failed')
+    );
+    if (!candidate || state.route.page === 'run') {
+      el.classList.add('hidden');
+      return;
     }
+    const meta = runStatusMeta(candidate);
+    const reason = candidate.errorInfo?.title || `${meta.label}（第 ${candidate.round}/${candidate.maxRounds} 轮）`;
+    el.classList.remove('hidden');
+    el.innerHTML = `
+      <div class="resume-banner-text">
+        ${icon('alertCircle', 'svg-icon-sm')}
+        <span>检测到待处理/未完成任务：<strong>${escapeHtml(candidate.title || candidate.pipelineName)}</strong> — ${escapeHtml(reason)}</span>
+      </div>
+      <div class="resume-banner-actions">
+        <button class="btn btn-primary btn-xs" onclick="window.appUI.navigate('run', ${jsArg(candidate.id)})">继续查看与处理</button>
+        <button class="btn btn-ghost btn-xs" onclick="window.appUI.dismissResumeBanner()">暂不提示</button>
+      </div>
+    `;
   }
 
-  function renderSidebar() {
-    const agentList = $('agentList');
-    agentList.innerHTML = '';
-    for (const agent of state.agents) {
-      const st = getStatus(agent.id);
-      const card = document.createElement('div');
-      card.className = 'agent-card';
-      card.innerHTML = `
-        <div class="agent-top">
-          <div class="avatar" style="background:${escapeHtml(agent.color || '#38bdf8')}">${escapeHtml(agent.avatar || agent.name.slice(0, 2))}</div>
-          <div class="agent-info">
-            <div class="agent-name">
-              <span class="status-dot ${st?.online ? 'online' : ''}" title="${escapeHtml(st?.detail || '')}"></span>
-              <span>${escapeHtml(agent.name)}</span>
-            </div>
-            <div class="agent-role">${escapeHtml(st?.detail || agent.role || agent.id)}</div>
-          </div>
-          <span class="adapter-tag">${escapeHtml(ADAPTER_LABELS[agent.adapter] || agent.adapter)}</span>
-        </div>
-        ${st?.waitingTaskCount ? `<div style="margin-top:6px;"><span class="waiting-badge">⏳ ${st.waitingTaskCount} 个待处理任务</span></div>` : ''}
-      `;
-      card.addEventListener('click', () => openAgentModal(agent));
-      agentList.appendChild(card);
+  function renderChrome() {
+    const sidebar = document.getElementById('leftSidebar');
+    const backdrop = document.getElementById('sidebarBackdrop');
+    if (sidebar) {
+      sidebar.classList.toggle('collapsed', state.sidebarCollapsed);
+      sidebar.classList.toggle('mobile-open', state.mobileSidebarOpen);
+    }
+    if (backdrop) {
+      backdrop.classList.toggle('hidden', !state.mobileSidebarOpen);
     }
 
-    const pipelineList = $('pipelineList');
-    pipelineList.innerHTML = '';
-    for (const p of state.pipelines) {
-      const card = document.createElement('div');
-      card.className = `pipeline-card ${state.selectedPipelineId === p.id ? 'active' : ''}`;
-      card.innerHTML = `
-        <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
-          <strong style="font-size:13px;">${escapeHtml(p.name)}</strong>
-          <button class="btn-xs edit-pipe-btn">编辑</button>
-        </div>
-        <div style="font-size:11px;color:#94a3b8;margin-top:3px;">${escapeHtml(p.steps.map((s) => getAgent(s.agentId)?.name || s.agentId).join(' → '))}</div>
-      `;
-      card.addEventListener('click', (e) => {
-        if (e.target.closest('.edit-pipe-btn')) {
-          e.stopPropagation();
-          openPipelineModal(p);
-          return;
-        }
-        state.selectedPipelineId = p.id;
-        $('launchPipelineSelect').value = p.id;
-        syncLauncherControls();
-        renderSidebar();
-      });
-      pipelineList.appendChild(card);
+    const runningCount = state.runs.filter((r) => r.status === 'running').length;
+    const navItems = [
+      { id: 'home', label: '工作台', ic: 'layout' },
+      { id: 'projects', label: '项目管理', ic: 'folder' },
+      { id: 'team', label: 'AI 团队', ic: 'users' },
+      { id: 'workflows', label: '工作流', ic: 'workflow' },
+      { id: 'history', label: '任务历史', ic: 'history', badge: runningCount > 0 ? `${runningCount} 运行中` : '' },
+      { id: 'delivery', label: '文件与成果', ic: 'package' },
+      { id: 'settings', label: '系统设置', ic: 'settings' },
+    ];
+
+    const navEl = document.getElementById('primaryNav');
+    if (navEl) {
+      navEl.innerHTML = navItems
+        .map((item) => {
+          const active =
+            state.route.page === item.id ||
+            (item.id === 'history' && state.route.page === 'run');
+          return `
+            <button class="nav-item ${active ? 'active' : ''}" data-nav="${item.id}" onclick="window.appUI.navigate('${item.id}')" title="${item.label}">
+              <span class="nav-item-left">
+                ${icon(item.ic)}
+                <span class="sidebar-label truncate">${item.label}</span>
+              </span>
+              ${item.badge ? `<span class="nav-badge sidebar-label">${item.badge}</span>` : ''}
+            </button>
+          `;
+        })
+        .join('');
     }
 
-    const runList = $('runList');
-    runList.innerHTML = '';
-    for (const r of state.runs) {
-      const card = document.createElement('div');
-      card.className = `run-card ${state.selectedRunId === r.id ? 'active' : ''}`;
-      const statusColor =
-        r.status === 'completed'
-          ? '#34d399'
-          : r.status === 'review_failed' || r.status === 'failed' || r.status === 'aborted'
-            ? '#f87171'
-            : '#fbbf24';
-      card.innerHTML = `
-        <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
-          <strong style="font-size:12.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(r.pipelineName)}</strong>
-          <span style="font-size:10.5px;color:${statusColor};">${escapeHtml(r.status)}</span>
-        </div>
-        <div style="font-size:11px;color:#94a3b8;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:2px;">${escapeHtml(r.input)}</div>
-      `;
-      card.addEventListener('click', () => {
-        state.selectedRunId = r.id;
-        renderSidebar();
-        renderActiveRun();
-      });
-      runList.appendChild(card);
-    }
+    renderSidebarLists();
+    renderTopBar();
   }
 
-  function syncLauncherControls() {
-    const sel = $('launchPipelineSelect');
-    const prev = sel.value || state.selectedPipelineId;
-    sel.innerHTML = '';
-    for (const p of state.pipelines) {
-      const opt = document.createElement('option');
-      opt.value = p.id;
-      opt.textContent = p.name;
-      sel.appendChild(opt);
-    }
-    if (state.pipelines.some((p) => p.id === prev)) {
-      sel.value = prev;
-    }
-    state.selectedPipelineId = sel.value;
+  function renderSidebarLists() {
+    const q = (state.sidebarQuery || '').trim().toLowerCase();
 
-    const currentPipe = state.pipelines.find((p) => p.id === sel.value);
-    $('pipelineDescHint').textContent = currentPipe ? currentPipe.description : '';
-
-    const targetWrap = $('targetOverrideWrap');
-    const targetSel = $('launchTargetSelect');
-    if (currentPipe && currentPipe.steps.length === 1) {
-      targetWrap.classList.remove('hidden');
-      const curTarget = targetSel.value;
-      targetSel.innerHTML = '';
-      for (const a of state.agents) {
-        const opt = document.createElement('option');
-        opt.value = a.id;
-        opt.textContent = `${a.name} (${ADAPTER_LABELS[a.adapter] || a.adapter})`;
-        targetSel.appendChild(opt);
+    const projEl = document.getElementById('sidebarProjects');
+    if (projEl) {
+      const visibleProjects = state.projects
+        .filter((p) => !p.archived)
+        .filter((p) => !q || p.name.toLowerCase().includes(q) || p.path.toLowerCase().includes(q))
+        .slice(0, 5);
+      if (visibleProjects.length === 0) {
+        projEl.innerHTML = `<div class="subtle" style="font-size:12px;padding:4px 8px;">暂无已保存项目</div>`;
+      } else {
+        projEl.innerHTML = visibleProjects
+          .map((p) => {
+            const isSel = state.draft.workspacePath === p.path;
+            return `
+              <button class="sidebar-entry ${isSel ? 'active' : ''}" onclick="window.appUI.selectProject(${jsArg(p.id)})" title="${escapeHtml(p.path)}">
+                <span class="sidebar-entry-main">
+                  ${icon('folder', 'svg-icon-sm')}
+                  <span class="truncate">${escapeHtml(p.name)}</span>
+                </span>
+                ${p.pinned ? `<span class="subtle" style="font-size:11px;color:var(--primary);">置顶</span>` : ''}
+              </button>
+            `;
+          })
+          .join('');
       }
-      targetSel.value = curTarget || currentPipe.steps[0].agentId;
-    } else {
-      targetWrap.classList.add('hidden');
+    }
+
+    const runsEl = document.getElementById('sidebarRuns');
+    if (runsEl) {
+      const visibleRuns = state.runs
+        .filter((r) => !r.archived)
+        .filter(
+          (r) =>
+            !q ||
+            (r.title || '').toLowerCase().includes(q) ||
+            (r.input || '').toLowerCase().includes(q) ||
+            r.id.toLowerCase().includes(q)
+        )
+        .slice(0, 8);
+      if (visibleRuns.length === 0) {
+        runsEl.innerHTML = `<div class="subtle" style="font-size:12px;padding:4px 8px;">暂无历史任务</div>`;
+      } else {
+        runsEl.innerHTML = visibleRuns
+          .map((r) => {
+            const meta = runStatusMeta(r);
+            const active = (state.route.page === 'run' || state.route.page === 'delivery') && state.route.id === r.id;
+            const title = r.title || r.pipelineName;
+            return `
+              <div class="sidebar-entry ${active ? 'active' : ''}" style="cursor:pointer;" onclick="window.appUI.navigate('run', ${jsArg(r.id)})" title="${escapeHtml(title)} (${escapeHtml(r.id)})">
+                <span class="sidebar-entry-main">
+                  <span class="dot ${meta.dot}"></span>
+                  <span class="truncate">${escapeHtml(title)}</span>
+                </span>
+                <span class="sidebar-entry-actions">
+                  <button class="sidebar-mini-btn" title="重命名" onclick="event.stopPropagation();window.appUI.openRenameRunModal(${jsArg(r.id)})">${icon('edit', 'svg-icon-sm')}</button>
+                  <button class="sidebar-mini-btn" title="${r.pinned ? '取消置顶' : '置顶'}" onclick="event.stopPropagation();window.appUI.togglePinRun(${jsArg(r.id)})">${icon('pin', 'svg-icon-sm')}</button>
+                </span>
+              </div>
+            `;
+          })
+          .join('');
+      }
     }
   }
 
-  function renderRelayZone() {
-    const zone = $('activeRelayZone');
-    const waiting = state.pendingTasks.filter((t) => t.status === 'waiting' || t.status === 'claimed');
-    if (waiting.length === 0) {
-      zone.classList.add('hidden');
-      zone.innerHTML = '';
-      return;
+  function renderTopBar() {
+    const backBtn = document.getElementById('backHomeBtn');
+    if (backBtn) {
+      backBtn.classList.toggle('hidden', state.route.page === 'home');
+      backBtn.innerHTML = `${icon('chevronLeft', 'svg-icon-sm')}<span>返回工作台</span>`;
     }
 
-    zone.classList.remove('hidden');
-    zone.innerHTML = '';
+    const projPill = document.getElementById('topProjectPill');
+    if (projPill) {
+      const label = state.draft.workspaceMode === 'auto'
+        ? '自动独立工作区'
+        : (state.draft.projectName || '选择项目');
+      projPill.innerHTML = `${icon('folder', 'svg-icon-sm')}<span class="truncate">${escapeHtml(label)}</span>`;
+    }
 
-    for (const task of waiting) {
-      const agent = getAgent(task.agentId);
-      const card = document.createElement('div');
-      card.className = 'relay-card';
+    const titleEl = document.getElementById('topPageTitle');
+    if (titleEl) {
+      const titles = {
+        home: '工作台',
+        projects: '项目管理',
+        team: 'AI 团队',
+        workflows: '工作流',
+        history: '任务历史',
+        delivery: '文件与成果',
+        settings: '系统设置',
+      };
+      if ((state.route.page === 'run' || state.route.page === 'delivery') && state.route.id) {
+        const run = getRunById(state.route.id);
+        titleEl.textContent = run
+          ? `${run.title || run.pipelineName}${state.route.page === 'delivery' ? ' · 成果交付' : ''}`
+          : '任务详情';
+      } else {
+        titleEl.textContent = titles[state.route.page] || '工作台';
+      }
+    }
 
-      const candidate =
-        state.clipboardCandidate && state.clipboardCandidate.taskId === task.id
-          ? state.clipboardCandidate
-          : null;
+    const btnSimple = document.getElementById('btnModeSimple');
+    const btnPro = document.getElementById('btnModePro');
+    if (btnSimple && btnPro) {
+      btnSimple.classList.toggle('active', state.uiMode === 'simple');
+      btnPro.classList.toggle('active', state.uiMode === 'pro');
+    }
 
-      const adapterTip =
-        task.adapter === 'clipboard_relay'
-          ? '已自动写入系统剪贴板，请粘贴到目标窗口；回复复制后可自动捕获。'
-          : task.adapter === 'web_bridge'
-            ? '等待浏览器桥接自动回传（或在此手动回传）。'
-            : task.adapter === 'folder_bridge'
-              ? `已写入文件夹收件箱 (${task.metadata?.inboxDir || 'inbox'})，等待 outbox/${task.id}.md。`
-              : '等待 MCP 客户端调用 combazation_reply，也可在此手动代答。';
+    // Honest AI Status Pill (Never claims connected just from detected binary/credentials!)
+    const aiPill = document.getElementById('topAiStatusPill');
+    if (aiPill) {
+      const verified = state.statuses.filter((s) => s.state === 'verified' || s.state === 'running').length;
+      const authDetected = state.statuses.filter((s) => s.state === 'auth_detected' || s.state === 'installed').length;
+      const errored = state.statuses.filter((s) => s.state === 'offline_or_error').length;
+      const dotCls = verified > 0 ? 'dot-success' : errored > 0 ? 'dot-error' : 'dot-warning';
+      const summary =
+        verified > 0
+          ? `AI：${verified} 已验证${authDetected > 0 ? ` · ${authDetected} 待测` : ''}`
+          : authDetected > 0
+            ? `AI：${authDetected} 待验证`
+            : `AI：${state.agents.length} 成员`;
+      aiPill.innerHTML = `<span class="dot ${dotCls}"></span><span>${escapeHtml(summary)}</span>`;
+    }
 
-      card.innerHTML = `
-        <div class="relay-header">
-          <div>
-            <strong>⏳ 等待「${escapeHtml(agent?.name || task.agentId)}」响应</strong>
-            <span class="adapter-tag">${escapeHtml(ADAPTER_LABELS[task.adapter] || task.adapter)}</span>
-            <span style="font-size:11px;color:#94a3b8;margin-left:6px;">${escapeHtml(task.id)}</span>
-          </div>
-          <div style="display:flex;gap:6px;">
-            <button class="btn-sm secondary copy-task-btn">📋 重新复制提示词</button>
-          </div>
+    const hubPill = document.getElementById('topHubStatusPill');
+    if (hubPill) {
+      hubPill.innerHTML = state.connected
+        ? `<span class="dot dot-success"></span><span>Hub 在线</span>`
+        : `<span class="dot dot-warning"></span><span>连接中</span>`;
+    }
+
+    const inspBtn = document.getElementById('inspectorToggleBtn');
+    if (inspBtn) {
+      const showInspBtn = (state.route.page === 'run' || state.route.page === 'delivery') && Boolean(state.route.id);
+      inspBtn.classList.toggle('hidden', !showInspBtn);
+      inspBtn.innerHTML = `${icon('panelRight', 'svg-icon-sm')}<span>${state.inspectorOpen ? '收起详情栏' : '展开详情栏'}</span>`;
+    }
+
+    const themeBtn = document.getElementById('themeQuickBtn');
+    if (themeBtn) {
+      const ic = state.themePref === 'light' ? 'sun' : state.themePref === 'dark' ? 'moon' : 'monitor';
+      const tip = state.themePref === 'light' ? '当前：浅色模式（点击切换）' : state.themePref === 'dark' ? '当前：深色模式（点击切换）' : '当前：跟随系统（点击切换）';
+      themeBtn.innerHTML = icon(ic);
+      themeBtn.title = tip;
+    }
+  }
+
+  // ------------------------------------------------------------------------
+  // 7. Page Router Renderer
+  // ------------------------------------------------------------------------
+  function renderCurrentPage() {
+    const main = document.getElementById('mainContent');
+    if (!main) return;
+    switch (state.route.page) {
+      case 'home':
+        main.innerHTML = renderHomeView();
+        break;
+      case 'run':
+        main.innerHTML = renderRunView(state.route.id);
+        break;
+      case 'delivery':
+        main.innerHTML = renderDeliveryView(state.route.id);
+        break;
+      case 'projects':
+        main.innerHTML = renderProjectsView();
+        break;
+      case 'team':
+        main.innerHTML = renderTeamView();
+        break;
+      case 'workflows':
+        main.innerHTML = renderWorkflowsView();
+        break;
+      case 'history':
+        main.innerHTML = renderHistoryView();
+        break;
+      case 'settings':
+        main.innerHTML = renderSettingsView();
+        break;
+      default:
+        main.innerHTML = renderHomeView();
+    }
+  }
+
+  // ------------------------------------------------------------------------
+  // 8. Page 1: 工作台首页 (Minimal ChatGPT-Style Composer)
+  // ------------------------------------------------------------------------
+  function renderAgentOptions(selectedId) {
+    return state.agents
+      .map(
+        (a) =>
+          `<option value="${escapeHtml(a.id)}" ${a.id === selectedId ? 'selected' : ''}>${escapeHtml(a.name)}</option>`
+      )
+      .join('');
+  }
+
+  function renderHomeView() {
+    const d = state.draft;
+    const isReview = d.collabMode === 'code_review';
+    const saveLocationText =
+      d.workspaceMode === 'auto'
+        ? `${state.serverInfo?.dataDir ? `${state.serverInfo.dataDir}\\workspaces\\task-...` : '~/.ai-combazation/workspaces/task-...'}（自动创建独立目录）`
+        : d.workspacePath || '尚未选择目录';
+
+    const modes = [
+      {
+        id: 'auto_dev_audit',
+        name: '自动开发与审计',
+        tag: '默认',
+        desc: 'AI 自动编码、运行测试、只读审计并按意见返工。',
+      },
+      {
+        id: 'code_review',
+        name: '只读代码审查',
+        tag: '只读',
+        cls: 'mode-review',
+        desc: '严格只读检查项目或 Git 变更，按严重度输出报告。',
+      },
+      {
+        id: 'roundtable',
+        name: '多 AI 圆桌讨论',
+        tag: '可用',
+        desc: '多位 AI 围绕方案或架构交替互评、补充并形成结论。',
+      },
+      {
+        id: 'single_ai',
+        name: '单 AI 执行',
+        tag: '可用',
+        desc: '指定单个 AI 成员直接完成任务并返回结果。',
+      },
+      {
+        id: 'custom_workflow',
+        name: '自定义工作流',
+        tag: 'P2 节点编排',
+        desc: '可视化节点图将在 P2 上线；当前可前往「工作流」管理模板。',
+      },
+    ];
+
+    let roleBarHtml = '';
+    if (d.collabMode === 'auto_dev_audit') {
+      roleBarHtml = `
+        <div class="role-assign-bar">
+          <label class="role-assign-item"><span class="muted">开发：</span>
+            <select class="role-select" onchange="window.appUI.setRole('developer', this.value)">${renderAgentOptions(d.roles.developer)}</select>
+          </label>
+          <span class="subtle">|</span>
+          <label class="role-assign-item"><span class="muted">审计：</span>
+            <select class="role-select" onchange="window.appUI.setRole('auditor', this.value)">${renderAgentOptions(d.roles.auditor)}</select>
+          </label>
         </div>
-        <div style="font-size:12px;color:#fde68a;">${escapeHtml(adapterTip)}</div>
-        <div class="relay-prompt-preview">${escapeHtml(task.prompt)}</div>
-        ${
-          candidate
-            ? `
-          <div class="clipboard-banner">
-            <div style="display:flex;justify-content:space-between;align-items:center;">
-              <strong style="color:#34d399;">✨ 剪贴板捕获到新回复预览：</strong>
-              <div style="display:flex;gap:6px;">
-                <button class="btn-sm success accept-clip-btn">✔ 采纳并传给下一位</button>
-                <button class="btn-sm secondary discard-clip-btn">忽略</button>
+      `;
+    } else if (d.collabMode === 'code_review') {
+      roleBarHtml = `
+        <div class="role-assign-bar">
+          <label class="role-assign-item"><span class="muted">只读审查官：</span>
+            <select class="role-select" onchange="window.appUI.setRole('reviewer', this.value)">${renderAgentOptions(d.roles.reviewer)}</select>
+          </label>
+        </div>
+      `;
+    } else if (d.collabMode === 'roundtable') {
+      roleBarHtml = `
+        <div class="role-assign-bar">
+          <label class="role-assign-item"><span class="muted">主发言：</span>
+            <select class="role-select" onchange="window.appUI.setRole('participant_a', this.value)">${renderAgentOptions(d.roles.participant_a)}</select>
+          </label>
+          <span class="subtle">|</span>
+          <label class="role-assign-item"><span class="muted">互评总结：</span>
+            <select class="role-select" onchange="window.appUI.setRole('participant_b', this.value)">${renderAgentOptions(d.roles.participant_b)}</select>
+          </label>
+        </div>
+      `;
+    } else if (d.collabMode === 'single_ai') {
+      roleBarHtml = `
+        <div class="role-assign-bar">
+          <label class="role-assign-item"><span class="muted">执行成员：</span>
+            <select class="role-select" onchange="window.appUI.setRole('single', this.value)">${renderAgentOptions(d.roles.single)}</select>
+          </label>
+        </div>
+      `;
+    }
+
+    const recentProjectOptions = state.projects
+      .filter((p) => !p.archived)
+      .map(
+        (p) =>
+          `<option value="proj:${escapeHtml(p.id)}" ${d.workspaceMode === 'selected' && d.workspacePath === p.path ? 'selected' : ''}>最近项目：${escapeHtml(p.name)}</option>`
+      )
+      .join('');
+
+    const currentSelectVal =
+      d.workspaceMode === 'auto'
+        ? 'auto'
+        : state.projects.some((p) => p.path === d.workspacePath)
+          ? `proj:${state.projects.find((p) => p.path === d.workspacePath).id}`
+          : 'custom_existing';
+
+    return `
+      <div class="home-wrap">
+        <div class="home-hero">
+          <h2>今天想让 AI 团队完成什么？</h2>
+          <p>选择项目并描述需求，开发、测试、只读审计与返工将在后台自动协作完成。</p>
+        </div>
+
+        <div class="composer-card">
+          <textarea
+            id="homePrompt"
+            class="composer-textarea"
+            placeholder="${isReview ? '描述你想重点审查的方向，例如：检查鉴权逻辑安全性、边界条件及潜在内存泄漏。' : '用自然语言描述你想完成的任务，例如：制作一个扫雷网页版，支持初/中/高级难度、首次点击安全与核心单元测试。'}"
+            oninput="window.appUI.setDraft('prompt', this.value)"
+          >${escapeHtml(d.prompt)}</textarea>
+
+          <!-- File Context Chips -->
+          ${
+            d.showFilesInput || d.contextFiles.length > 0
+              ? `
+            <div style="display:flex;flex-direction:column;gap:8px;">
+              <div style="display:flex;flex-wrap:wrap;gap:6px;">
+                ${d.contextFiles
+                  .map(
+                    (f, idx) => `
+                  <span class="badge badge-muted">
+                    ${icon('fileText', 'svg-icon-sm')}
+                    <span class="mono">${escapeHtml(f)}</span>
+                    <button onclick="window.appUI.removeContextFile(${idx})" style="margin-left:2px;" title="移除">${icon('x', 'svg-icon-sm')}</button>
+                  </span>
+                `
+                  )
+                  .join('')}
+              </div>
+              <div style="display:flex;gap:8px;">
+                <input id="contextFileInput" type="text" class="input input-sm" style="flex:1;" placeholder="输入项目相对路径或绝对路径（如 src/game.js），回车添加" onkeydown="if(event.key==='Enter'){event.preventDefault();window.appUI.addContextFile();}" />
+                <button class="btn btn-secondary btn-sm" onclick="window.appUI.addContextFile()">添加</button>
               </div>
             </div>
-            <div style="font-size:12px;max-height:100px;overflow-y:auto;white-space:pre-wrap;">${escapeHtml(candidate.preview)}</div>
+          `
+              : ''
+          }
+
+          <!-- Project Directory & Explicit Final Save Location -->
+          <div class="save-location-bar">
+            <div class="save-location-info">
+              <span style="color:var(--primary);display:flex;">${icon('folderOpen')}</span>
+              <span class="muted" style="flex-shrink:0;">${isReview ? '审查目标目录：' : '文件最终保存位置：'}</span>
+              <span class="save-location-path" title="${escapeHtml(saveLocationText)}">${escapeHtml(saveLocationText)}</span>
+            </div>
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+              <select class="select select-sm" onchange="window.appUI.handleWorkspaceModeSelect(this.value)" aria-label="选择项目目录">
+                ${recentProjectOptions}
+                ${currentSelectVal === 'custom_existing' ? `<option value="custom_existing" selected>已选目录：${escapeHtml(d.projectName)}</option>` : ''}
+                <option value="auto" ${currentSelectVal === 'auto' ? 'selected' : ''}>自动创建独立工作目录</option>
+                <option value="pick_existing">选择已有项目目录...</option>
+                <option value="create_new">新建项目目录...</option>
+              </select>
+            </div>
+          </div>
+
+          <!-- 5 Collaboration Modes -->
+          <div style="display:flex;flex-direction:column;gap:8px;">
+            <div style="display:flex;align-items:center;justify-content:space-between;font-size:12.5px;" class="muted">
+              <span style="font-weight:600;">协作模式</span>
+              <span>成员与角色解耦，可自由指派</span>
+            </div>
+            <div class="mode-grid">
+              ${modes
+                .map(
+                  (m) => `
+                <button class="mode-card ${m.cls || ''} ${d.collabMode === m.id ? 'active' : ''}" onclick="window.appUI.setCollabMode('${m.id}')">
+                  <div class="mode-card-top">
+                    <span>${m.name}</span>
+                    <span class="badge ${d.collabMode === m.id ? (m.id === 'code_review' ? 'badge-purple' : 'badge-primary') : 'badge-muted'}" style="font-size:11px;padding:1px 7px;">${m.tag}</span>
+                  </div>
+                  <div class="mode-card-desc">${m.desc}</div>
+                </button>
+              `
+                )
+                .join('')}
+            </div>
+          </div>
+
+          <!-- Dynamic Read-Only Code Review Scope Box -->
+          ${
+            isReview
+              ? `
+            <div class="review-scope-box">
+              <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;">
+                <span style="font-weight:650;color:var(--purple);display:inline-flex;align-items:center;gap:6px;">
+                  ${icon('shield', 'svg-icon-sm')}
+                  只读代码审查范围（严禁修改项目文件，需修复时可一键发起独立修复任务）
+                </span>
+                <span class="mono muted" style="font-size:11.5px;">--sandbox read-only</span>
+              </div>
+              <div class="scope-pills">
+                <label class="scope-pill ${d.reviewScope === 'project' ? 'active' : ''}">
+                  <input type="radio" name="reviewScope" value="project" ${d.reviewScope === 'project' ? 'checked' : ''} onchange="window.appUI.setDraft('reviewScope', 'project', true)" />
+                  <span>审查整个项目</span>
+                </label>
+                <label class="scope-pill ${d.reviewScope === 'files' ? 'active' : ''}">
+                  <input type="radio" name="reviewScope" value="files" ${d.reviewScope === 'files' ? 'checked' : ''} onchange="window.appUI.setDraft('reviewScope', 'files', true)" />
+                  <span>审查指定文件</span>
+                </label>
+                <label class="scope-pill ${d.reviewScope === 'git' ? 'active' : ''}">
+                  <input type="radio" name="reviewScope" value="git" ${d.reviewScope === 'git' ? 'checked' : ''} onchange="window.appUI.setDraft('reviewScope', 'git', true)" />
+                  <span>审查 Git 未提交变更</span>
+                </label>
+              </div>
+              ${
+                d.reviewScope === 'files'
+                  ? `
+                <input type="text" class="input input-sm" placeholder="输入要审查的文件路径，多个路径用逗号分隔，例如：src/auth.ts, src/server.ts" value="${escapeHtml(d.reviewFilesText)}" oninput="window.appUI.setDraft('reviewFilesText', this.value)" />
+              `
+                  : ''
+              }
+            </div>
+          `
+              : ''
+          }
+
+          ${
+            d.collabMode === 'custom_workflow'
+              ? `
+            <div class="card-subtle" style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;font-size:13px;">
+              <span class="muted">可视化拖拽节点工作流编辑器计划在 P2 阶段推出。当前你可以在「工作流」页面查看和编辑现有流水线模板。</span>
+              <button class="btn btn-secondary btn-sm" onclick="window.appUI.navigate('workflows')">前往工作流管理</button>
+            </div>
+          `
+              : ''
+          }
+
+          <!-- Composer Footer -->
+          <div class="composer-footer">
+            <div class="composer-controls">
+              <button class="btn btn-secondary btn-sm" onclick="window.appUI.toggleFilesInput()">
+                ${icon('paperclip', 'svg-icon-sm')}<span>添加文件</span>
+              </button>
+              ${roleBarHtml}
+              <button class="btn btn-secondary btn-sm" onclick="window.appUI.toggleAdvanced()">
+                ${icon('sliders', 'svg-icon-sm')}<span>高级设置</span>
+              </button>
+            </div>
+
+            <button
+              id="startTaskBtn"
+              class="btn btn-primary"
+              ${d.collabMode === 'custom_workflow' ? 'disabled title="请先选择可执行模式或前往工作流页面"' : ''}
+              onclick="window.appUI.launchTask()"
+            >
+              ${icon('play', 'svg-icon-sm')}
+              <span>${isReview ? '开始只读审查' : '开始任务'}</span>
+            </button>
+          </div>
+
+          <!-- Collapsible Advanced Parameters (Hidden by Default) -->
+          ${
+            d.showAdvanced
+              ? `
+            <div class="advanced-grid">
+              <div class="field-group">
+                <label class="field-label">自动测试命令（审计前自动运行）</label>
+                <input type="text" class="input input-sm mono" value="${escapeHtml(d.testCommand)}" placeholder="例如：node --test 或 npm test" oninput="window.appUI.setDraft('testCommand', this.value)" />
+              </div>
+              <div class="field-group">
+                <label class="field-label">最大返工轮次</label>
+                <input type="number" class="input input-sm" min="1" max="10" value="${d.maxRounds}" oninput="window.appUI.setDraft('maxRounds', Number(this.value) || 3)" />
+              </div>
+              <div class="field-group">
+                <label class="field-label">单步超时时间（分钟）</label>
+                <input type="number" class="input input-sm" min="1" max="60" value="${d.timeoutMin}" oninput="window.appUI.setDraft('timeoutMin', Number(this.value) || 15)" />
+              </div>
+              <div style="grid-column: 1 / -1; display:flex; align-items:center; gap:16px; font-size:12.5px;" class="muted">
+                <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;">
+                  <input type="checkbox" ${d.includeGitDiff ? 'checked' : ''} onchange="window.appUI.setDraft('includeGitDiff', this.checked)" />
+                  <span>每轮审计前自动采集真实 Git Diff 与文件变更快照</span>
+                </label>
+              </div>
+            </div>
+          `
+              : ''
+          }
+        </div>
+
+        <!-- Quick Starter Examples -->
+        <div class="quick-prompts">
+          <button class="quick-prompt-chip" onclick="window.appUI.fillExample('制作一个扫雷网页版，支持初级/中级/高级难度、首次点击安全、右键插旗和核心逻辑单元测试。', 'auto_dev_audit')">示例：制作扫雷网页版（开发 + 审计）</button>
+          <button class="quick-prompt-chip" onclick="window.appUI.fillExample('对当前项目进行全面只读代码审查，重点排查安全漏洞、边界条件和错误处理缺失。', 'code_review')">示例：项目只读代码审查</button>
+          <button class="quick-prompt-chip" onclick="window.appUI.fillExample('讨论一个本地多 AI 协作应用如何设计任务锁与工作区隔离机制，权衡复杂度与可靠性。', 'roundtable')">示例：多 AI 圆桌方案讨论</button>
+        </div>
+      </div>
+    `;
+  }
+
+  // ------------------------------------------------------------------------
+  // 9. Page 2: 独立任务详情 & AI 群聊协作页
+  // ------------------------------------------------------------------------
+  function buildDynamicStages(run) {
+    const mode = run.collabMode || (run.pipelineId === 'code-review-only' ? 'code_review' : 'auto_dev_audit');
+    const st = run.status;
+    const step = run.currentStepId;
+    const hasTests = Boolean(run.testCommand || run.roundSnapshots?.some((s) => s.testCommand));
+
+    if (mode === 'code_review') {
+      const stages = [
+        { id: 'init', label: '需求接收', status: 'done' },
+        { id: 'collect', label: '只读范围采集', status: 'done' },
+        { id: 'readonly-review', label: 'AI 只读审查', status: 'pending' },
+        { id: 'done', label: '输出审查报告', status: 'pending' },
+      ];
+      if (st === 'completed') {
+        stages[2].status = 'done';
+        stages[3].status = 'done';
+      } else if (st === 'failed' || st === 'aborted') {
+        stages[2].status = 'failed';
+      } else if (st === 'paused') {
+        stages[2].status = 'paused';
+      } else {
+        stages[2].status = 'active';
+      }
+      return stages;
+    }
+
+    if (mode === 'single_ai') {
+      const stages = [
+        { id: 'init', label: '需求接收', status: 'done' },
+        { id: 'relay', label: '单 AI 执行', status: 'pending' },
+        { id: 'done', label: '成果输出', status: 'pending' },
+      ];
+      if (st === 'completed') {
+        stages[1].status = 'done';
+        stages[2].status = 'done';
+      } else if (st === 'failed' || st === 'aborted') {
+        stages[1].status = 'failed';
+      } else if (st === 'paused') {
+        stages[1].status = 'paused';
+      } else {
+        stages[1].status = 'active';
+      }
+      return stages;
+    }
+
+    if (mode === 'roundtable') {
+      const stages = [
+        { id: 'init', label: '议题提出', status: 'done' },
+        { id: 'turn-a', label: 'AI 观点阐述', status: 'pending' },
+        { id: 'turn-b', label: 'AI 互评总结', status: 'pending' },
+        { id: 'done', label: '形成结论', status: 'pending' },
+      ];
+      if (st === 'completed') {
+        stages[1].status = 'done';
+        stages[2].status = 'done';
+        stages[3].status = 'done';
+      } else if (step === 'turn-a') {
+        stages[1].status = st === 'failed' || st === 'aborted' ? 'failed' : st === 'paused' ? 'paused' : 'active';
+      } else {
+        stages[1].status = 'done';
+        stages[2].status = st === 'failed' || st === 'review_failed' || st === 'aborted' ? 'failed' : st === 'paused' ? 'paused' : 'active';
+      }
+      return stages;
+    }
+
+    // Default: auto_dev_audit (需求接收 → AI 开发 → 自动测试 → AI 审计 → 成果交付)
+    const stages = [
+      { id: 'init', label: '需求接收', status: 'done' },
+      { id: 'implement', label: 'AI 开发', status: 'pending' },
+      { id: 'test', label: hasTests ? '自动测试' : '变更采集', status: 'pending' },
+      { id: 'audit', label: 'AI 审计', status: 'pending' },
+      { id: 'done', label: '成果交付', status: 'pending' },
+    ];
+
+    if (st === 'completed') {
+      stages.forEach((s) => (s.status = 'done'));
+    } else if (step === 'implement') {
+      stages[1].status = st === 'failed' || st === 'aborted' ? 'failed' : st === 'paused' ? 'paused' : 'active';
+    } else if (step === 'audit') {
+      stages[1].status = 'done';
+      stages[2].status = 'done';
+      stages[3].status =
+        st === 'failed' || st === 'review_failed' || st === 'aborted'
+          ? 'failed'
+          : st === 'paused'
+            ? 'paused'
+            : 'active';
+    } else {
+      stages[1].status = st === 'failed' ? 'failed' : 'active';
+    }
+    return stages;
+  }
+
+  function extractFriendlyActivities(logs, roundFilter) {
+    const out = [];
+    for (const log of logs || []) {
+      if (roundFilter !== 'all' && Number(log.round) !== Number(roundFilter)) continue;
+      const raw = (log.text || '').trim();
+      if (!raw) continue;
+      let text = null;
+      if (/^\[dsh\]\s*启动:/.test(raw)) text = '已启动 DeepSeek 原生 CLI 执行任务';
+      else if (/^\[dsh\]\s*调用工具:\s*(.+)$/.test(raw)) {
+        const tool = raw.replace(/^\[dsh\]\s*调用工具:\s*/, '').trim().toLowerCase();
+        if (/write|edit|patch|create/.test(tool)) text = '正在编写或修改项目文件';
+        else if (/read|glob|grep|find|ls|list/.test(tool)) text = '正在读取并分析项目文件';
+        else if (/pwsh|bash|shell|exec|terminal|run/.test(tool)) text = '正在工作区运行命令或测试';
+        else if (/todo/.test(tool)) text = '正在更新开发任务清单';
+        else text = `正在调用工具：${tool}`;
+      } else if (/^\[codex\]\s*启动:/.test(raw)) {
+        text = raw.includes('read-only') ? '已启动 Codex 只读沙箱检查代码变更' : '已启动 Codex 原生 CLI';
+      } else if (/^\[codex\]\s*命令检查:\s*(.+)$/.test(raw)) {
+        text = `正在只读检查：${raw.replace(/^\[codex\]\s*命令检查:\s*/, '').slice(0, 72)}`;
+      } else if (/^\[证据采集\]/.test(raw)) {
+        text = raw.replace(/^\[证据采集\]\s*/, '');
+      } else if (/^\[测试结果\]/.test(raw)) {
+        const m = raw.match(/exit=(\d+)/);
+        const code = m ? Number(m[1]) : 0;
+        text = code === 0 ? '自动化测试执行通过 (exit=0)' : `自动化测试未通过 (exit=${code})`;
+      } else if (/^\[格式重试\]/.test(raw)) {
+        text = raw.replace(/^\[格式重试\]\s*/, '');
+      }
+      if (text) {
+        out.push({
+          id: log.id,
+          agentId: log.agentId,
+          round: log.round,
+          text,
+          timestamp: log.timestamp,
+        });
+      }
+    }
+    return out;
+  }
+
+  function renderRunView(runId) {
+    const run = getRunById(runId);
+    if (!run) {
+      return `
+        <div class="page-container">
+          <div class="card" style="text-align:center;padding:40px 20px;">
+            <p class="muted">未找到任务记录（${escapeHtml(runId || '空')}）。</p>
+            <button class="btn btn-primary" onclick="window.appUI.navigate('home')">返回工作台新建任务</button>
+          </div>
+        </div>
+      `;
+    }
+
+    const meta = runStatusMeta(run);
+    const createdMs = Date.parse(run.createdAt || '');
+    const endMs =
+      run.status === 'running' || run.status === 'paused' || run.status === 'waiting_input'
+        ? Date.now()
+        : Date.parse(run.updatedAt || run.createdAt || '');
+    const elapsedText = formatDuration(Math.max(0, endMs - createdMs));
+
+    const activeDispatch = [...(run.messages || [])]
+      .reverse()
+      .find((m) => m.role === 'system' && m.metadata?.kind === 'dispatch');
+    const currentAgentId =
+      run.errorInfo?.failedAgentId ||
+      activeDispatch?.toAgentId ||
+      (run.currentStepId === 'audit' || run.currentStepId === 'readonly-review'
+        ? run.roleAssignments?.auditor || run.roleAssignments?.reviewer || 'gpt-astra'
+        : run.roleAssignments?.developer || 'deepseek-fish');
+    const currentAgent = getAgent(currentAgentId);
+
+    const stages = buildDynamicStages(run);
+    const stageStateLabel = {
+      done: '已完成',
+      active: '执行中',
+      failed: run.status === 'review_failed' ? '审计未通过' : run.status === 'aborted' ? '已中止' : '失败',
+      paused: '已暂停',
+      pending: '等待中',
+    };
+
+    const roundNums = Array.from(
+      new Set([
+        ...(run.messages || []).map((m) => m.round).filter((n) => n > 0),
+        run.round || 1,
+      ])
+    ).sort((a, b) => a - b);
+
+    const errInfo = run.errorInfo;
+    const isFailedState = run.status === 'failed' || run.status === 'review_failed' || run.status === 'aborted';
+
+    // Pending manual tasks for this run (preserves clipboard_relay / folder_bridge / web_bridge / mcp!)
+    const pendingForRun = state.pendingTasks.filter((t) => t.runId === run.id);
+
+    // Filter messages by round
+    const visibleMessages = (run.messages || []).filter((m) => {
+      if (state.runRoundFilter !== 'all' && Number(m.round) !== Number(state.runRoundFilter)) {
+        return false;
+      }
+      return true;
+    });
+
+    const activities = extractFriendlyActivities(run.logs, state.runRoundFilter);
+    const isActive = run.status === 'running' || run.status === 'paused' || run.status === 'waiting_input';
+
+    return `
+      <div class="run-page">
+        <!-- TOP TASK METADATA + VISUAL STEPPER -->
+        <div class="card run-meta-card">
+          <div class="run-meta-top">
+            <div style="min-width:0;flex:1;">
+              <div class="run-title-row">
+                <h2 class="run-title">${escapeHtml(run.title || run.pipelineName)}</h2>
+                <span class="badge ${meta.badge}"><span class="dot ${meta.dot}"></span>${escapeHtml(meta.label)}</span>
+                ${run.collabMode === 'code_review' ? `<span class="badge badge-purple">${icon('shield', 'svg-icon-sm')}只读模式</span>` : ''}
+                ${run.round > 1 ? `<span class="badge badge-muted">已返工 ${run.round - 1} 次</span>` : ''}
+                <button class="icon-btn" title="重命名任务" onclick="window.appUI.openRenameRunModal(${jsArg(run.id)})">${icon('edit', 'svg-icon-sm')}</button>
+              </div>
+              <div class="meta-strip" style="margin-top:8px;">
+                <span class="meta-item">${icon('folder', 'svg-icon-sm')}<span>${escapeHtml(run.workspaceDir || '未指定独立项目目录')}</span></span>
+                <span class="meta-item">${icon('users', 'svg-icon-sm')}<span>当前成员：${escapeHtml(currentAgent?.name || currentAgentId)}</span></span>
+                <span class="meta-item">${icon('refresh', 'svg-icon-sm')}<span>第 ${run.round || 1} / ${run.maxRounds || 1} 轮</span></span>
+                <span class="meta-item">${icon('clock', 'svg-icon-sm')}<span>累计耗时：${escapeHtml(elapsedText)}</span></span>
+                <span class="meta-item"><span>最后活动：${escapeHtml(formatRelativeTime(run.updatedAt))}</span></span>
+              </div>
+            </div>
+
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+              ${
+                run.status === 'completed'
+                  ? `<button class="btn btn-primary btn-sm" onclick="window.appUI.navigate('delivery', ${jsArg(run.id)})">${icon('package', 'svg-icon-sm')}<span>查看成果交付</span></button>`
+                  : ''
+              }
+              <a class="btn btn-secondary btn-sm" href="/api/runs/${encodeURIComponent(run.id)}/export" download="${escapeHtml(run.id)}.md">${icon('download', 'svg-icon-sm')}<span>导出报告</span></a>
+            </div>
+          </div>
+
+          <!-- Dynamic Visual Progress Stepper (Zero Fake Percentages) -->
+          <div class="stage-stepper" aria-label="任务执行阶段">
+            ${stages
+              .map((s, idx) => {
+                const icName =
+                  s.status === 'done'
+                    ? 'checkCircle'
+                    : s.status === 'failed'
+                      ? 'alertCircle'
+                      : s.status === 'paused'
+                        ? 'pause'
+                        : s.status === 'active'
+                          ? 'zap'
+                          : 'clock';
+                return `
+                  <span class="stage-node ${s.status}">
+                    ${icon(icName, 'svg-icon-sm')}
+                    <span>${escapeHtml(s.label)}</span>
+                    <span style="opacity:0.8;font-size:11.5px;">· ${stageStateLabel[s.status]}</span>
+                  </span>
+                  ${idx < stages.length - 1 ? `<span class="stage-arrow">${icon('chevronRight', 'svg-icon-sm')}</span>` : ''}
+                `;
+              })
+              .join('')}
+          </div>
+
+          ${
+            roundNums.length > 1
+              ? `
+            <div class="round-tabs">
+              <span class="muted" style="font-size:12px;">轮次筛选：</span>
+              <button class="round-tab ${state.runRoundFilter === 'all' ? 'active' : ''}" onclick="window.appUI.setRunRoundFilter('all')">全部轮次</button>
+              ${roundNums
+                .map(
+                  (rn) => `
+                <button class="round-tab ${String(state.runRoundFilter) === String(rn) ? 'active' : ''}" onclick="window.appUI.setRunRoundFilter(${rn})">第 ${rn} 轮${rn > 1 ? '（返工）' : ''}</button>
+              `
+                )
+                .join('')}
+            </div>
+          `
+              : ''
+          }
+        </div>
+
+        <!-- ERROR DIAGNOSIS & RECOVERY PANEL -->
+        ${
+          isFailedState && errInfo
+            ? `
+          <div class="error-card">
+            <div class="error-card-banner">
+              <div class="error-card-icon">${icon('alertTriangle')}</div>
+              <div style="min-width:0;flex:1;">
+                <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:4px;">
+                  <span class="badge badge-error">${escapeHtml(errInfo.categoryLabel)}</span>
+                  <span class="muted mono" style="font-size:11.5px;">${escapeHtml(run.id)}</span>
+                </div>
+                <h3 class="error-card-title">${escapeHtml(errInfo.title)}</h3>
+                <p class="error-card-summary">${escapeHtml(errInfo.summary)}</p>
+              </div>
+            </div>
+
+            <div class="error-card-body">
+              <div class="error-facts">
+                <div class="fact-box">
+                  <div class="fact-label">失败阶段</div>
+                  <div class="fact-val">${escapeHtml(errInfo.failedStageLabel)}</div>
+                </div>
+                <div class="fact-box">
+                  <div class="fact-label">已用时间</div>
+                  <div class="fact-val">${escapeHtml(errInfo.elapsedText)}</div>
+                </div>
+                <div class="fact-box">
+                  <div class="fact-label">执行成员</div>
+                  <div class="fact-val">${escapeHtml(errInfo.failedAgentName || '未记录')}</div>
+                </div>
+              </div>
+
+              <div class="muted" style="font-size:13.5px;">${escapeHtml(errInfo.detail)}</div>
+
+              ${
+                run.status === 'review_failed'
+                  ? `
+                <div class="takeover-box">
+                  <div style="font-size:13.5px;">
+                    <strong>审计未通过处理建议：</strong>默认推荐继续返工一轮，让开发 AI 按审计意见自动修复。
+                  </div>
+                  <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                    <button class="btn btn-primary btn-sm" onclick="window.appUI.takeoverExtraRound(${jsArg(run.id)})">继续返工（推荐）</button>
+                    <button class="btn btn-secondary btn-sm" onclick="window.appUI.openForceApproveModal(${jsArg(run.id)})">人工强制放行</button>
+                  </div>
+                </div>
+              `
+                  : ''
+              }
+
+              <div class="recovery-actions">
+                ${errInfo.recoveryActions
+                  .map(
+                    (act) => `
+                  <button
+                    class="btn ${act.primary ? 'btn-primary' : 'btn-secondary'} btn-sm"
+                    onclick="window.appUI.handleRecoveryAction(${jsArg(run.id)}, ${jsArg(act.id)})"
+                  >${escapeHtml(act.label)}</button>
+                `
+                  )
+                  .join('')}
+              </div>
+
+              ${
+                errInfo.rawError
+                  ? `
+                <details class="collapsible-tech" ${state.uiMode === 'pro' ? 'open' : ''}>
+                  <summary>查看原始技术报错信息</summary>
+                  <pre class="code-block">${escapeHtml(errInfo.rawError)}</pre>
+                </details>
+              `
+                  : ''
+              }
+            </div>
           </div>
         `
             : ''
         }
-        <textarea class="manual-reply-input" rows="3" placeholder="在这里粘贴「${escapeHtml(agent?.name || task.agentId)}」的回复..."></textarea>
-        <div style="display:flex;justify-content:flex-end;gap:8px;flex-wrap:wrap;">
-          <button class="btn-sm success submit-approve-btn">✅ APPROVE 并提交</button>
-          <button class="btn-sm warning submit-reject-btn">🔁 REJECT 退回重做</button>
-          <button class="btn-sm primary submit-reply-btn">📤 直接提交回复</button>
-        </div>
-      `;
 
-      const textarea = card.querySelector('.manual-reply-input');
-      card.querySelector('.copy-task-btn').addEventListener('click', async () => {
-        try {
-          await navigator.clipboard?.writeText(task.prompt).catch(() => {});
-          await api(`/api/tasks/${encodeURIComponent(task.id)}/recopy`, { method: 'POST', body: '{}' });
-          toast('已将提示词复制到系统剪贴板');
-        } catch (err) {
-          toast(`复制失败: ${err.message}`);
-        }
-      });
+        <!-- PENDING MANUAL / BRIDGE / CLIPBOARD TASK CARD (Preserves all 6+1 adapters) -->
+        ${pendingForRun
+          .map((t) => {
+            const target = getAgent(t.agentId);
+            return `
+              <div class="card" style="border-color:var(--warning);">
+                <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:10px;">
+                  <div>
+                    <span class="badge badge-warning">等待人工/桥接回传</span>
+                    <strong style="margin-left:8px;">目标成员：${escapeHtml(target?.name || t.agentId)}</strong>
+                    <span class="muted" style="font-size:12px;margin-left:6px;">通道：${escapeHtml(t.adapter)}</span>
+                  </div>
+                  <button class="btn btn-secondary btn-xs" onclick="window.appUI.recopyPendingTask(${jsArg(t.id)})">${icon('copy', 'svg-icon-sm')}<span>复制提示词</span></button>
+                </div>
+                <textarea id="reply_${escapeHtml(t.id)}" class="textarea" rows="4" style="width:100%;" placeholder="将外部 AI 的回复粘贴到这里提交..."></textarea>
+                <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:8px;flex-wrap:wrap;">
+                  <button class="btn btn-secondary btn-sm" onclick="window.appUI.submitManualTask(${jsArg(t.id)}, 'REJECT')">标记 REJECT 提交</button>
+                  <button class="btn btn-secondary btn-sm" onclick="window.appUI.submitManualTask(${jsArg(t.id)}, 'APPROVE')">标记 APPROVE 提交</button>
+                  <button class="btn btn-primary btn-sm" onclick="window.appUI.submitManualTask(${jsArg(t.id)})">提交回复</button>
+                </div>
+              </div>
+            `;
+          })
+          .join('')}
 
-      const acceptBtn = card.querySelector('.accept-clip-btn');
-      if (acceptBtn && candidate) {
-        acceptBtn.addEventListener('click', async () => {
-          try {
-            await api(`/api/tasks/${encodeURIComponent(task.id)}/reply`, {
-              method: 'POST',
-              body: JSON.stringify({ content: candidate.fullText }),
-            });
-            state.clipboardCandidate = null;
-            toast('已提交剪贴板回复');
-          } catch (err) {
-            toast(err.message);
+        <!-- REAL VERIFIABLE EXECUTION ACTIVITIES -->
+        <div class="activity-feed">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+            <span style="font-size:12.5px;font-weight:600;display:inline-flex;align-items:center;gap:6px;">
+              ${icon('terminal', 'svg-icon-sm')}
+              实时可验证执行事件（来自真实 CLI 工具调用与系统事件）
+            </span>
+            <button class="link-btn" onclick="window.appUI.openInspectorTab('terminal')">在详情栏查看完整日志</button>
+          </div>
+          ${
+            activities.length > 0
+              ? activities
+                  .slice(-8)
+                  .map((a) => {
+                    const ag = getAgent(a.agentId);
+                    return `
+                      <div class="activity-item">
+                        <span class="activity-item-left">
+                          <span class="dot dot-primary"></span>
+                          <span class="truncate"><strong>${escapeHtml(ag?.name || (a.agentId === 'hub' ? '系统' : a.agentId))}</strong>：${escapeHtml(a.text)}</span>
+                        </span>
+                        <span class="subtle" style="font-size:11.5px;flex-shrink:0;">${escapeHtml(formatRelativeTime(a.timestamp))}</span>
+                      </div>
+                    `;
+                  })
+                  .join('')
+              : `<div class="subtle" style="font-size:12.5px;">${
+                  isActive
+                    ? '任务已启动，正在等待 AI 工具调用或输出事件...'
+                    : '该任务记录未包含细粒度 CLI 工具事件流（已保留真实任务状态、消息与报错）。'
+                }</div>`
           }
-        });
-      }
+        </div>
 
-      const discardBtn = card.querySelector('.discard-clip-btn');
-      if (discardBtn) {
-        discardBtn.addEventListener('click', async () => {
-          state.clipboardCandidate = null;
-          await api('/api/clipboard/discard', {
-            method: 'POST',
-            body: JSON.stringify({ taskId: task.id }),
-          }).catch(() => {});
-          renderRelayZone();
-        });
-      }
+        <!-- AI GROUP CHAT STREAM -->
+        <div class="chat-stream">
+          ${visibleMessages
+            .map((msg) => {
+              if (msg.role === 'system' && msg.metadata?.kind === 'dispatch') {
+                const target = getAgent(msg.toAgentId);
+                return `
+                  <details class="collapsible-tech" ${state.uiMode === 'pro' ? '' : ''}>
+                    <summary>已向 ${escapeHtml(target?.name || msg.toAgentId)} 下发第 ${msg.round} 轮任务（${escapeHtml(msg.metadata?.stepName || msg.stepId)}） · 点击展开完整提示词</summary>
+                    <pre class="code-block">${escapeHtml(msg.content)}</pre>
+                  </details>
+                `;
+              }
 
-      const submitReply = async (verdict) => {
-        const content = textarea.value.trim();
-        if (!content) {
-          toast('请先粘贴或输入回复内容');
-          return;
-        }
-        try {
-          await api(`/api/tasks/${encodeURIComponent(task.id)}/reply`, {
-            method: 'POST',
-            body: JSON.stringify({ content, verdict }),
-          });
-          toast('已提交回复');
-        } catch (err) {
-          toast(err.message);
-        }
-      };
+              const isUser = msg.role === 'user';
+              const sender = isUser ? null : getAgent(msg.fromAgentId);
+              const senderName = isUser ? '你' : sender?.name || msg.fromAgentId;
+              const senderRole = isUser ? '任务发起者' : sender?.role || (msg.role === 'audit' ? '代码审计员' : 'AI 成员');
+              const avatarBg = isUser ? 'var(--primary)' : sender?.color || '#3b82f6';
+              const avatarText = isUser ? '我' : agentMonogram(sender);
+              const verdictBadge =
+                msg.verdict === 'APPROVE'
+                  ? `<span class="badge badge-success">审计通过</span>`
+                  : msg.verdict === 'REJECT'
+                    ? `<span class="badge badge-warning">退回返工</span>`
+                    : '';
 
-      card.querySelector('.submit-reply-btn').addEventListener('click', () => submitReply(undefined));
-      card.querySelector('.submit-approve-btn').addEventListener('click', () => submitReply('APPROVE'));
-      card.querySelector('.submit-reject-btn').addEventListener('click', () => submitReply('REJECT'));
+              return `
+                <div class="chat-msg">
+                  <div class="chat-avatar" style="background:${escapeHtml(avatarBg)};">${escapeHtml(avatarText)}</div>
+                  <div class="chat-bubble ${isUser ? 'user-bubble' : ''}">
+                    <div class="chat-bubble-head">
+                      <div class="chat-sender">
+                        <span class="chat-sender-name">${escapeHtml(senderName)}</span>
+                        <span class="chat-sender-role">${escapeHtml(senderRole)}</span>
+                        ${msg.round > 0 ? `<span class="badge badge-muted" style="font-size:11px;">第 ${msg.round} 轮</span>` : ''}
+                        ${verdictBadge}
+                      </div>
+                      <span class="subtle" style="font-size:12px;">
+                        ${escapeHtml(formatRelativeTime(msg.timestamp))}${msg.durationMs ? ` · 耗时 ${escapeHtml(formatDuration(msg.durationMs))}` : ''}
+                      </span>
+                    </div>
+                    <div class="chat-content">${escapeHtml(msg.content)}</div>
+                    ${
+                      state.uiMode === 'pro' && msg.metadata
+                        ? `
+                      <details class="collapsible-tech" style="margin-top:10px;">
+                        <summary>专业模式：查看原始执行元数据 (JSON)</summary>
+                        <pre class="code-block">${escapeHtml(JSON.stringify(msg.metadata, null, 2))}</pre>
+                      </details>
+                    `
+                        : ''
+                    }
+                  </div>
+                </div>
+              `;
+            })
+            .join('')}
+        </div>
 
-      zone.appendChild(card);
-    }
-  }
-
-  function renderRunLogs(run) {
-    const details = $('liveLogsDetails');
-    const pre = $('liveLogsOutput');
-    const countSpan = $('liveLogsCount');
-    const logs = run?.logs || [];
-    if (!run || logs.length === 0) {
-      details.classList.add('hidden');
-      countSpan.textContent = '0';
-      pre.textContent = '';
-      return;
-    }
-    details.classList.remove('hidden');
-    countSpan.textContent = String(logs.length);
-    pre.textContent = logs
-      .map(
-        (l) =>
-          `[${new Date(l.timestamp).toLocaleTimeString()}] [R${l.round}] [${l.agentId}/${l.stream}] ${l.text}`
-      )
-      .join('\n');
-    pre.scrollTop = pre.scrollHeight;
-  }
-
-  function renderDeliveryBox(run) {
-    const box = $('deliverySummaryBox');
-    const d = run?.delivery;
-    if (!d) {
-      box.classList.add('hidden');
-      box.innerHTML = '';
-      return;
-    }
-    box.classList.remove('hidden');
-    const provHtml = (d.provenance || [])
-      .map(
-        (p) =>
-          `<span class="adapter-tag">${escapeHtml(p.agentName)}: ${escapeHtml(p.model || '-')} (${escapeHtml(p.billingSource || p.authSource || p.adapter)})</span>`
-      )
-      .join(' ');
-    const filesText = d.changedFiles?.length ? d.changedFiles.join(', ') : '无 Git 变更';
-    const testText = d.latestTestResult
-      ? `${d.latestTestResult.command} → exit ${d.latestTestResult.exitCode}`
-      : '未配置测试命令';
-    box.innerHTML = `
-      <div><strong>📦 交付摘要</strong> · 最终状态: <b>${escapeHtml(d.status)}</b>${d.finalVerdict ? ` · 审计结论: <b>${escapeHtml(d.finalVerdict)}</b>` : ''}</div>
-      <div>变更文件: ${escapeHtml(filesText)} · 测试结果: ${escapeHtml(testText)}</div>
-      <div style="display:flex;gap:6px;flex-wrap:wrap;">${provHtml}</div>
+        <!-- FIXED BOTTOM CHAT COMPOSER / LIVE CONTROLS -->
+        <div class="chat-composer">
+          <input
+            id="runChatInput"
+            type="text"
+            class="chat-composer-input"
+            value="${escapeHtml(state.draft.chatInput)}"
+            placeholder="${isActive ? '随时输入补充要求或人工指导，将在下一轮/下一步注入...' : '输入补充修改要求，点击右侧基于当前任务发起继续修改...'}"
+            oninput="window.appUI.setDraft('chatInput', this.value)"
+            onkeydown="if(event.key==='Enter'){event.preventDefault();window.appUI.sendRunMessage(${jsArg(run.id)});}"
+          />
+          <button class="btn btn-primary btn-sm" onclick="window.appUI.sendRunMessage(${jsArg(run.id)})">
+            ${icon('send', 'svg-icon-sm')}<span>${isActive ? '发送补充要求' : '继续修改'}</span>
+          </button>
+          ${
+            run.status === 'running'
+              ? `<button class="btn btn-secondary btn-sm" onclick="window.appUI.runControl(${jsArg(run.id)}, 'pause')">${icon('pause', 'svg-icon-sm')}<span>暂停</span></button>`
+              : ''
+          }
+          ${
+            run.status === 'paused'
+              ? `<button class="btn btn-secondary btn-sm" onclick="window.appUI.runControl(${jsArg(run.id)}, 'resume')">${icon('play', 'svg-icon-sm')}<span>继续</span></button>`
+              : ''
+          }
+          ${
+            isActive
+              ? `<button class="btn btn-danger btn-sm" onclick="window.appUI.runControl(${jsArg(run.id)}, 'abort')">${icon('square', 'svg-icon-sm')}<span>中止</span></button>`
+              : ''
+          }
+        </div>
+      </div>
     `;
   }
 
-  function renderActiveRun() {
-    const run = state.runs.find((r) => r.id === state.selectedRunId);
-    if (!run) {
-      $('activeRunTitle').textContent = '等待发起协作任务';
-      $('activeRunMeta').textContent = '';
-      $('runControls').style.display = 'none';
-      $('stepProgressBar').classList.add('hidden');
-      $('reviewFailedBanner').classList.add('hidden');
-      $('deliverySummaryBox').classList.add('hidden');
-      $('liveLogsDetails').classList.add('hidden');
-      $('injectBar').classList.add('hidden');
+  // ------------------------------------------------------------------------
+  // 10. Right Detail Inspector (Folded by Default, Drag-Resizable, 9 Tabs)
+  // ------------------------------------------------------------------------
+  function renderRightInspector() {
+    const panel = document.getElementById('rightInspector');
+    const resizer = document.getElementById('inspectorResizer');
+    if (!panel || !resizer) return;
+
+    const applicable = (state.route.page === 'run' || state.route.page === 'delivery') && Boolean(state.route.id);
+    if (!applicable || !state.inspectorOpen) {
+      panel.classList.add('hidden');
+      resizer.classList.add('hidden');
       return;
     }
 
-    $('activeRunTitle').textContent = `${run.pipelineName}`;
-    $('activeRunMeta').textContent = `ID: ${run.id} · 状态: ${run.status} · 第 ${run.round}/${run.maxRounds} 轮${run.workspaceDir ? ` · 目录: ${run.workspaceDir}` : ''}${run.error ? ` · ${run.error}` : ''}`;
-    $('runControls').style.display = 'flex';
+    panel.classList.remove('hidden');
+    resizer.classList.remove('hidden');
+    panel.style.width = `${state.inspectorWidth}px`;
 
-    const isActive = run.status === 'running' || run.status === 'paused' || run.status === 'waiting_input';
-    $('pauseRunBtn').style.display = run.status === 'running' ? 'inline-block' : 'none';
-    $('resumeRunBtn').style.display = run.status === 'paused' ? 'inline-block' : 'none';
-    $('abortRunBtn').style.display = isActive ? 'inline-block' : 'none';
-    $('injectBar').classList.toggle('hidden', !isActive);
-
-    const rfBanner = $('reviewFailedBanner');
-    if (run.status === 'review_failed') {
-      rfBanner.classList.remove('hidden');
-      $('reviewFailedReason').textContent = run.error || '达到最大轮次或结论格式无法识别';
-    } else {
-      rfBanner.classList.add('hidden');
+    const run = getRunById(state.route.id);
+    if (!run) {
+      panel.innerHTML = `<div class="inspector-body"><p class="muted">暂无任务数据</p></div>`;
+      return;
     }
 
-    renderDeliveryBox(run);
-    renderRunLogs(run);
+    const wsInfo = state.workspaceCache.get(run.id);
+    const allTabs = [
+      { id: 'progress', label: '执行进度', core: true },
+      { id: 'files', label: '文件树', core: false },
+      { id: 'changes', label: '文件变更', core: true },
+      { id: 'diff', label: 'Git Diff', core: true },
+      { id: 'tests', label: '测试结果', core: true },
+      { id: 'audit', label: '审计意见', core: true },
+      { id: 'terminal', label: '实时终端', core: false },
+      { id: 'preview', label: '成果预览', core: false },
+      { id: 'usage', label: '模型与用量', core: false },
+    ];
+    const tabs = state.uiMode === 'pro' ? allTabs : allTabs; // Keep all 9 accessible while defaulting to progress
 
-    const pipe = state.pipelines.find((p) => p.id === run.pipelineId);
-    const bar = $('stepProgressBar');
-    if (pipe && pipe.steps.length > 0) {
-      bar.classList.remove('hidden');
-      bar.innerHTML = '';
-      const activeIdx = pipe.steps.findIndex((s) => s.id === run.currentStepId);
-      pipe.steps.forEach((step, idx) => {
-        const agent = getAgent(step.agentId);
-        const chip = document.createElement('div');
-        const isCurrent = isActive && step.id === run.currentStepId;
-        const isDone = run.status === 'completed' || (activeIdx > idx && isActive);
-        chip.className = `step-chip ${isCurrent ? 'active' : isDone ? 'done' : ''}`;
-        chip.textContent = `${idx + 1}. ${step.name} (${agent?.name || step.agentId})`;
-        bar.appendChild(chip);
-      });
-    } else {
-      bar.classList.add('hidden');
-    }
-
-    const stream = $('messageStream');
-    stream.innerHTML = '';
-    for (const msg of run.messages) {
-      const fromAgent = getAgent(msg.fromAgentId);
-      const toAgent = getAgent(msg.toAgentId);
-      const isDispatch = msg.role === 'system' && msg.metadata?.kind === 'dispatch';
-      const color = fromAgent?.color || (msg.fromAgentId === 'human' ? '#38bdf8' : '#64748b');
-
-      const card = document.createElement('div');
-      card.className = `msg-card ${isDispatch ? 'dispatch' : ''}`;
-      card.style.borderLeftColor = color;
-      card.innerHTML = `
-        <div class="msg-header">
-          <div class="msg-route">
-            <span style="color:${escapeHtml(color)}">${escapeHtml(fromAgent?.name || msg.fromAgentId)}</span>
-            <span style="color:#64748b;">→</span>
-            <span>${escapeHtml(toAgent?.name || msg.toAgentId)}</span>
-            <span style="color:#64748b;font-weight:400;">· 第 ${msg.round} 轮${isDispatch ? ' (下发指令)' : ''}</span>
-            ${msg.verdict ? `<span class="verdict-badge ${msg.verdict}">${msg.verdict}</span>` : ''}
-            ${msg.metadata?.model ? `<span class="adapter-tag">${escapeHtml(msg.metadata.model)}</span>` : ''}
-          </div>
-          <div style="color:#94a3b8;font-size:11px;">
-            ${msg.durationMs ? `${(msg.durationMs / 1000).toFixed(1)}s · ` : ''}${new Date(msg.timestamp).toLocaleTimeString()}
+    let bodyHtml = '';
+    if (state.inspectorTab === 'progress') {
+      const stages = buildDynamicStages(run);
+      const activities = extractFriendlyActivities(run.logs, 'all');
+      bodyHtml = `
+        <div class="card-subtle">
+          <div style="font-weight:600;margin-bottom:8px;">当前阶段</div>
+          <div style="display:flex;flex-direction:column;gap:6px;">
+            ${stages
+              .map(
+                (s) => `
+              <div style="display:flex;align-items:center;justify-content:space-between;">
+                <span>${escapeHtml(s.label)}</span>
+                <span class="badge ${s.status === 'done' ? 'badge-success' : s.status === 'failed' ? 'badge-error' : s.status === 'active' ? 'badge-primary' : 'badge-muted'}">${s.status === 'done' ? '已完成' : s.status === 'failed' ? '异常/未通过' : s.status === 'active' ? '执行中' : '等待中'}</span>
+              </div>
+            `
+              )
+              .join('')}
           </div>
         </div>
-        <div class="msg-body">${renderSafeMarkdown(msg.content)}</div>
-      `;
-      stream.appendChild(card);
-    }
-    stream.scrollTop = stream.scrollHeight;
-  }
-
-  function openModal(title, renderFn) {
-    $('modalTitle').textContent = title;
-    const body = $('modalBody');
-    body.innerHTML = '';
-    renderFn(body);
-    $('modalBackdrop').classList.remove('hidden');
-  }
-
-  function closeModal() {
-    $('modalBackdrop').classList.add('hidden');
-  }
-
-  $('modalCloseBtn').addEventListener('click', closeModal);
-  $('modalBackdrop').addEventListener('click', (e) => {
-    if (e.target === $('modalBackdrop')) closeModal();
-  });
-
-  function openAgentModal(existing) {
-    const isNew = !existing;
-    const agent = existing
-      ? JSON.parse(JSON.stringify(existing))
-      : {
-          id: `agent-${Date.now().toString(36)}`,
-          name: '',
-          role: '',
-          color: '#38bdf8',
-          avatar: 'AI',
-          adapter: 'cli',
-          systemPrompt: '',
-          config: { cliPreset: 'generic' },
-        };
-
-    openModal(isNew ? '新增 AI 成员' : `配置成员：${agent.name}`, (body) => {
-      body.innerHTML = `
-        <div class="form-grid">
-          <div><label>成员 ID (唯一英文标识)</label><input id="agId" type="text" value="${escapeHtml(agent.id)}" ${isNew ? '' : 'disabled'} /></div>
-          <div><label>显示名称</label><input id="agName" type="text" value="${escapeHtml(agent.name)}" placeholder="如 大肥鱼 DeepSeek-V4.1-Flash" /></div>
-          <div><label>角色分工</label><input id="agRole" type="text" value="${escapeHtml(agent.role)}" placeholder="如 执行开发 / 严肃审计官" /></div>
-          <div><label>代表色 & 图标</label><div style="display:flex;gap:6px;"><input id="agColor" type="text" value="${escapeHtml(agent.color)}" style="flex:1;" /><input id="agAvatar" type="text" value="${escapeHtml(agent.avatar)}" style="width:70px;" /></div></div>
-        </div>
-        <div>
-          <label>通信适配器</label>
-          <select id="agAdapter">
-            <option value="cli">原生命令行 CLI（DeepSeek Harness / Codex / 自定义命令，全自动）</option>
-            <option value="mcp">MCP 接口（Antigravity / Cursor / Claude）</option>
-            <option value="api">REST API（OpenAI 兼容 / Gemini API）</option>
-            <option value="web_bridge">浏览器桥接（网页版 AI）</option>
-            <option value="clipboard_relay">剪贴板中继（通用手动兜底）</option>
-            <option value="folder_bridge">文件夹桥接（inbox/outbox 文件交换）</option>
-            <option value="desktop_ui">desktop_ui 桌面模拟（预留未来扩展备用）</option>
-          </select>
-        </div>
-        <div id="adapterSpecificFields"></div>
-        <div>
-          <label>默认角色 System Prompt</label>
-          <textarea id="agSysPrompt" rows="3">${escapeHtml(agent.systemPrompt || '')}</textarea>
-        </div>
-        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
-          <div>
-            ${!isNew ? `<button class="btn danger" id="agDeleteBtn">删除成员</button>` : ''}
-            ${!isNew ? `<button class="btn secondary" id="agTestBtn">🧪 真实发送测试</button>` : ''}
-          </div>
-          <div style="display:flex;gap:8px;">
-            <button class="btn secondary" id="agCancelBtn">取消</button>
-            <button class="btn primary" id="agSaveBtn">保存配置</button>
-          </div>
+        <div class="card-subtle">
+          <div style="font-weight:600;margin-bottom:6px;">已采集事件（${activities.length}）</div>
+          ${
+            activities.length > 0
+              ? activities
+                  .slice(-10)
+                  .map((a) => `<div class="muted" style="font-size:12px;margin-top:4px;">· ${escapeHtml(a.text)}</div>`)
+                  .join('')
+              : `<div class="subtle" style="font-size:12px;">暂无细粒度事件日志</div>`
+          }
         </div>
       `;
-
-      const adapterSel = body.querySelector('#agAdapter');
-      adapterSel.value = agent.adapter;
-      const fieldsDiv = body.querySelector('#adapterSpecificFields');
-
-      function renderAdapterFields() {
-        const type = adapterSel.value;
-        const c = agent.config || {};
-        if (type === 'cli') {
-          const preset = c.cliPreset || 'generic';
-          fieldsDiv.innerHTML = `
-            <div class="form-grid">
-              <div>
-                <label>CLI 预设类型</label>
-                <select id="cfgCliPreset">
-                  <option value="dsh">原生 DeepSeek Harness (dsh headless -)</option>
-                  <option value="codex">原生 Codex (codex exec -)</option>
-                  <option value="generic">通用命令行工具</option>
-                </select>
-              </div>
-              <div><label>模型名称（留空沿用客户端默认）</label><input id="cfgCliModel" type="text" value="${escapeHtml(c.cliModel || '')}" placeholder="如 deepseek-flash / gpt-6.3-astra" /></div>
-            </div>
-            <div id="cliPresetExtraFields" style="margin-top:8px;"></div>
-            <div class="form-grid" style="margin-top:8px;">
-              <div><label>默认工作目录</label><input id="cfgCliCwd" type="text" value="${escapeHtml(c.cliCwd || '')}" placeholder="留空则使用任务启动时选择的目录" /></div>
-              <div><label>超时时间（秒）</label><input id="cfgCliTimeout" type="number" min="10" max="3600" value="${escapeHtml(String(c.cliTimeoutSec || 900))}" /></div>
-              <div><label>指定会话 ID（可选）</label><input id="cfgCliSession" type="text" value="${escapeHtml(c.cliSessionId || '')}" placeholder="留空自动新建会话" /></div>
-              <div style="display:flex;flex-direction:column;justify-content:end;gap:4px;">
-                <label class="checkbox-inline" style="margin:0;"><input id="cfgCliReuse" type="checkbox" ${c.cliReuseSession ? 'checked' : ''} /><span>返工轮复用同一会话</span></label>
-                <label class="checkbox-inline" style="margin:0;"><input id="cfgCliJson" type="checkbox" ${c.cliUseJsonEvents !== false ? 'checked' : ''} /><span>启用 JSONL 事件日志流</span></label>
-              </div>
-            </div>
-          `;
-          const presetSel = fieldsDiv.querySelector('#cfgCliPreset');
-          presetSel.value = preset;
-          const extraDiv = fieldsDiv.querySelector('#cliPresetExtraFields');
-
-          function renderPresetExtra() {
-            const p = presetSel.value;
-            if (p === 'dsh') {
-              extraDiv.innerHTML = `
-                <div class="form-grid">
-                  <div><label>Node.js 路径</label><input id="cfgNodePath" type="text" value="${escapeHtml(c.nodePath || '')}" placeholder="自动检测 H:\\Nodejs\\node.exe" /></div>
-                  <div><label>dsh 入口脚本 (bin.js)</label><input id="cfgDshBin" type="text" value="${escapeHtml(c.dshBinPath || '')}" placeholder="自动检测 dsh/lib/bin.js" /></div>
-                  <div><label>授权/Provider</label><select id="cfgDshProvider"><option value="deepseek-account">deepseek-account（复用桌面账号登录）</option><option value="deepseek-official">deepseek-official（API Key）</option></select></div>
-                  <div><label>推理强度</label><input id="cfgDshEffort" type="text" value="${escapeHtml(c.dshReasoningEffort || 'high')}" /></div>
-                </div>
-              `;
-              extraDiv.querySelector('#cfgDshProvider').value = c.dshProvider || 'deepseek-account';
-            } else if (p === 'codex') {
-              extraDiv.innerHTML = `
-                <div class="form-grid">
-                  <div><label>codex 可执行文件（留空每次自动探测新版）</label><input id="cfgCliCmd" type="text" value="${escapeHtml(c.cliCommand || '')}" /></div>
-                  <div><label>沙箱策略</label><select id="cfgCodexSandbox"><option value="read-only">read-only（审计只读推荐）</option><option value="workspace-write">workspace-write（允许修改工作区）</option><option value="danger-full-access">danger-full-access</option></select></div>
-                </div>
-              `;
-              extraDiv.querySelector('#cfgCodexSandbox').value = c.codexSandbox || 'read-only';
-            } else {
-              extraDiv.innerHTML = `
-                <div class="form-grid">
-                  <div><label>命令 / 可执行文件</label><input id="cfgCliCmd" type="text" value="${escapeHtml(c.cliCommand || '')}" /></div>
-                  <div><label>输入方式</label><select id="cfgCliMode"><option value="stdin">标准输入 (stdin)</option><option value="arg">命令行参数 ({{prompt}})</option></select></div>
-                  <div style="grid-column:span 2;"><label>参数列表（空格分隔）</label><input id="cfgCliArgs" type="text" value="${escapeHtml((c.cliArgs || []).join(' '))}" /></div>
-                </div>
-              `;
-              extraDiv.querySelector('#cfgCliMode').value = c.cliInputMode || 'stdin';
+    } else if (state.inspectorTab === 'files') {
+      if (!wsInfo) {
+        bodyHtml = `<div class="muted">正在读取工作区文件树...</div>`;
+        void fetchRunWorkspace(run.id, true);
+      } else if (!wsInfo.exists) {
+        bodyHtml = `<div class="muted">该任务未绑定本地目录或目录不存在。</div>`;
+      } else {
+        bodyHtml = `
+          <div class="mono subtle" style="font-size:11.5px;word-break:break-all;">${escapeHtml(wsInfo.workspaceDir)}</div>
+          <div style="display:flex;flex-direction:column;gap:4px;">
+            ${
+              wsInfo.files.length > 0
+                ? wsInfo.files
+                    .map(
+                      (f) => `
+                  <div style="display:flex;justify-content:space-between;gap:8px;font-size:12.5px;padding:3px 6px;border-radius:6px;background:var(--surface);">
+                    <span class="mono truncate">${f.isDir ? '[目录] ' : ''}${escapeHtml(f.path)}</span>
+                    ${!f.isDir ? `<span class="subtle" style="flex-shrink:0;">${(f.size / 1024).toFixed(1)} KB</span>` : ''}
+                  </div>
+                `
+                    )
+                    .join('')
+                : `<div class="subtle">目录中暂无文件</div>`
             }
-          }
-          renderPresetExtra();
-          presetSel.addEventListener('change', renderPresetExtra);
-        } else if (type === 'api') {
-          fieldsDiv.innerHTML = `
-            <div class="form-grid">
-              <div><label>API 格式</label><select id="cfgApiFormat"><option value="openai">OpenAI 兼容 (DeepSeek / OpenAI / vLLM)</option><option value="gemini">Google Gemini REST</option></select></div>
-              <div><label>模型名称</label><input id="cfgModel" type="text" value="${escapeHtml(c.model || '')}" placeholder="如 deepseek-chat / gpt-4o" /></div>
-              <div><label>Base URL</label><input id="cfgApiBase" type="text" value="${escapeHtml(c.apiBaseUrl || '')}" placeholder="如 https://api.deepseek.com/v1" /></div>
-              <div><label>API Key</label><input id="cfgApiKey" type="password" value="${escapeHtml(c.apiKey || '')}" placeholder="sk-..." /></div>
-            </div>
-          `;
-          fieldsDiv.querySelector('#cfgApiFormat').value = c.apiFormat || 'openai';
-        } else if (type === 'clipboard_relay') {
-          fieldsDiv.innerHTML = `
-            <label class="checkbox-inline" style="margin-top:4px;">
-              <input id="cfgClipAuto" type="checkbox" ${c.clipboardAutoForward ? 'checked' : ''} />
-              <span>自动采纳剪贴板变化并转发给下一位（不勾选则先在界面预览确认）</span>
-            </label>
-          `;
-        } else if (type === 'folder_bridge') {
-          fieldsDiv.innerHTML = `
-            <div><label>桥接根目录（留空使用数据目录下的 bridge-folders）</label><input id="cfgFolderDir" type="text" value="${escapeHtml(c.folderDir || '')}" /></div>
-          `;
-        } else if (type === 'web_bridge') {
-          fieldsDiv.innerHTML = `
-            <div><label>目标网页提示地址（可选）</label><input id="cfgWebUrl" type="text" value="${escapeHtml(c.webUrlHint || '')}" placeholder="https://chat.deepseek.com" /></div>
-          `;
-        } else if (type === 'desktop_ui') {
-          fieldsDiv.innerHTML = `<div class="hint-text">desktop_ui 为未来兼容完全封闭桌面软件的预留通道，当前尚未启用。</div>`;
-        } else {
-          fieldsDiv.innerHTML = `<div class="hint-text">请使用「Antigravity MCP 配置」将该 Hub 接入客户端。</div>`;
-        }
+          </div>
+        `;
       }
-
-      renderAdapterFields();
-      adapterSel.addEventListener('change', renderAdapterFields);
-
-      body.querySelector('#agCancelBtn').addEventListener('click', closeModal);
-      body.querySelector('#agSaveBtn').addEventListener('click', async () => {
-        const nextConfig = { ...(agent.config || {}) };
-        const type = adapterSel.value;
-        if (type === 'cli') {
-          const preset = fieldsDiv.querySelector('#cfgCliPreset').value;
-          nextConfig.cliPreset = preset;
-          nextConfig.cliModel = fieldsDiv.querySelector('#cfgCliModel').value.trim();
-          nextConfig.cliCwd = fieldsDiv.querySelector('#cfgCliCwd').value.trim();
-          nextConfig.cliTimeoutSec = Number(fieldsDiv.querySelector('#cfgCliTimeout').value) || 900;
-          nextConfig.cliSessionId = fieldsDiv.querySelector('#cfgCliSession').value.trim();
-          nextConfig.cliReuseSession = fieldsDiv.querySelector('#cfgCliReuse').checked;
-          nextConfig.cliUseJsonEvents = fieldsDiv.querySelector('#cfgCliJson').checked;
-          if (preset === 'dsh') {
-            nextConfig.nodePath = fieldsDiv.querySelector('#cfgNodePath').value.trim();
-            nextConfig.dshBinPath = fieldsDiv.querySelector('#cfgDshBin').value.trim();
-            nextConfig.dshProvider = fieldsDiv.querySelector('#cfgDshProvider').value;
-            nextConfig.dshReasoningEffort = fieldsDiv.querySelector('#cfgDshEffort').value.trim() || 'high';
-          } else if (preset === 'codex') {
-            nextConfig.cliCommand = fieldsDiv.querySelector('#cfgCliCmd').value.trim();
-            nextConfig.codexSandbox = fieldsDiv.querySelector('#cfgCodexSandbox').value;
-          } else {
-            nextConfig.cliCommand = fieldsDiv.querySelector('#cfgCliCmd').value.trim();
-            nextConfig.cliInputMode = fieldsDiv.querySelector('#cfgCliMode').value;
-            const rawArgs = fieldsDiv.querySelector('#cfgCliArgs').value.trim();
-            nextConfig.cliArgs = rawArgs ? rawArgs.split(/\s+/) : [];
-          }
-        } else if (type === 'api') {
-          nextConfig.apiFormat = fieldsDiv.querySelector('#cfgApiFormat').value;
-          nextConfig.model = fieldsDiv.querySelector('#cfgModel').value.trim();
-          nextConfig.apiBaseUrl = fieldsDiv.querySelector('#cfgApiBase').value.trim();
-          nextConfig.apiKey = fieldsDiv.querySelector('#cfgApiKey').value.trim();
-        } else if (type === 'clipboard_relay') {
-          nextConfig.clipboardAutoForward = fieldsDiv.querySelector('#cfgClipAuto').checked;
-        } else if (type === 'folder_bridge') {
-          nextConfig.folderDir = fieldsDiv.querySelector('#cfgFolderDir').value.trim();
-        } else if (type === 'web_bridge') {
-          nextConfig.webUrlHint = fieldsDiv.querySelector('#cfgWebUrl').value.trim();
+    } else if (state.inspectorTab === 'changes') {
+      const files = wsInfo?.changedFiles?.length ? wsInfo.changedFiles : run.delivery?.changedFiles || [];
+      bodyHtml = `
+        <div style="display:flex;justify-content:space-between;align-items:center;">
+          <strong>变更文件（${files.length}）</strong>
+          ${run.workspaceDir ? `<button class="link-btn" onclick="window.appUI.openLocalFolder(${jsArg(run.workspaceDir)})">打开文件夹</button>` : ''}
+        </div>
+        ${
+          files.length > 0
+            ? files.map((f) => `<div class="card-subtle mono" style="padding:7px 10px;font-size:12px;">${escapeHtml(f)}</div>`).join('')
+            : `<div class="muted">暂未检测到 Git 变更文件记录。</div>`
         }
-
-        const payload = {
-          id: body.querySelector('#agId').value.trim(),
-          name: body.querySelector('#agName').value.trim(),
-          role: body.querySelector('#agRole').value.trim(),
-          color: body.querySelector('#agColor').value.trim() || '#38bdf8',
-          avatar: body.querySelector('#agAvatar').value.trim() || 'AI',
-          adapter: type,
-          systemPrompt: body.querySelector('#agSysPrompt').value,
-          config: nextConfig,
-        };
-
-        try {
-          if (isNew) {
-            await api('/api/agents', { method: 'POST', body: JSON.stringify(payload) });
-          } else {
-            await api(`/api/agents/${encodeURIComponent(agent.id)}`, {
-              method: 'PUT',
-              body: JSON.stringify(payload),
-            });
-          }
-          closeModal();
-          toast('成员配置已保存');
-        } catch (err) {
-          toast(err.message);
+      `;
+    } else if (state.inspectorTab === 'diff') {
+      const diffText =
+        wsInfo?.gitDiff ||
+        [...(run.roundSnapshots || [])].reverse().find((s) => s.gitDiff)?.gitDiff ||
+        '';
+      if (!diffText) {
+        bodyHtml = `<div class="muted">暂无可展示的 Git Diff 快照。</div>`;
+      } else {
+        const colored = diffText
+          .split('\n')
+          .slice(0, 400)
+          .map((line) => {
+            const safe = escapeHtml(line);
+            if (line.startsWith('+') && !line.startsWith('+++')) return `<span class="diff-line-add">${safe}</span>`;
+            if (line.startsWith('-') && !line.startsWith('---')) return `<span class="diff-line-del">${safe}</span>`;
+            if (line.startsWith('@@')) return `<span class="diff-line-hunk">${safe}</span>`;
+            return safe;
+          })
+          .join('\n');
+        bodyHtml = `<pre class="code-block">${colored}</pre>`;
+      }
+    } else if (state.inspectorTab === 'tests') {
+      const tr = run.delivery?.latestTestResult || [...(run.roundSnapshots || [])].reverse().find((s) => s.testCommand);
+      if (!tr) {
+        bodyHtml = `<div class="muted">本任务未配置自动测试命令或尚未执行测试。</div>`;
+      } else {
+        const code = tr.exitCode ?? tr.testExitCode ?? 0;
+        const cmd = tr.command ?? tr.testCommand ?? '';
+        const out = tr.output ?? tr.testOutput ?? '';
+        bodyHtml = `
+          <div style="display:flex;align-items:center;justify-content:space-between;">
+            <span class="mono" style="font-size:12px;">${escapeHtml(cmd)}</span>
+            <span class="badge ${code === 0 ? 'badge-success' : 'badge-error'}">${code === 0 ? '通过 (0)' : `失败 (${code})`}</span>
+          </div>
+          <pre class="code-block">${escapeHtml(out)}</pre>
+        `;
+      }
+    } else if (state.inspectorTab === 'audit') {
+      const audits = (run.messages || []).filter((m) => m.role === 'audit' || m.stepId === 'readonly-review');
+      bodyHtml =
+        audits.length > 0
+          ? audits
+              .map(
+                (a) => `
+              <div class="card-subtle">
+                <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+                  <strong>第 ${a.round} 轮</strong>
+                  ${a.verdict ? `<span class="badge ${a.verdict === 'APPROVE' ? 'badge-success' : 'badge-warning'}">${a.verdict === 'APPROVE' ? '通过' : '退回返工'}</span>` : ''}
+                </div>
+                <div style="white-space:pre-wrap;font-size:12.5px;">${escapeHtml(a.content.slice(0, 1200))}</div>
+              </div>
+            `
+              )
+              .join('')
+          : `<div class="muted">尚未产生审计或代码审查意见。</div>`;
+    } else if (state.inspectorTab === 'terminal') {
+      const logs = run.logs || [];
+      bodyHtml = `
+        <div style="display:flex;justify-content:space-between;align-items:center;">
+          <strong>真实执行日志（${logs.length} 条）</strong>
+        </div>
+        ${
+          logs.length > 0
+            ? `<pre class="code-block">${logs
+                .map((l) => `[${new Date(l.timestamp).toLocaleTimeString('zh-CN')}] [${l.agentId}/${l.stream}] ${escapeHtml(l.text)}`)
+                .join('\n')}</pre>`
+            : `<div class="muted">该任务无原始终端日志输出。${run.error ? `\n原始错误：${escapeHtml(run.error)}` : ''}</div>`
         }
-      });
-
-      const delBtn = body.querySelector('#agDeleteBtn');
-      if (delBtn) {
-        delBtn.addEventListener('click', async () => {
-          try {
-            await api(`/api/agents/${encodeURIComponent(agent.id)}`, { method: 'DELETE' });
-            closeModal();
-            toast('已删除成员');
-          } catch (err) {
-            toast(err.message);
-          }
-        });
+      `;
+    } else if (state.inspectorTab === 'preview') {
+      if (wsInfo?.previewUrl) {
+        bodyHtml = `
+          <div style="display:flex;justify-content:space-between;align-items:center;">
+            <span class="muted">检测到网页入口：<code>${escapeHtml(wsInfo.previewEntry)}</code></span>
+            <a class="link-btn" href="${escapeHtml(wsInfo.previewUrl)}" target="_blank" rel="noopener">新窗口打开</a>
+          </div>
+          <iframe src="${escapeHtml(wsInfo.previewUrl)}" style="width:100%;height:380px;border:1px solid var(--border);border-radius:10px;background:#fff;" title="本地网页成果预览"></iframe>
+        `;
+      } else {
+        bodyHtml = `<div class="muted">当前任务目录中未检测到 <code>index.html</code> 网页入口。</div>`;
       }
+    } else if (state.inspectorTab === 'usage') {
+      const prov = run.delivery?.provenance || [];
+      bodyHtml =
+        prov.length > 0
+          ? prov
+              .map(
+                (p) => `
+              <div class="card-subtle">
+                <div style="font-weight:600;">${escapeHtml(p.agentName)}</div>
+                <div class="muted" style="font-size:12px;margin-top:4px;">
+                  模型：<code>${escapeHtml(p.model || '未返回')}</code><br/>
+                  授权：${escapeHtml(p.authSource || '—')}<br/>
+                  费用来源：${escapeHtml(p.billingSource || '—')}<br/>
+                  Token 用量：${
+                    p.usage && (p.usage.totalTokens || p.usage.inputTokens || p.usage.outputTokens)
+                      ? `输入 ${p.usage.inputTokens ?? '-'} / 输出 ${p.usage.outputTokens ?? '-'} / 总计 ${p.usage.totalTokens ?? '-'}`
+                      : 'CLI 未返回 Token 明细'
+                  }
+                </div>
+              </div>
+            `
+              )
+              .join('')
+          : `<div class="muted">尚未采集到真实模型与用量记录。</div>`;
+    }
 
-      const testBtn = body.querySelector('#agTestBtn');
-      if (testBtn) {
-        testBtn.addEventListener('click', async () => {
-          testBtn.disabled = true;
-          try {
-            const res = await api(`/api/agents/${encodeURIComponent(agent.id)}/test`, {
-              method: 'POST',
-              body: '{}',
-            });
-            toast(res.reply ? `真实回复: ${res.reply.slice(0, 80)}` : res.message || '测试完成');
-          } catch (err) {
-            toast(`测试失败: ${err.message}`);
-          } finally {
-            testBtn.disabled = false;
-          }
-        });
-      }
-    });
+    panel.innerHTML = `
+      <div class="inspector-header">
+        <strong style="font-size:13.5px;">实时任务详情</strong>
+        <button class="icon-btn" title="收起详情栏" onclick="window.appUI.toggleInspector()">${icon('x', 'svg-icon-sm')}</button>
+      </div>
+      <div class="inspector-tabs">
+        ${tabs
+          .map(
+            (t) =>
+              `<button class="inspector-tab ${state.inspectorTab === t.id ? 'active' : ''}" onclick="window.appUI.setInspectorTab('${t.id}')">${t.label}</button>`
+          )
+          .join('')}
+      </div>
+      <div class="inspector-body">${bodyHtml}</div>
+    `;
   }
 
-  function openPipelineModal(existing) {
-    const isNew = !existing;
-    const pipe = existing
-      ? JSON.parse(JSON.stringify(existing))
-      : {
-          id: `pipe-${Date.now().toString(36)}`,
-          name: '自定义协作流',
-          description: '',
-          steps: [
-            {
-              id: 'step-1',
-              name: '第一步处理',
-              agentId: state.agents[0]?.id || 'deepseek-fish',
-              stepType: 'work',
-              promptTemplate: '{{input}}\n{{#if last_audit}}返工意见：\n{{last_audit}}{{/if}}',
-            },
-          ],
-        };
-
-    openModal(isNew ? '新建流水线' : `编辑流水线：${pipe.name}`, (body) => {
-      body.innerHTML = `
-        <div class="form-grid">
-          <div><label>流水线 ID</label><input id="plId" type="text" value="${escapeHtml(pipe.id)}" ${isNew ? '' : 'disabled'} /></div>
-          <div><label>名称</label><input id="plName" type="text" value="${escapeHtml(pipe.name)}" /></div>
-        </div>
-        <div><label>说明</label><input id="plDesc" type="text" value="${escapeHtml(pipe.description || '')}" /></div>
-        <div style="display:flex;justify-content:space-between;align-items:center;">
-          <label style="margin:0;">协作步骤（支持变量: {{input}}, {{context}}, {{changed_files}}, {{git_diff}}, {{test_results}}, {{prev_output}}, {{last_audit}}）</label>
-          <button class="btn-xs" id="addStepBtn">+ 添加步骤</button>
-        </div>
-        <div id="stepsContainer" style="display:flex;flex-direction:column;gap:8px;"></div>
-        <div style="display:flex;justify-content:space-between;align-items:center;margin-top:6px;">
-          <div>${!isNew ? '<button class="btn danger" id="plDeleteBtn">删除流水线</button>' : ''}</div>
-          <div style="display:flex;gap:8px;">
-            <button class="btn secondary" id="plCancelBtn">取消</button>
-            <button class="btn primary" id="plSaveBtn">保存流水线</button>
+  // ------------------------------------------------------------------------
+  // 11. Page 3: 成果交付与只读代码审查报告 & 安全本地网页预览
+  // ------------------------------------------------------------------------
+  function renderDeliveryView(runId) {
+    let run = runId ? getRunById(runId) : state.runs.find((r) => r.status === 'completed') || state.runs[0];
+    if (!run) {
+      return `
+        <div class="page-container">
+          <div class="card" style="text-align:center;padding:42px 20px;">
+            <p class="muted">暂无可查看的交付成果，先发起一个协作任务吧。</p>
+            <button class="btn btn-primary" onclick="window.appUI.navigate('home')">前往工作台</button>
           </div>
         </div>
       `;
+    }
 
-      const container = body.querySelector('#stepsContainer');
+    if (!state.workspaceCache.has(run.id)) {
+      void fetchRunWorkspace(run.id, false);
+    }
+    const wsInfo = state.workspaceCache.get(run.id);
+    const isCodeReview = run.collabMode === 'code_review' || run.pipelineId === 'code-review-only';
+    const createdMs = Date.parse(run.createdAt || '');
+    const updatedMs = Date.parse(run.updatedAt || run.createdAt || '');
+    const totalDuration = formatDuration(Math.max(0, updatedMs - createdMs));
+    const reworkCount = Math.max(0, (run.round || 1) - 1);
+    const changedFiles = wsInfo?.changedFiles?.length ? wsInfo.changedFiles : run.delivery?.changedFiles || [];
 
-      function renderSteps() {
-        container.innerHTML = '';
-        pipe.steps.forEach((step, idx) => {
-          const item = document.createElement('div');
-          item.className = 'step-editor-item';
-          const agentOpts = state.agents
-            .map((a) => `<option value="${escapeHtml(a.id)}" ${a.id === step.agentId ? 'selected' : ''}>${escapeHtml(a.name)}</option>`)
-            .join('');
-          item.innerHTML = `
-            <div style="display:flex;justify-content:space-between;align-items:center;">
-              <strong>步骤 ${idx + 1} (${escapeHtml(step.id)})</strong>
-              <button class="btn-xs danger remove-step">移除</button>
+    if (isCodeReview) {
+      const issues = run.delivery?.reviewIssues || [];
+      const highCnt = issues.filter((i) => i.severity === 'high').length;
+      const medCnt = issues.filter((i) => i.severity === 'medium').length;
+      const lowCnt = issues.filter((i) => i.severity === 'low').length;
+      const scopeLabels = { project: '整个项目', files: '指定文件', git: 'Git 未提交变更' };
+
+      return `
+        <div class="delivery-page">
+          <div class="card" style="border-color:rgba(168,85,247,0.4);">
+            <div class="section-header" style="margin-bottom:12px;">
+              <div>
+                <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                  <span class="badge badge-purple">${icon('shield', 'svg-icon-sm')}只读代码审查完成 · 未修改任何项目文件</span>
+                  <span class="badge badge-muted">范围：${escapeHtml(scopeLabels[run.reviewScope] || '整个项目')}</span>
+                </div>
+                <h2 class="page-h2" style="margin-top:8px;">${escapeHtml(run.title || '只读代码审查报告')}</h2>
+                <p class="page-desc mono" style="font-size:12.5px;">${escapeHtml(run.workspaceDir || '未指定目录')}</p>
+              </div>
+              <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                <a class="btn btn-secondary btn-sm" href="/api/runs/${encodeURIComponent(run.id)}/export" download="${escapeHtml(run.id)}-review.md">${icon('download', 'svg-icon-sm')}<span>导出 Markdown 审查报告</span></a>
+                <button class="btn btn-primary btn-sm" onclick="window.appUI.openHandoffFixModal(${jsArg(run.id)})">${icon('wrench', 'svg-icon-sm')}<span>一键转交开发 AI 修复</span></button>
+              </div>
             </div>
-            <div class="form-grid">
-              <div><label>步骤名</label><input class="st-name" type="text" value="${escapeHtml(step.name)}" /></div>
-              <div><label>执行 AI</label><select class="st-agent">${agentOpts}</select></div>
-              <div><label>类型</label><select class="st-type"><option value="work">执行 (work)</option><option value="audit">审计 (audit，可退回循环)</option></select></div>
-              <div><label>若 REJECT 跳回步骤 ID</label><input class="st-loop" type="text" value="${escapeHtml(step.loopTargetStepId || '')}" placeholder="如 implement" /></div>
+
+            <div class="kpi-grid">
+              <div class="kpi-card"><div class="kpi-label">高危问题</div><div class="kpi-val" style="color:var(--error);">${highCnt}</div></div>
+              <div class="kpi-card"><div class="kpi-label">中危问题</div><div class="kpi-val" style="color:var(--warning);">${medCnt}</div></div>
+              <div class="kpi-card"><div class="kpi-label">优化建议</div><div class="kpi-val" style="color:var(--primary);">${lowCnt}</div></div>
+              <div class="kpi-card"><div class="kpi-label">审查耗时</div><div class="kpi-val">${escapeHtml(totalDuration)}</div></div>
             </div>
-            <div><label>提示词模板</label><textarea class="st-tpl" rows="3">${escapeHtml(step.promptTemplate)}</textarea></div>
-          `;
-          item.querySelector('.st-type').value = step.stepType || 'work';
-          item.querySelector('.st-name').addEventListener('input', (e) => { step.name = e.target.value; });
-          item.querySelector('.st-agent').addEventListener('change', (e) => { step.agentId = e.target.value; });
-          item.querySelector('.st-type').addEventListener('change', (e) => { step.stepType = e.target.value; });
-          item.querySelector('.st-loop').addEventListener('input', (e) => { step.loopTargetStepId = e.target.value.trim(); });
-          item.querySelector('.st-tpl').addEventListener('input', (e) => { step.promptTemplate = e.target.value; });
-          item.querySelector('.remove-step').addEventListener('click', () => {
-            pipe.steps.splice(idx, 1);
-            renderSteps();
-          });
-          container.appendChild(item);
-        });
-      }
+          </div>
 
-      renderSteps();
-      body.querySelector('#addStepBtn').addEventListener('click', () => {
-        pipe.steps.push({
-          id: `step-${pipe.steps.length + 1}`,
-          name: `步骤 ${pipe.steps.length + 1}`,
-          agentId: state.agents[0]?.id || 'deepseek-fish',
-          stepType: 'work',
-          promptTemplate: '{{prev_output}}',
-        });
-        renderSteps();
-      });
-
-      body.querySelector('#plCancelBtn').addEventListener('click', closeModal);
-      body.querySelector('#plSaveBtn').addEventListener('click', async () => {
-        pipe.id = body.querySelector('#plId').value.trim();
-        pipe.name = body.querySelector('#plName').value.trim();
-        pipe.description = body.querySelector('#plDesc').value.trim();
-        try {
-          if (isNew) {
-            await api('/api/pipelines', { method: 'POST', body: JSON.stringify(pipe) });
-          } else {
-            await api(`/api/pipelines/${encodeURIComponent(pipe.id)}`, {
-              method: 'PUT',
-              body: JSON.stringify(pipe),
-            });
+          ${
+            issues.length > 0
+              ? `
+            <div style="display:flex;flex-direction:column;gap:10px;">
+              <h3 style="margin:0;font-size:16px;">分级问题清单（${issues.length} 项）</h3>
+              ${issues
+                .map(
+                  (iss) => `
+                <div class="issue-card sev-${iss.severity}">
+                  <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+                    <div style="display:flex;align-items:center;gap:8px;">
+                      <span class="badge ${iss.severity === 'high' ? 'badge-error' : iss.severity === 'medium' ? 'badge-warning' : 'badge-primary'}">${escapeHtml(iss.severityLabel)}</span>
+                      <strong>${escapeHtml(iss.title)}</strong>
+                    </div>
+                    ${iss.filePath ? `<span class="mono badge badge-muted">${escapeHtml(iss.filePath)}${iss.line ? `:${iss.line}` : ''}</span>` : ''}
+                  </div>
+                  <div class="muted" style="font-size:13.5px;white-space:pre-wrap;">${escapeHtml(iss.description)}</div>
+                  ${iss.suggestion ? `<div style="font-size:13px;color:var(--success);"><strong>修改建议：</strong>${escapeHtml(iss.suggestion)}</div>` : ''}
+                </div>
+              `
+                )
+                .join('')}
+            </div>
+          `
+              : ''
           }
-          closeModal();
-          toast('流水线已保存');
-        } catch (err) {
-          toast(err.message);
+
+          <div class="card">
+            <h3 style="margin:0 0 10px;font-size:16px;">完整审查结论原文</h3>
+            <div class="chat-content">${escapeHtml(run.finalOutput || run.delivery?.finalImplementation || '（暂无输出）')}</div>
+          </div>
+        </div>
+      `;
+    }
+
+    // Standard Development / Collaboration Delivery Page
+    const previewWidths = { desktop: '100%', tablet: '768px', mobile: '390px' };
+    const meta = runStatusMeta(run);
+
+    return `
+      <div class="delivery-page">
+        <div class="card">
+          <div class="section-header" style="margin-bottom:14px;">
+            <div>
+              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                <span class="badge ${meta.badge}"><span class="dot ${meta.dot}"></span>${escapeHtml(meta.label)}</span>
+                ${run.delivery?.finalVerdict === 'APPROVE' ? `<span class="badge badge-success">Codex 审计通过</span>` : ''}
+              </div>
+              <h2 class="page-h2" style="margin-top:8px;">${escapeHtml(run.title || run.pipelineName)}</h2>
+              <p class="page-desc">保存位置：<span class="mono">${escapeHtml(run.workspaceDir || '未指定本地目录')}</span></p>
+            </div>
+            <button class="btn btn-secondary btn-sm" onclick="window.appUI.navigate('run', ${jsArg(run.id)})">查看协作对话记录</button>
+          </div>
+
+          ${
+            run.forceApproved
+              ? `
+            <div class="takeover-box" style="margin-bottom:14px;">
+              <div>
+                <strong>人工强制放行标记：</strong>此任务未通过自动审计，已由用户在交付前手动确认放行（${escapeHtml(run.forceApproveNote || '无备注')}）。导出报告中亦已同步标注。
+              </div>
+            </div>
+          `
+              : ''
+          }
+
+          <div class="kpi-grid" style="margin-bottom:16px;">
+            <div class="kpi-card"><div class="kpi-label">总耗时</div><div class="kpi-val">${escapeHtml(totalDuration)}</div></div>
+            <div class="kpi-card"><div class="kpi-label">返工次数</div><div class="kpi-val">${reworkCount} 次</div></div>
+            <div class="kpi-card"><div class="kpi-label">变更文件</div><div class="kpi-val">${changedFiles.length} 个</div></div>
+            <div class="kpi-card">
+              <div class="kpi-label">测试结果</div>
+              <div class="kpi-val" style="color:${run.delivery?.latestTestResult ? (run.delivery.latestTestResult.exitCode === 0 ? 'var(--success)' : 'var(--error)') : 'var(--text-muted)'};">
+                ${run.delivery?.latestTestResult ? (run.delivery.latestTestResult.exitCode === 0 ? '通过' : `失败 (${run.delivery.latestTestResult.exitCode})`) : '未配置'}
+              </div>
+            </div>
+          </div>
+
+          <!-- 7 Quick Delivery Actions -->
+          <div style="display:flex;flex-wrap:wrap;gap:8px;">
+            <button class="btn btn-secondary btn-sm" ${run.workspaceDir ? '' : 'disabled'} onclick="window.appUI.openLocalFolder(${jsArg(run.workspaceDir || '')})">${icon('folderOpen', 'svg-icon-sm')}<span>打开项目文件夹</span></button>
+            <button class="btn btn-secondary btn-sm" ${run.workspaceDir ? '' : 'disabled'} onclick="window.appUI.openLocalEditor(${jsArg(run.workspaceDir || '')})">${icon('fileCode', 'svg-icon-sm')}<span>使用编辑器打开</span></button>
+            ${
+              wsInfo?.previewUrl
+                ? `<a class="btn btn-primary btn-sm" href="${escapeHtml(wsInfo.previewUrl)}" target="_blank" rel="noopener">${icon('eye', 'svg-icon-sm')}<span>预览网页成果</span></a>`
+                : `<button class="btn btn-secondary btn-sm" disabled title="目录中未检测到 index.html">${icon('eye', 'svg-icon-sm')}<span>暂无网页预览</span></button>`
+            }
+            <button class="btn btn-secondary btn-sm" onclick="window.appUI.openInspectorTab('diff')">${icon('gitCompare', 'svg-icon-sm')}<span>查看代码变更</span></button>
+            <a class="btn btn-secondary btn-sm" href="/api/runs/${encodeURIComponent(run.id)}/export" download="${escapeHtml(run.id)}.md">${icon('download', 'svg-icon-sm')}<span>导出完整报告</span></a>
+            <button class="btn btn-secondary btn-sm" onclick="window.appUI.continueFromRun(${jsArg(run.id)}, 'modify')">${icon('edit', 'svg-icon-sm')}<span>继续修改</span></button>
+            <button class="btn btn-secondary btn-sm" onclick="window.appUI.continueFromRun(${jsArg(run.id)}, 'new')">${icon('plus', 'svg-icon-sm')}<span>基于当前成果发起新任务</span></button>
+          </div>
+        </div>
+
+        <!-- SAFE LOCAL LIVE WEB PREVIEW -->
+        ${
+          wsInfo?.previewUrl
+            ? `
+          <div class="preview-shell">
+            <div class="preview-toolbar">
+              <div style="display:flex;align-items:center;gap:8px;">
+                <strong>安全本地网页预览</strong>
+                <span class="mono muted" style="font-size:12px;">${escapeHtml(wsInfo.previewUrl)}</span>
+              </div>
+              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                <div class="segmented">
+                  <button class="seg-btn ${state.previewViewport === 'desktop' ? 'active' : ''}" onclick="window.appUI.setPreviewViewport('desktop')">${icon('monitor', 'svg-icon-sm')} 桌面</button>
+                  <button class="seg-btn ${state.previewViewport === 'tablet' ? 'active' : ''}" onclick="window.appUI.setPreviewViewport('tablet')">${icon('tablet', 'svg-icon-sm')} 平板</button>
+                  <button class="seg-btn ${state.previewViewport === 'mobile' ? 'active' : ''}" onclick="window.appUI.setPreviewViewport('mobile')">${icon('smartphone', 'svg-icon-sm')} 手机</button>
+                </div>
+                <button class="btn btn-secondary btn-xs" onclick="window.appUI.reloadPreviewFrame()">${icon('refresh', 'svg-icon-sm')}刷新</button>
+                <a class="btn btn-secondary btn-xs" href="${escapeHtml(wsInfo.previewUrl)}" target="_blank" rel="noopener">${icon('externalLink', 'svg-icon-sm')}新窗口</a>
+              </div>
+            </div>
+            <div class="preview-stage">
+              <iframe id="deliveryPreviewFrame" class="preview-iframe" style="width:${previewWidths[state.previewViewport] || '100%'};" src="${escapeHtml(wsInfo.previewUrl)}" title="网页成果安全预览"></iframe>
+            </div>
+          </div>
+        `
+            : ''
         }
-      });
 
-      const delBtn = body.querySelector('#plDeleteBtn');
-      if (delBtn) {
-        delBtn.addEventListener('click', async () => {
-          try {
-            await api(`/api/pipelines/${encodeURIComponent(pipe.id)}`, { method: 'DELETE' });
-            closeModal();
-            toast('流水线已删除');
-          } catch (err) {
-            toast(err.message);
-          }
-        });
-      }
-    });
+        <!-- Final Output & Provenance -->
+        <div class="card">
+          <h3 style="margin:0 0 10px;font-size:16px;">最终实现与审计结论</h3>
+          <div class="chat-content">${escapeHtml(run.finalOutput || run.delivery?.finalAudit || run.delivery?.finalImplementation || '（暂无文本总结）')}</div>
+        </div>
+
+        ${
+          run.delivery?.provenance?.length
+            ? `
+          <div class="card">
+            <h3 style="margin:0 0 10px;font-size:16px;">真实执行模型与授权来源</h3>
+            <div class="list-table">
+              ${run.delivery.provenance
+                .map(
+                  (p) => `
+                <div class="list-row">
+                  <div>
+                    <strong>${escapeHtml(p.agentName)}</strong>
+                    <span class="muted" style="font-size:12.5px;margin-left:8px;">模型：<code>${escapeHtml(p.model || '—')}</code></span>
+                  </div>
+                  <div class="muted" style="font-size:12.5px;">
+                    ${escapeHtml(p.authSource || '—')} · ${escapeHtml(p.billingSource || '—')}
+                  </div>
+                </div>
+              `
+                )
+                .join('')}
+            </div>
+          </div>
+        `
+            : ''
+        }
+      </div>
+    `;
   }
 
-  $('openMcpModalBtn').addEventListener('click', () => {
-    const info = state.serverInfo || {};
-    const stdioSnippet = JSON.stringify(
+  // ------------------------------------------------------------------------
+  // 12. Page 4: AI 团队管理 (Strict 6-State Status, Never Fake Connected!)
+  // ------------------------------------------------------------------------
+  function agentStateBadge(st) {
+    const map = {
+      not_installed: { cls: 'badge-muted', dot: 'dot-muted', label: '未安装' },
+      installed: { cls: 'badge-muted', dot: 'dot-muted', label: '已安装' },
+      auth_detected: { cls: 'badge-warning', dot: 'dot-warning', label: '已检测到登录信息' },
+      verified: { cls: 'badge-success', dot: 'dot-success', label: '连接验证通过' },
+      running: { cls: 'badge-primary', dot: 'dot-primary', label: '正在执行' },
+      offline_or_error: { cls: 'badge-error', dot: 'dot-error', label: '离线或异常' },
+    };
+    return map[st?.state] || { cls: 'badge-muted', dot: 'dot-muted', label: st?.stateLabel || '待检测' };
+  }
+
+  function adapterChannelLabel(adapter, preset) {
+    if (adapter === 'cli') {
+      if (preset === 'dsh') return '原生 CLI (DeepSeek Harness)';
+      if (preset === 'codex') return '原生 CLI (Codex)';
+      return '自定义 CLI';
+    }
+    const map = {
+      mcp: 'MCP 协议 (Antigravity)',
+      api: 'HTTP API',
+      web_bridge: '浏览器桥接',
+      clipboard_relay: '剪贴板中继',
+      folder_bridge: '文件夹桥接',
+      desktop_ui: '桌面 UI（预留未启用）',
+    };
+    return map[adapter] || adapter;
+  }
+
+  function renderTeamView() {
+    const presetRoles = ['架构师', '开发工程师', '代码审计员', '测试工程师', '产品经理'];
+    return `
+      <div class="page-container">
+        <div class="section-header">
+          <div>
+            <h2 class="page-h2">AI 团队管理</h2>
+            <p class="page-desc">准确区分未安装、已安装、已检测到登录信息、连接验证通过、正在执行与异常状态；仅在实际验证通过后标记连接成功。</p>
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            <button class="btn btn-secondary btn-sm" onclick="window.appUI.redetectClients()">${icon('refresh', 'svg-icon-sm')}<span>重新检测本机客户端</span></button>
+            <button class="btn btn-primary btn-sm" onclick="window.appUI.openAgentModal(null)">${icon('plus', 'svg-icon-sm')}<span>添加 AI 成员</span></button>
+          </div>
+        </div>
+
+        <div class="team-grid">
+          ${state.agents
+            .map((agent) => {
+              const st = getAgentStatus(agent.id) || {};
+              const badge = agentStateBadge(st);
+              const isTesting = state.testingAgents.has(agent.id);
+              const clientMap = {
+                'deepseek-fish': 'deepseek-harness',
+                'gpt-astra': 'codex',
+                'gemini-hydrogen': 'antigravity',
+              };
+              const mappedClientId = clientMap[agent.id];
+
+              return `
+                <div class="card agent-card">
+                  <div class="agent-card-head">
+                    <div style="display:flex;align-items:center;gap:11px;min-width:0;">
+                      <div class="chat-avatar" style="background:${escapeHtml(agent.color || '#3b82f6')};width:40px;height:40px;font-size:13px;">${escapeHtml(agentMonogram(agent))}</div>
+                      <div style="min-width:0;">
+                        <div style="font-weight:650;font-size:15.5px;" class="truncate">${escapeHtml(agent.name)}</div>
+                        <div style="display:flex;align-items:center;gap:6px;margin-top:2px;">
+                          <select class="select select-sm" style="padding:2px 6px;font-size:12px;" onchange="window.appUI.quickUpdateAgentRole(${jsArg(agent.id)}, this.value)" aria-label="成员角色">
+                            ${
+                              presetRoles.includes(agent.role)
+                                ? ''
+                                : `<option value="${escapeHtml(agent.role)}" selected>${escapeHtml(agent.role || '自定义角色')}</option>`
+                            }
+                            ${presetRoles
+                              .map(
+                                (r) =>
+                                  `<option value="${r}" ${agent.role === r ? 'selected' : ''}>${r}</option>`
+                              )
+                              .join('')}
+                          </select>
+                        </div>
+                      </div>
+                    </div>
+                    <span class="badge ${badge.cls}"><span class="dot ${badge.dot}"></span>${escapeHtml(badge.label)}</span>
+                  </div>
+
+                  <div class="agent-meta-grid">
+                    <div class="agent-meta-cell">
+                      <div class="agent-meta-k">实际模型</div>
+                      <div class="agent-meta-v mono" title="${escapeHtml(st.actualModel || '—')}">${escapeHtml(st.actualModel || '—')}</div>
+                    </div>
+                    <div class="agent-meta-cell">
+                      <div class="agent-meta-k">推理等级</div>
+                      <div class="agent-meta-v">${escapeHtml(st.reasoningEffort || '默认')}</div>
+                    </div>
+                    <div class="agent-meta-cell">
+                      <div class="agent-meta-k">连接通道</div>
+                      <div class="agent-meta-v">${escapeHtml(adapterChannelLabel(agent.adapter, agent.config?.cliPreset))}</div>
+                    </div>
+                    <div class="agent-meta-cell">
+                      <div class="agent-meta-k">工作权限</div>
+                      <div class="agent-meta-v">${escapeHtml(st.permissionLabel || '—')}</div>
+                    </div>
+                    <div class="agent-meta-cell">
+                      <div class="agent-meta-k">认证状态</div>
+                      <div class="agent-meta-v" title="${escapeHtml(st.authSummary || '—')}">${escapeHtml(st.authSummary || '—')}</div>
+                    </div>
+                    <div class="agent-meta-cell">
+                      <div class="agent-meta-k">版本 / 路径</div>
+                      <div class="agent-meta-v mono" title="${escapeHtml(st.installPath || '—')}">${escapeHtml(st.version || st.installPath || '—')}</div>
+                    </div>
+                    <div class="agent-meta-cell">
+                      <div class="agent-meta-k">当前任务</div>
+                      <div class="agent-meta-v">${escapeHtml(st.activeTaskTitle || '空闲')}</div>
+                    </div>
+                    <div class="agent-meta-cell">
+                      <div class="agent-meta-k">最后活动 / 验证</div>
+                      <div class="agent-meta-v">${escapeHtml(formatRelativeTime(st.lastSeen || st.verifiedAt))}</div>
+                    </div>
+                  </div>
+
+                  <div class="muted" style="font-size:12.5px;min-height:20px;">${escapeHtml(st.detail || '')}</div>
+
+                  <div style="display:flex;gap:8px;flex-wrap:wrap;padding-top:10px;border-top:1px solid var(--border);">
+                    <button class="btn btn-primary btn-sm" ${isTesting ? 'disabled' : ''} onclick="window.appUI.testAgentConnection(${jsArg(agent.id)})">
+                      ${icon('zap', 'svg-icon-sm')}<span>${isTesting ? '正在验证连接...' : '测试连接'}</span>
+                    </button>
+                    ${
+                      mappedClientId
+                        ? `<button class="btn btn-secondary btn-sm" onclick="window.appUI.oneClickClientApply('${mappedClientId}')">一键接入配置</button>`
+                        : ''
+                    }
+                    <button class="btn btn-secondary btn-sm" onclick="window.appUI.openAgentModal(${jsArg(agent.id)})">${icon('edit', 'svg-icon-sm')}<span>编辑配置</span></button>
+                  </div>
+                </div>
+              `;
+            })
+            .join('')}
+        </div>
+      </div>
+    `;
+  }
+
+  // ------------------------------------------------------------------------
+  // 13. Pages 5–8: Projects, Workflows, History, Settings
+  // ------------------------------------------------------------------------
+  function renderProjectsView() {
+    const activeProjects = state.projects.filter((p) => !p.archived);
+    return `
+      <div class="page-container">
+        <div class="section-header">
+          <div>
+            <h2 class="page-h2">项目管理</h2>
+            <p class="page-desc">集中管理本机开发项目目录，一键切换当前工作区并在历史任务间保持清晰边界。</p>
+          </div>
+          <div style="display:flex;gap:8px;">
+            <button class="btn btn-secondary btn-sm" onclick="window.appUI.openFolderPickerModal('bind')">${icon('folderOpen', 'svg-icon-sm')}<span>选择已有目录</span></button>
+            <button class="btn btn-primary btn-sm" onclick="window.appUI.openNewProjectModal()">${icon('plus', 'svg-icon-sm')}<span>新建项目</span></button>
+          </div>
+        </div>
+
+        ${
+          activeProjects.length === 0
+            ? `
+          <div class="card" style="text-align:center;padding:38px 20px;">
+            <p class="muted">还没有保存的项目。你可以选择本机已有代码目录，或直接新建独立项目文件夹。</p>
+            <div style="display:flex;justify-content:center;gap:8px;">
+              <button class="btn btn-secondary" onclick="window.appUI.openFolderPickerModal('bind')">浏览并绑定已有目录</button>
+              <button class="btn btn-primary" onclick="window.appUI.openNewProjectModal()">新建项目目录</button>
+            </div>
+          </div>
+        `
+            : `
+          <div class="list-table">
+            ${activeProjects
+              .map((p) => {
+                const runCount = state.runs.filter((r) => r.workspaceDir && r.workspaceDir.toLowerCase() === p.path.toLowerCase()).length;
+                const isSelected = state.draft.workspacePath === p.path;
+                return `
+                  <div class="list-row">
+                    <div style="min-width:0;flex:1;">
+                      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                        <strong>${escapeHtml(p.name)}</strong>
+                        ${p.pinned ? `<span class="badge badge-primary">已置顶</span>` : ''}
+                        ${isSelected ? `<span class="badge badge-success">当前工作区</span>` : ''}
+                        <span class="badge badge-muted">${runCount} 次任务</span>
+                      </div>
+                      <div class="mono muted" style="font-size:12.5px;margin-top:4px;word-break:break-all;">${escapeHtml(p.path)}</div>
+                      ${p.description ? `<div class="muted" style="font-size:13px;margin-top:4px;">${escapeHtml(p.description)}</div>` : ''}
+                    </div>
+                    <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                      <button class="btn btn-primary btn-xs" onclick="window.appUI.selectProject(${jsArg(p.id)}, true)">在此发起任务</button>
+                      <button class="btn btn-secondary btn-xs" onclick="window.appUI.openLocalFolder(${jsArg(p.path)})">打开目录</button>
+                      <button class="btn btn-secondary btn-xs" onclick="window.appUI.togglePinProject(${jsArg(p.id)})">${p.pinned ? '取消置顶' : '置顶'}</button>
+                      <button class="btn btn-ghost btn-xs" onclick="window.appUI.deleteProject(${jsArg(p.id)})">${icon('trash', 'svg-icon-sm')}</button>
+                    </div>
+                  </div>
+                `;
+              })
+              .join('')}
+          </div>
+        `
+        }
+      </div>
+    `;
+  }
+
+  function renderWorkflowsView() {
+    return `
+      <div class="page-container">
+        <div class="section-header">
+          <div>
+            <h2 class="page-h2">工作流模板</h2>
+            <p class="page-desc">查看并复用多 AI 协作流水线。拖拽式节点工作流编辑器（类似 n8n）将在 P2 阶段开放。</p>
+          </div>
+        </div>
+
+        <div class="card-subtle" style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;">
+          <div>
+            <strong>可视化节点工作流编辑器（P2 规划中）</strong>
+            <div class="muted" style="font-size:13px;">未来将支持拖拽 AI 成员节点、条件分支、并行执行与导入导出；当前已内置以下真实可执行流水线。</div>
+          </div>
+          <span class="badge badge-muted">P2 敬请期待</span>
+        </div>
+
+        <div class="list-table">
+          ${state.pipelines
+            .map(
+              (pl) => `
+            <div class="card">
+              <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:12px;flex-wrap:wrap;">
+                <div>
+                  <div style="display:flex;align-items:center;gap:8px;">
+                    <strong style="font-size:15.5px;">${escapeHtml(pl.name)}</strong>
+                    <span class="mono badge badge-muted">${escapeHtml(pl.id)}</span>
+                  </div>
+                  <p class="muted" style="margin:6px 0 0;font-size:13.5px;">${escapeHtml(pl.description || '')}</p>
+                </div>
+                <button class="btn btn-primary btn-sm" onclick="window.appUI.usePipelineInHome(${jsArg(pl.id)})">在工作台使用</button>
+              </div>
+              <div class="stage-stepper" style="margin-top:12px;">
+                ${(pl.steps || [])
+                  .map((s, i) => {
+                    const ag = getAgent(s.agentId);
+                    return `
+                      <span class="stage-node">
+                        <span>${i + 1}. ${escapeHtml(s.name)}</span>
+                        <span class="subtle">(${escapeHtml(ag?.name || s.agentId)})</span>
+                      </span>
+                      ${i < pl.steps.length - 1 ? `<span class="stage-arrow">${icon('chevronRight', 'svg-icon-sm')}</span>` : ''}
+                    `;
+                  })
+                  .join('')}
+              </div>
+            </div>
+          `
+            )
+            .join('')}
+        </div>
+      </div>
+    `;
+  }
+
+  function renderHistoryView() {
+    const q = (state.historyQuery || '').trim().toLowerCase();
+    const f = state.historyFilter;
+    const filtered = state.runs.filter((r) => {
+      if (f === 'archived') return Boolean(r.archived);
+      if (r.archived) return false;
+      if (f === 'running') return r.status === 'running' || r.status === 'paused' || r.status === 'waiting_input';
+      if (f === 'failed') return r.status === 'failed' || r.status === 'review_failed' || r.status === 'aborted';
+      if (f === 'completed') return r.status === 'completed';
+      return true;
+    }).filter((r) => {
+      if (!q) return true;
+      return (
+        (r.title || '').toLowerCase().includes(q) ||
+        (r.input || '').toLowerCase().includes(q) ||
+        r.id.toLowerCase().includes(q)
+      );
+    });
+
+    const filters = [
+      { id: 'all', label: '全部' },
+      { id: 'running', label: '运行中' },
+      { id: 'failed', label: '待恢复 / 失败' },
+      { id: 'completed', label: '已完成' },
+      { id: 'archived', label: '已归档' },
+    ];
+
+    return `
+      <div class="page-container">
+        <div class="section-header">
+          <div>
+            <h2 class="page-h2">任务历史</h2>
+            <p class="page-desc">按需求自动生成简洁标题，支持搜索、置顶、重命名、归档与一键失败恢复。</p>
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+            <input type="text" class="input input-sm" placeholder="搜索任务标题或内容..." value="${escapeHtml(state.historyQuery)}" oninput="window.appUI.setHistoryQuery(this.value)" />
+            <div class="segmented">
+              ${filters
+                .map(
+                  (ft) =>
+                    `<button class="seg-btn ${state.historyFilter === ft.id ? 'active' : ''}" onclick="window.appUI.setHistoryFilter('${ft.id}')">${ft.label}</button>`
+                )
+                .join('')}
+            </div>
+          </div>
+        </div>
+
+        <div class="list-table">
+          ${
+            filtered.length === 0
+              ? `<div class="card" style="text-align:center;padding:34px;"><span class="muted">没有符合条件的任务记录。</span></div>`
+              : filtered
+                  .map((r) => {
+                    const meta = runStatusMeta(r);
+                    const dur = formatDuration(Math.max(0, Date.parse(r.updatedAt || r.createdAt) - Date.parse(r.createdAt)));
+                    return `
+                      <div class="list-row">
+                        <div style="min-width:0;flex:1;cursor:pointer;" onclick="window.appUI.navigate('run', ${jsArg(r.id)})">
+                          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                            <span class="badge ${meta.badge}"><span class="dot ${meta.dot}"></span>${escapeHtml(meta.label)}</span>
+                            <strong>${escapeHtml(r.title || r.pipelineName)}</strong>
+                            ${r.pinned ? `<span class="badge badge-primary">置顶</span>` : ''}
+                          </div>
+                          <div class="muted" style="font-size:12.5px;margin-top:5px;">
+                            ${escapeHtml(r.errorInfo?.title || `${r.pipelineName} · 第 ${r.round}/${r.maxRounds} 轮`)} · 耗时 ${escapeHtml(dur)} · ${escapeHtml(formatRelativeTime(r.updatedAt))}
+                          </div>
+                        </div>
+                        <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                          <button class="btn btn-primary btn-xs" onclick="window.appUI.navigate('run', ${jsArg(r.id)})">${r.status === 'failed' || r.status === 'review_failed' ? '诊断与恢复' : '查看详情'}</button>
+                          ${r.status === 'completed' ? `<button class="btn btn-secondary btn-xs" onclick="window.appUI.navigate('delivery', ${jsArg(r.id)})">成果交付</button>` : ''}
+                          <button class="btn btn-secondary btn-xs" onclick="window.appUI.openRenameRunModal(${jsArg(r.id)})">重命名</button>
+                          <button class="btn btn-ghost btn-xs" onclick="window.appUI.toggleArchiveRun(${jsArg(r.id)})">${r.archived ? '取消归档' : '归档'}</button>
+                        </div>
+                      </div>
+                    `;
+                  })
+                  .join('')
+          }
+        </div>
+      </div>
+    `;
+  }
+
+  function renderSettingsView() {
+    const s = state.settings;
+    const srv = state.serverInfo || {};
+    const mcpSnippet = JSON.stringify(
       {
         mcpServers: {
           'ai-combazation': {
-            command: info.mcpStdioCommand || 'ai-combazation.exe',
-            args: info.mcpStdioArgs || ['--mcp-stdio', '--agent', 'gemini-hydrogen'],
+            command: srv.mcpStdioCommand || 'ai-combazation.exe',
+            args: srv.mcpStdioArgs || ['--mcp-stdio'],
           },
         },
       },
@@ -952,343 +2439,1227 @@
       2
     );
 
-    openModal('Antigravity / Cursor / Claude MCP 配置向导', (body) => {
-      body.innerHTML = `
-        <p style="margin:0;color:#cbd5e1;font-size:13px;">
-          接入后，Antigravity 里的 <b>Gemini 4 Neon</b> 即可直接调用
-          <code>combazation_run_pipeline</code> 自动驱使大肥鱼 DeepSeek-V4.1-Flash 与 GPT 6.3 Astra 完成开发和审计！
-        </p>
-        <div style="display:flex;gap:8px;">
-          <button class="btn primary" id="writeAgyMcpBtn">⚡ 一键写入 Antigravity mcp_config.json</button>
-          <button class="btn secondary" id="copyMcpSnippetBtn">📋 复制配置 JSON</button>
+    return `
+      <div class="page-container">
+        <div class="section-header">
+          <div>
+            <h2 class="page-h2">系统设置</h2>
+            <p class="page-desc">外观主题、界面模式、Antigravity MCP 集成、剪贴板监听与浏览器桥接均集中在此管理。</p>
+          </div>
         </div>
-        <div>
-          <label>方式一：Stdio MCP 配置（支持自动唤醒本地 Hub）</label>
-          <div class="code-box" id="mcpStdioSnippet">${escapeHtml(stdioSnippet)}</div>
+
+        <!-- Appearance & UI Mode -->
+        <div class="card" style="display:flex;flex-direction:column;gap:16px;">
+          <h3 style="margin:0;font-size:16px;">外观与工作台体验</h3>
+          <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;">
+            <div>
+              <strong>界面主题</strong>
+              <div class="muted" style="font-size:13px;">默认跟随操作系统浅色/深色外观，切换后自动持久保存。</div>
+            </div>
+            <div class="segmented">
+              <button class="seg-btn ${state.themePref === 'system' ? 'active' : ''}" onclick="window.appUI.applyTheme('system')">跟随系统</button>
+              <button class="seg-btn ${state.themePref === 'dark' ? 'active' : ''}" onclick="window.appUI.applyTheme('dark')">深色</button>
+              <button class="seg-btn ${state.themePref === 'light' ? 'active' : ''}" onclick="window.appUI.applyTheme('light')">浅色</button>
+            </div>
+          </div>
+
+          <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;padding-top:12px;border-top:1px solid var(--border);">
+            <div>
+              <strong>默认界面模式</strong>
+              <div class="muted" style="font-size:13px;">简洁模式聚焦任务与协作结果；专业模式额外呈现原始提示词、CLI 日志与 JSON 元数据。</div>
+            </div>
+            <div class="segmented">
+              <button class="seg-btn ${state.uiMode === 'simple' ? 'active' : ''}" onclick="window.appUI.setUiMode('simple')">简洁模式（默认）</button>
+              <button class="seg-btn ${state.uiMode === 'pro' ? 'active' : ''}" onclick="window.appUI.setUiMode('pro')">专业模式</button>
+            </div>
+          </div>
         </div>
-        <div>
-          <label>方式二：Streamable HTTP MCP 端点</label>
-          <div class="code-box">${escapeHtml(info.mcpHttpUrl || 'http://127.0.0.1:18765/mcp')}?agent=gemini-hydrogen</div>
+
+        <!-- Default Execution Settings -->
+        <div class="card" style="display:flex;flex-direction:column;gap:14px;">
+          <h3 style="margin:0;font-size:16px;">默认执行与剪贴板设置</h3>
+          <div class="advanced-grid" style="border-top:none;padding-top:0;">
+            <div class="field-group" style="grid-column: span 2;">
+              <label class="field-label">默认工作目录（留空则每次按项目选择或自动创建独立目录）</label>
+              <input id="setDefaultWs" type="text" class="input input-sm mono" value="${escapeHtml(s.defaultWorkspaceDir || '')}" placeholder="留空表示按项目决定" />
+            </div>
+            <div class="field-group">
+              <label class="field-label">默认单步超时（秒）</label>
+              <input id="setDefaultTimeout" type="number" class="input input-sm" min="30" max="3600" value="${Number(s.defaultTimeoutSec) || 900}" />
+            </div>
+          </div>
+          <label style="display:inline-flex;align-items:center;gap:8px;font-size:13.5px;cursor:pointer;">
+            <input id="setClipboardEnabled" type="checkbox" ${s.clipboardWatcherEnabled ? 'checked' : ''} />
+            <span>启用后台剪贴板中继监听（仅在使用剪贴板中继通道时需要）</span>
+          </label>
+          <div>
+            <button class="btn btn-primary btn-sm" onclick="window.appUI.saveGeneralSettings()">保存设置</button>
+          </div>
+        </div>
+
+        <!-- Antigravity MCP & Browser Bridge -->
+        <div class="card" style="display:flex;flex-direction:column;gap:14px;">
+          <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
+            <div>
+              <h3 style="margin:0;font-size:16px;">Antigravity MCP 与浏览器桥接配置</h3>
+              <div class="muted" style="font-size:13px;">将复杂技术集成移出工作台首页，仅在首次接入或排查时使用。</div>
+            </div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;">
+              <button class="btn btn-primary btn-sm" onclick="window.appUI.writeAntigravityMcp()">一键写入 Antigravity MCP 配置</button>
+              <button class="btn btn-secondary btn-sm" onclick="window.appUI.exportBrowserExtension()">导出浏览器桥接扩展</button>
+              <a class="btn btn-secondary btn-sm" href="/bridge/combazation-bridge.user.js" download="combazation-bridge.user.js">下载油猴脚本</a>
+            </div>
+          </div>
+
+          <details class="collapsible-tech" ${state.uiMode === 'pro' ? 'open' : ''}>
+            <summary>查看 MCP 配置 JSON 及本地服务诊断信息</summary>
+            <div class="muted mono" style="font-size:12px;margin-top:8px;">
+              Hub 地址：${escapeHtml(srv.url || location.origin)}<br/>
+              MCP HTTP：${escapeHtml(srv.mcpHttpUrl || '')}<br/>
+              Bridge WS：${escapeHtml(srv.wsBridgeUrl || '')}<br/>
+              数据目录：${escapeHtml(srv.dataDir || '')}<br/>
+              可执行文件：${escapeHtml(srv.executablePath || '')}
+            </div>
+            <pre class="code-block">${escapeHtml(mcpSnippet)}</pre>
+          </details>
+        </div>
+
+        <!-- Detected Local Clients Diagnostic Table -->
+        <div class="card" style="display:flex;flex-direction:column;gap:12px;">
+          <div style="display:flex;justify-content:space-between;align-items:center;">
+            <h3 style="margin:0;font-size:16px;">本机客户端检测详情</h3>
+            <button class="btn btn-secondary btn-xs" onclick="window.appUI.redetectClients()">${icon('refresh', 'svg-icon-sm')}重新扫描</button>
+          </div>
+          <div class="list-table">
+            ${state.detectedClients
+              .map(
+                (c) => `
+              <div class="list-row">
+                <div style="min-width:0;flex:1;">
+                  <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                    <strong>${escapeHtml(c.name)}</strong>
+                    <span class="badge ${c.installed ? (c.authStatus === 'authenticated' ? 'badge-warning' : 'badge-muted') : 'badge-error'}">
+                      ${c.installed ? (c.authStatus === 'authenticated' ? '已安装 · 检测到登录凭证' : '已安装 · 未检测到登录') : '未安装'}
+                    </span>
+                    ${c.version ? `<span class="mono muted" style="font-size:12px;">${escapeHtml(c.version)}</span>` : ''}
+                  </div>
+                  <div class="mono muted" style="font-size:12px;margin-top:4px;word-break:break-all;">
+                    入口：${escapeHtml(c.entryPath || c.executablePath || '未检测到')} · 默认模型：${escapeHtml(c.defaultModel || '—')}
+                  </div>
+                  <div class="muted" style="font-size:12.5px;margin-top:2px;">${escapeHtml(c.authMethod || c.detail || '')}</div>
+                </div>
+              </div>
+            `
+              )
+              .join('')}
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  // ------------------------------------------------------------------------
+  // 14. Modal Helper & Dialogs (Folder Browser, Project, Agent Config, Confirm)
+  // ------------------------------------------------------------------------
+  function openModal(title, bodyHtml, footerHtml = '') {
+    const root = document.getElementById('modalRoot');
+    if (!root) return;
+    root.classList.remove('hidden');
+    root.innerHTML = `
+      <div class="modal-dialog" onclick="event.stopPropagation()">
+        <div class="modal-head">
+          <h3 class="modal-title">${escapeHtml(title)}</h3>
+          <button class="icon-btn" onclick="window.appUI.closeModal()" aria-label="关闭">${icon('x')}</button>
+        </div>
+        <div>${bodyHtml}</div>
+        ${footerHtml ? `<div class="modal-actions">${footerHtml}</div>` : ''}
+      </div>
+    `;
+    root.onclick = () => closeModal();
+  }
+
+  function closeModal() {
+    const root = document.getElementById('modalRoot');
+    if (root) {
+      root.classList.add('hidden');
+      root.innerHTML = '';
+    }
+  }
+
+  async function openFolderPickerModal(purpose = 'select', startPath = '') {
+    try {
+      const qs = startPath ? `?path=${encodeURIComponent(startPath)}` : '';
+      const info = await api(`/api/system/browse-dirs${qs}`);
+      const listHtml = `
+        <div style="display:flex;flex-direction:column;gap:10px;">
+          <div style="display:flex;gap:8px;">
+            <input id="pickerDirectPath" type="text" class="input input-sm mono" style="flex:1;" value="${escapeHtml(info.path)}" />
+            <button class="btn btn-secondary btn-sm" onclick="window.appUI.openFolderPickerModal('${purpose}', document.getElementById('pickerDirectPath').value)">跳转</button>
+          </div>
+          ${info.parent ? `<button class="list-row" style="padding:8px 12px;" onclick="window.appUI.openFolderPickerModal('${purpose}', ${jsArg(info.parent)})"><span>.. 返回上一级 (${escapeHtml(info.parent)})</span></button>` : ''}
+          <div style="max-height:280px;overflow-y:auto;display:flex;flex-direction:column;gap:4px;">
+            ${
+              info.directories.length > 0
+                ? info.directories
+                    .map(
+                      (dir) => `
+                  <button class="sidebar-entry" style="padding:7px 10px;" onclick="window.appUI.openFolderPickerModal('${purpose}', ${jsArg(dir.path)})">
+                    <span class="sidebar-entry-main">${icon('folder', 'svg-icon-sm')}<span class="truncate">${escapeHtml(dir.name)}</span></span>
+                    ${icon('chevronRight', 'svg-icon-sm')}
+                  </button>
+                `
+                    )
+                    .join('')
+                : `<div class="muted" style="padding:12px;">当前目录下没有子文件夹</div>`
+            }
+          </div>
         </div>
       `;
-      body.querySelector('#copyMcpSnippetBtn').addEventListener('click', async () => {
-        await navigator.clipboard?.writeText(stdioSnippet).catch(() => {});
-        toast('已复制 MCP 配置 JSON');
+      openModal(
+        '选择本机项目目录',
+        listHtml,
+        `
+          <button class="btn btn-secondary btn-sm" onclick="window.appUI.closeModal()">取消</button>
+          <button class="btn btn-primary btn-sm" onclick="window.appUI.confirmFolderPick('${purpose}', document.getElementById('pickerDirectPath').value)">选择此目录</button>
+        `
+      );
+    } catch (err) {
+      showToast(err.message, 'error');
+    }
+  }
+
+  function openNewProjectModal() {
+    const defaultBase = state.serverInfo?.dataDir
+      ? `${state.serverInfo.dataDir}\\workspaces\\my-project`
+      : '';
+    openModal(
+      '新建项目目录',
+      `
+        <div style="display:flex;flex-direction:column;gap:12px;">
+          <div class="field-group">
+            <label class="field-label">项目名称</label>
+            <input id="newProjName" type="text" class="input" placeholder="例如：扫雷网页版" />
+          </div>
+          <div class="field-group">
+            <label class="field-label">项目保存路径（不存在时将自动创建）</label>
+            <input id="newProjPath" type="text" class="input mono" value="${escapeHtml(defaultBase)}" placeholder="例如：I:\\Projects\\minesweeper" />
+          </div>
+          <div class="field-group">
+            <label class="field-label">项目简述（可选）</label>
+            <input id="newProjDesc" type="text" class="input" placeholder="例如：纯前端 HTML/JS 扫雷小游戏" />
+          </div>
+        </div>
+      `,
+      `
+        <button class="btn btn-secondary btn-sm" onclick="window.appUI.closeModal()">取消</button>
+        <button class="btn btn-primary btn-sm" onclick="window.appUI.submitNewProject()">创建并使用</button>
+      `
+    );
+  }
+
+  function openAgentModal(agentId) {
+    const existing = agentId ? getAgent(agentId) : null;
+    const ag = existing || {
+      id: '',
+      name: '',
+      role: '开发工程师',
+      color: '#3b82f6',
+      avatar: 'AI',
+      adapter: 'cli',
+      systemPrompt: '',
+      config: { cliPreset: 'generic', cliTimeoutSec: 900, codexSandbox: 'read-only' },
+    };
+    const cfg = ag.config || {};
+
+    openModal(
+      existing ? `编辑成员配置：${ag.name}` : '添加 AI 成员',
+      `
+        <div style="display:flex;flex-direction:column;gap:12px;">
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
+            <div class="field-group">
+              <label class="field-label">成员 ID</label>
+              <input id="agId" class="input input-sm mono" value="${escapeHtml(ag.id)}" ${existing ? 'disabled' : ''} placeholder="例如：claude-reviewer" />
+            </div>
+            <div class="field-group">
+              <label class="field-label">显示名称</label>
+              <input id="agName" class="input input-sm" value="${escapeHtml(ag.name)}" placeholder="例如：DeepSeek-V4.1-Flash" />
+            </div>
+            <div class="field-group">
+              <label class="field-label">角色定位</label>
+              <input id="agRole" class="input input-sm" value="${escapeHtml(ag.role)}" placeholder="开发工程师 / 代码审计员" />
+            </div>
+            <div class="field-group">
+              <label class="field-label">连接通道</label>
+              <select id="agAdapter" class="select select-sm">
+                ${['cli', 'mcp', 'api', 'web_bridge', 'clipboard_relay', 'folder_bridge', 'desktop_ui']
+                  .map((t) => `<option value="${t}" ${ag.adapter === t ? 'selected' : ''}>${escapeHtml(adapterChannelLabel(t))}</option>`)
+                  .join('')}
+              </select>
+            </div>
+            <div class="field-group">
+              <label class="field-label">CLI 预设（CLI 通道生效）</label>
+              <select id="agCliPreset" class="select select-sm">
+                <option value="dsh" ${cfg.cliPreset === 'dsh' ? 'selected' : ''}>DeepSeek Harness (dsh)</option>
+                <option value="codex" ${cfg.cliPreset === 'codex' ? 'selected' : ''}>Codex (codex exec)</option>
+                <option value="generic" ${!cfg.cliPreset || cfg.cliPreset === 'generic' ? 'selected' : ''}>自定义命令行</option>
+              </select>
+            </div>
+            <div class="field-group">
+              <label class="field-label">模型名称（CLI / API）</label>
+              <input id="agModel" class="input input-sm mono" value="${escapeHtml(cfg.cliModel || cfg.model || '')}" placeholder="deepseek-flash / gpt-6.3-astra" />
+            </div>
+            <div class="field-group">
+              <label class="field-label">Codex 沙箱权限</label>
+              <select id="agSandbox" class="select select-sm">
+                <option value="read-only" ${cfg.codexSandbox === 'read-only' ? 'selected' : ''}>只读沙箱 (read-only)</option>
+                <option value="workspace-write" ${cfg.codexSandbox === 'workspace-write' ? 'selected' : ''}>工作区读写 (workspace-write)</option>
+                <option value="danger-full-access" ${cfg.codexSandbox === 'danger-full-access' ? 'selected' : ''}>完全访问 (danger-full-access)</option>
+              </select>
+            </div>
+            <div class="field-group">
+              <label class="field-label">单步超时（秒）</label>
+              <input id="agTimeout" type="number" class="input input-sm" value="${Number(cfg.cliTimeoutSec || cfg.apiTimeoutSec || 900)}" />
+            </div>
+          </div>
+
+          <div class="field-group">
+            <label class="field-label">CLI 可执行命令 / DSH 入口路径（可选）</label>
+            <input id="agCliPath" class="input input-sm mono" value="${escapeHtml(cfg.cliPreset === 'dsh' ? cfg.dshBinPath || '' : cfg.cliCommand || '')}" placeholder="留空自动检测本机安装路径" />
+          </div>
+
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
+            <div class="field-group">
+              <label class="field-label">API Base URL（API 通道）</label>
+              <input id="agApiUrl" class="input input-sm mono" value="${escapeHtml(cfg.apiBaseUrl || '')}" placeholder="https://api.openai.com/v1" />
+            </div>
+            <div class="field-group">
+              <label class="field-label">API Key（本地 CLI 登录授权无需填写）</label>
+              <input id="agApiKey" type="password" class="input input-sm mono" value="${escapeHtml(cfg.apiKey || '')}" placeholder="无需密钥时留空" />
+            </div>
+          </div>
+
+          <div class="field-group">
+            <label class="field-label">角色系统提示词</label>
+            <textarea id="agSysPrompt" class="textarea" rows="3">${escapeHtml(ag.systemPrompt || '')}</textarea>
+          </div>
+        </div>
+      `,
+      `
+        <button class="btn btn-secondary btn-sm" onclick="window.appUI.closeModal()">取消</button>
+        <button class="btn btn-primary btn-sm" onclick="window.appUI.saveAgentModal(${jsArg(Boolean(existing))})">保存配置</button>
+      `
+    );
+  }
+
+  // ------------------------------------------------------------------------
+  // 15. Interactive Handlers (Exposed cleanly on window.appUI)
+  // ------------------------------------------------------------------------
+  window.appUI = {
+    navigate,
+    applyTheme,
+    setUiMode,
+    closeModal,
+    openFolderPickerModal,
+    openNewProjectModal,
+    openAgentModal,
+
+    closeMobileSidebar() {
+      state.mobileSidebarOpen = false;
+      renderChrome();
+    },
+
+    dismissResumeBanner() {
+      state.resumeBannerDismissed = true;
+      renderResumeBanner();
+    },
+
+    setDraft(key, val, rerender = false) {
+      state.draft[key] = val;
+      if (rerender) renderCurrentPage();
+    },
+
+    setCollabMode(mode) {
+      state.draft.collabMode = mode;
+      writeStorage(LS.lastCollabMode, mode);
+      renderCurrentPage();
+    },
+
+    setRole(roleKey, agentId) {
+      state.draft.roles[roleKey] = agentId;
+      writeStorage(LS.lastRoles, JSON.stringify(state.draft.roles));
+    },
+
+    toggleFilesInput() {
+      state.draft.showFilesInput = !state.draft.showFilesInput;
+      renderCurrentPage();
+    },
+
+    addContextFile() {
+      const inp = document.getElementById('contextFileInput');
+      if (!inp) return;
+      const val = inp.value.trim();
+      if (!val) return;
+      if (!state.draft.contextFiles.includes(val)) {
+        state.draft.contextFiles.push(val);
+      }
+      inp.value = '';
+      renderCurrentPage();
+    },
+
+    removeContextFile(idx) {
+      state.draft.contextFiles.splice(idx, 1);
+      renderCurrentPage();
+    },
+
+    toggleAdvanced() {
+      state.draft.showAdvanced = !state.draft.showAdvanced;
+      renderCurrentPage();
+    },
+
+    fillExample(promptText, mode) {
+      state.draft.prompt = promptText;
+      state.draft.collabMode = mode;
+      writeStorage(LS.lastCollabMode, mode);
+      renderCurrentPage();
+    },
+
+    handleWorkspaceModeSelect(val) {
+      if (val === 'auto') {
+        state.draft.workspaceMode = 'auto';
+        state.draft.workspacePath = '';
+        state.draft.projectName = '自动独立工作区';
+        writeStorage(LS.activeProjectPath, '');
+        writeStorage(LS.activeProjectName, '自动独立工作区');
+        renderChrome();
+        renderCurrentPage();
+        return;
+      }
+      if (val === 'pick_existing') {
+        void openFolderPickerModal('select', state.draft.workspacePath || '');
+        return;
+      }
+      if (val === 'create_new') {
+        openNewProjectModal();
+        return;
+      }
+      if (val.startsWith('proj:')) {
+        this.selectProject(val.slice(5), false);
+      }
+    },
+
+    selectProject(projectId, goHome = false) {
+      const p = state.projects.find((x) => x.id === projectId);
+      if (!p) return;
+      state.draft.workspaceMode = 'selected';
+      state.draft.workspacePath = p.path;
+      state.draft.projectName = p.name;
+      writeStorage(LS.activeProjectPath, p.path);
+      writeStorage(LS.activeProjectName, p.name);
+      renderChrome();
+      if (goHome) navigate('home');
+      else if (state.route.page === 'home' || state.route.page === 'projects') renderCurrentPage();
+    },
+
+    async confirmFolderPick(purpose, pickedPath) {
+      const dir = (pickedPath || '').trim();
+      if (!dir) return;
+      try {
+        const res = await api('/api/projects', {
+          method: 'POST',
+          body: JSON.stringify({ path: dir, createDir: false }),
+        });
+        closeModal();
+        await refreshStateSilent();
+        this.selectProject(res.project.id, purpose === 'select' && state.route.page === 'home');
+        showToast(`已绑定项目目录：${res.project.name}`, 'success');
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+    },
+
+    async submitNewProject() {
+      const name = document.getElementById('newProjName')?.value?.trim();
+      const dirPath = document.getElementById('newProjPath')?.value?.trim();
+      const description = document.getElementById('newProjDesc')?.value?.trim();
+      if (!dirPath) {
+        showToast('请填写项目保存路径', 'error');
+        return;
+      }
+      try {
+        const res = await api('/api/projects', {
+          method: 'POST',
+          body: JSON.stringify({ name, path: dirPath, description, createDir: true }),
+        });
+        closeModal();
+        await refreshStateSilent();
+        this.selectProject(res.project.id, false);
+        showToast(`已新建项目目录：${res.project.name}`, 'success');
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+    },
+
+    async togglePinProject(id) {
+      const p = state.projects.find((x) => x.id === id);
+      if (!p) return;
+      await api(`/api/projects/${encodeURIComponent(id)}`, {
+        method: 'PUT',
+        body: JSON.stringify({ pinned: !p.pinned }),
       });
-      body.querySelector('#writeAgyMcpBtn').addEventListener('click', async () => {
-        try {
-          const res = await api('/api/clients/antigravity/apply', {
+      await refreshStateSilent();
+    },
+
+    async deleteProject(id) {
+      await api(`/api/projects/${encodeURIComponent(id)}`, { method: 'DELETE' });
+      await refreshStateSilent();
+      showToast('已从项目列表移除（本地文件未被删除）', 'info');
+    },
+
+    async launchTask() {
+      const d = state.draft;
+      const prompt = (document.getElementById('homePrompt')?.value ?? d.prompt ?? '').trim();
+      if (!prompt) {
+        showToast('请先输入你想让 AI 团队完成的任务需求', 'error');
+        document.getElementById('homePrompt')?.focus();
+        return;
+      }
+
+      const modeToPipeline = {
+        auto_dev_audit: 'dev-audit-loop',
+        code_review: 'code-review-only',
+        roundtable: 'two-ai-dialogue',
+        single_ai: 'direct-relay',
+      };
+      const pipelineId = modeToPipeline[d.collabMode] || 'dev-audit-loop';
+
+      if (d.collabMode === 'code_review' && d.workspaceMode === 'auto' && !d.workspacePath) {
+        showToast('只读代码审查需要先选择一个已有项目目录', 'error');
+        void openFolderPickerModal('select', '');
+        return;
+      }
+
+      const reviewFiles = (d.reviewFilesText || '')
+        .split(/[,，\n]/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+
+      const btn = document.getElementById('startTaskBtn');
+      if (btn) btn.disabled = true;
+      try {
+        const res = await api('/api/runs', {
+          method: 'POST',
+          body: JSON.stringify({
+            pipelineId,
+            collabMode: d.collabMode,
+            input: prompt,
+            workspaceDir: d.workspaceMode === 'auto' ? undefined : d.workspacePath || undefined,
+            autoCreateWorkspace: d.workspaceMode === 'auto',
+            workspaceFiles: d.contextFiles.length > 0 ? d.contextFiles : undefined,
+            reviewScope: d.collabMode === 'code_review' ? d.reviewScope : undefined,
+            reviewTargetFiles: d.collabMode === 'code_review' && d.reviewScope === 'files' ? reviewFiles : undefined,
+            includeGitDiff: d.includeGitDiff,
+            testCommand: d.testCommand.trim() || undefined,
+            maxRoundsOverride: d.collabMode === 'code_review' ? 1 : d.maxRounds,
+            timeoutSec: Math.max(60, (Number(d.timeoutMin) || 15) * 60),
+            roleAssignments: d.roles,
+            targetAgentOverride: d.collabMode === 'single_ai' ? d.roles.single : undefined,
+          }),
+        });
+
+        // Save user's last preferences cleanly
+        void api('/api/settings', {
+          method: 'PUT',
+          body: JSON.stringify({
+            lastCollabMode: d.collabMode,
+            lastRoleAssignments: d.roles,
+          }),
+        }).catch(() => {});
+
+        state.draft.prompt = '';
+        await refreshStateSilent();
+        showToast('任务已启动，正在进入实时协作视图', 'success');
+        navigate('run', res.run.id);
+      } catch (err) {
+        showToast(err.message, 'error');
+        if (btn) btn.disabled = false;
+      }
+    },
+
+    toggleInspector() {
+      state.inspectorOpen = !state.inspectorOpen;
+      renderTopBar();
+      renderRightInspector();
+    },
+
+    openInspectorTab(tab) {
+      state.inspectorOpen = true;
+      state.inspectorTab = tab;
+      renderTopBar();
+      renderRightInspector();
+    },
+
+    setInspectorTab(tab) {
+      state.inspectorTab = tab;
+      renderRightInspector();
+    },
+
+    setRunRoundFilter(val) {
+      state.runRoundFilter = val;
+      renderCurrentPage();
+    },
+
+    async runControl(runId, action) {
+      try {
+        await api(`/api/runs/${encodeURIComponent(runId)}/${action}`, { method: 'POST', body: '{}' });
+        await refreshStateSilent();
+        const map = { pause: '任务已暂停', resume: '任务已继续执行', abort: '任务已中止' };
+        showToast(map[action] || '操作成功', 'info');
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+    },
+
+    async sendRunMessage(runId) {
+      const run = getRunById(runId);
+      const inp = document.getElementById('runChatInput');
+      const text = (inp?.value ?? state.draft.chatInput ?? '').trim();
+      if (!text || !run) return;
+      const isActive = run.status === 'running' || run.status === 'paused' || run.status === 'waiting_input';
+      try {
+        if (isActive) {
+          await api(`/api/runs/${encodeURIComponent(runId)}/inject`, {
             method: 'POST',
-            body: JSON.stringify({ writeAntigravityMcpFile: true }),
+            body: JSON.stringify({ content: text }),
           });
-          toast(res.message);
-        } catch (err) {
-          toast(`写入失败: ${err.message}`);
-        }
-      });
-    });
-  });
-
-  $('openBridgeModalBtn').addEventListener('click', () => {
-    const info = state.serverInfo || {};
-    const scriptUrl = `${info.url || location.origin}/bridge/combazation-bridge.user.js`;
-    openModal('浏览器桥接（连接网页版 AI）', (body) => {
-      body.innerHTML = `
-        <p style="margin:0;color:#cbd5e1;font-size:13px;">
-          对于无原生 CLI、仅运行在网页端的 AI，可挂载 <b>Combazation Bridge</b>：
-        </p>
-        <div>
-          <label>方式 A：油猴脚本（Tampermonkey / Violentmonkey）</label>
-          <div style="display:flex;gap:8px;align-items:center;">
-            <div class="code-box" style="flex:1;">${escapeHtml(scriptUrl)}</div>
-            <a class="btn-sm primary" href="/bridge/combazation-bridge.user.js" target="_blank" style="text-decoration:none;">打开脚本</a>
-          </div>
-        </div>
-        <div>
-          <label>方式 B：导出 Chrome / Edge 未打包扩展目录</label>
-          <div style="display:flex;gap:8px;align-items:center;">
-            <button class="btn-sm primary" id="exportExtBtn">📦 一键导出扩展文件夹</button>
-            <span id="extExportResult" style="font-size:12px;color:#34d399;"></span>
-          </div>
-        </div>
-      `;
-      body.querySelector('#exportExtBtn').addEventListener('click', async () => {
-        try {
-          const res = await api('/api/bridge/export-extension', { method: 'POST', body: '{}' });
-          body.querySelector('#extExportResult').textContent = `已导出到: ${res.dir}`;
-          toast('扩展已导出');
-        } catch (err) {
-          toast(err.message);
-        }
-      });
-    });
-  });
-
-  $('openDirectMsgBtn').addEventListener('click', () => {
-    openModal('快速 1 对 1 传话', (body) => {
-      const opts = state.agents
-        .map((a) => `<option value="${escapeHtml(a.id)}">${escapeHtml(a.name)} (${escapeHtml(ADAPTER_LABELS[a.adapter] || a.adapter)})</option>`)
-        .join('');
-      body.innerHTML = `
-        <div class="form-grid">
-          <div><label>发送方</label><select id="dmFrom"><option value="human">人类操作者</option>${opts}</select></div>
-          <div><label>接收方</label><select id="dmTo">${opts}</select></div>
-        </div>
-        <div><label>消息内容</label><textarea id="dmContent" rows="4" placeholder="输入要直接发给目标 AI 的指令..."></textarea></div>
-        <div style="display:flex;justify-content:flex-end;gap:8px;">
-          <button class="btn secondary" id="dmCancel">取消</button>
-          <button class="btn primary" id="dmSend">发送</button>
-        </div>
-      `;
-      if (state.agents[1]) body.querySelector('#dmTo').value = state.agents[1].id;
-      body.querySelector('#dmCancel').addEventListener('click', closeModal);
-      body.querySelector('#dmSend').addEventListener('click', async () => {
-        const content = body.querySelector('#dmContent').value.trim();
-        if (!content) return toast('请输入消息内容');
-        try {
-          const res = await api('/api/messages/direct', {
+          state.draft.chatInput = '';
+          if (inp) inp.value = '';
+          showToast('已将补充要求注入当前任务上下文', 'success');
+          await refreshStateSilent();
+        } else {
+          // Completed/failed: start a follow-up modification run keeping workspace
+          const res = await api('/api/runs', {
             method: 'POST',
             body: JSON.stringify({
-              fromAgentId: body.querySelector('#dmFrom').value,
-              toAgentId: body.querySelector('#dmTo').value,
-              content,
-              waitForReply: false,
+              pipelineId: run.pipelineId === 'code-review-only' ? 'dev-audit-loop' : run.pipelineId,
+              input: `${text}\n\n（延续自历史任务：${run.title || run.id}）`,
+              workspaceDir: run.workspaceDir,
+              testCommand: run.testCommand,
+              roleAssignments: run.roleAssignments,
+              sourceRunId: run.id,
             }),
           });
-          state.selectedRunId = res.runId;
-          closeModal();
-          toast('消息已派发');
-        } catch (err) {
-          toast(err.message);
+          state.draft.chatInput = '';
+          await refreshStateSilent();
+          showToast('已基于当前成果发起继续修改任务', 'success');
+          navigate('run', res.run.id);
         }
-      });
-    });
-  });
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+    },
 
-  $('refreshClientsBtn').addEventListener('click', async () => {
-    const btn = $('refreshClientsBtn');
-    btn.disabled = true;
-    try {
-      const res = await api('/api/clients/detect', { method: 'POST', body: '{}' });
-      state.detectedClients = res.clients || [];
-      renderDetectedClients();
-      toast('已完成客户端重新检测');
-    } catch (err) {
-      toast(err.message);
-    } finally {
-      btn.disabled = false;
-    }
-  });
+    async handleRecoveryAction(runId, actionId) {
+      const run = getRunById(runId);
+      if (!run) return;
 
-  $('addAgentBtn').addEventListener('click', () => openAgentModal(null));
-  $('addPipelineBtn').addEventListener('click', () => openPipelineModal(null));
-  $('launchPipelineSelect').addEventListener('change', (e) => {
-    state.selectedPipelineId = e.target.value;
-    syncLauncherControls();
-    renderSidebar();
-  });
+      if (actionId === 'inspect_workspace') {
+        this.openInspectorTab('changes');
+        if (run.workspaceDir) {
+          void this.openLocalFolder(run.workspaceDir);
+        } else {
+          showToast('该历史任务未记录独立项目目录，已在右侧详情栏打开文件变更视图', 'info');
+        }
+        return;
+      }
 
-  $('clipboardWatcherToggle').addEventListener('change', async (e) => {
-    try {
-      await api('/api/settings', {
-        method: 'PUT',
-        body: JSON.stringify({ clipboardWatcherEnabled: e.target.checked }),
-      });
-      toast(e.target.checked ? '已开启剪贴板监听' : '已暂停剪贴板监听');
-    } catch (err) {
-      toast(err.message);
-    }
-  });
+      if (actionId === 'view_logs') {
+        this.openInspectorTab('terminal');
+        return;
+      }
 
-  $('startRunBtn').addEventListener('click', async () => {
-    const input = $('launchInput').value.trim();
-    if (!input) return toast('请先输入任务需求');
-    const filesRaw = $('launchWorkspaceFiles').value.trim();
-    const workspaceFiles = filesRaw
-      ? filesRaw.split(/[\n,]+/).map((s) => s.trim()).filter(Boolean)
-      : undefined;
+      if (actionId === 'edit_requirement') {
+        state.draft.prompt = run.input || '';
+        if (run.workspaceDir) {
+          state.draft.workspaceMode = 'selected';
+          state.draft.workspacePath = run.workspaceDir;
+          state.draft.projectName = run.workspaceDir.split(/[\\/]/).pop() || run.workspaceDir;
+        }
+        navigate('home');
+        showToast('已回填原始需求，你可以调整后重新发起', 'info');
+        return;
+      }
 
-    try {
-      const res = await api('/api/runs', {
-        method: 'POST',
-        body: JSON.stringify({
-          pipelineId: $('launchPipelineSelect').value,
-          input,
-          workspaceDir: $('launchWorkspaceDir').value.trim() || undefined,
-          testCommand: $('launchTestCommand').value.trim() || undefined,
-          workspaceFiles,
-          includeGitDiff: $('launchIncludeDiff').checked,
-          maxRoundsOverride: Number($('launchMaxRounds').value) || 3,
-          targetAgentOverride: $('targetOverrideWrap').classList.contains('hidden')
-            ? undefined
-            : $('launchTargetSelect').value,
-        }),
-      });
-      state.selectedRunId = res.run.id;
-      const idx = state.runs.findIndex((r) => r.id === res.run.id);
-      if (idx >= 0) state.runs[idx] = res.run;
-      else state.runs.unshift(res.run);
-      renderSidebar();
-      renderActiveRun();
-      toast('已启动协作流水线');
-    } catch (err) {
-      toast(err.message);
-    }
-  });
+      if (actionId === 'switch_agent') {
+        openModal(
+          '更换执行成员并重试',
+          `
+            <div class="field-group">
+              <label class="field-label">为当前失败阶段（${escapeHtml(run.errorInfo?.failedStageLabel || run.currentStepId)}）选择新的执行成员</label>
+              <select id="switchAgentSelect" class="select">${renderAgentOptions(run.errorInfo?.failedAgentId || '')}</select>
+            </div>
+          `,
+          `
+            <button class="btn btn-secondary btn-sm" onclick="window.appUI.closeModal()">取消</button>
+            <button class="btn btn-primary btn-sm" onclick="window.appUI.confirmSwitchAgentRetry(${jsArg(run.id)})">确认更换并重试</button>
+          `
+        );
+        return;
+      }
 
-  $('pauseRunBtn').addEventListener('click', () =>
-    state.selectedRunId && api(`/api/runs/${encodeURIComponent(state.selectedRunId)}/pause`, { method: 'POST', body: '{}' })
-  );
-  $('resumeRunBtn').addEventListener('click', () =>
-    state.selectedRunId && api(`/api/runs/${encodeURIComponent(state.selectedRunId)}/resume`, { method: 'POST', body: '{}' })
-  );
-  $('abortRunBtn').addEventListener('click', () =>
-    state.selectedRunId && api(`/api/runs/${encodeURIComponent(state.selectedRunId)}/abort`, { method: 'POST', body: '{}' })
-  );
-  $('exportRunBtn').addEventListener('click', () => {
-    if (state.selectedRunId) {
-      window.open(`/api/runs/${encodeURIComponent(state.selectedRunId)}/export`, '_blank');
-    }
-  });
-
-  $('takeoverApproveBtn').addEventListener('click', async () => {
-    if (!state.selectedRunId) return;
-    try {
-      await api(`/api/runs/${encodeURIComponent(state.selectedRunId)}/takeover`, {
-        method: 'POST',
-        body: JSON.stringify({ action: 'approve', note: '人工复核后确认放行' }),
-      });
-      toast('已人工接管放行');
-    } catch (err) {
-      toast(err.message);
-    }
-  });
-
-  $('takeoverExtraRoundBtn').addEventListener('click', async () => {
-    if (!state.selectedRunId) return;
-    try {
-      await api(`/api/runs/${encodeURIComponent(state.selectedRunId)}/takeover`, {
-        method: 'POST',
-        body: JSON.stringify({ action: 'extra_round', note: '人工要求继续返工修复' }),
-      });
-      toast('已追加一轮返工');
-    } catch (err) {
-      toast(err.message);
-    }
-  });
-
-  $('injectSendBtn').addEventListener('click', async () => {
-    const content = $('injectInput').value.trim();
-    if (!content || !state.selectedRunId) return;
-    try {
-      await api(`/api/runs/${encodeURIComponent(state.selectedRunId)}/inject`, {
-        method: 'POST',
-        body: JSON.stringify({ content }),
-      });
-      $('injectInput').value = '';
-      toast('已注入人工指导');
-    } catch (err) {
-      toast(err.message);
-    }
-  });
-
-  function applySnapshot(snap) {
-    state.agents = snap.agents || [];
-    state.statuses = snap.statuses || [];
-    state.detectedClients = snap.detectedClients || [];
-    state.pipelines = snap.pipelines || [];
-    state.settings = snap.settings || {};
-    state.pendingTasks = snap.pendingTasks || [];
-    state.runs = snap.runs || [];
-    state.clipboardCandidate = snap.clipboardCandidate || null;
-    state.serverInfo = snap.serverInfo || null;
-    $('clipboardWatcherToggle').checked = Boolean(state.settings.clipboardWatcherEnabled);
-    if (!state.selectedRunId && state.runs.length > 0) {
-      state.selectedRunId = state.runs[0].id;
-    }
-    syncLauncherControls();
-    renderDetectedClients();
-    renderSidebar();
-    renderRelayZone();
-    renderActiveRun();
-  }
-
-  function connectUiWs() {
-    const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const ws = new WebSocket(`${proto}//${location.host}/ws/ui`);
-    const pill = $('wsStatusPill');
-
-    ws.addEventListener('open', () => {
-      pill.textContent = 'Hub 实时在线';
-      pill.classList.remove('offline');
-    });
-
-    ws.addEventListener('message', (ev) => {
+      const modeMap = {
+        extend_timeout_retry: { mode: 'extend_timeout', timeoutSec: Math.max((run.errorInfo?.timeoutSec || 300) * 2, 900) },
+        keep_changes_retry: { mode: 'keep_changes' },
+        continue_from_stage: { mode: 'continue_stage' },
+      };
+      const payload = modeMap[actionId] || { mode: 'keep_changes' };
       try {
-        const { event, payload } = JSON.parse(ev.data);
-        if (event === 'state:snapshot') {
-          applySnapshot(payload);
-        } else if (event === 'agents:status') {
-          state.statuses = payload;
-          renderSidebar();
-        } else if (event === 'clients:detected') {
-          state.detectedClients = payload;
-          renderDetectedClients();
-        } else if (event === 'run:updated') {
-          const idx = state.runs.findIndex((r) => r.id === payload.id);
-          if (idx >= 0) state.runs[idx] = payload;
-          else state.runs.unshift(payload);
-          if (!state.selectedRunId) state.selectedRunId = payload.id;
-          renderSidebar();
-          renderActiveRun();
-        } else if (event === 'run:log') {
-          const targetRun = state.runs.find((r) => r.id === payload.runId);
-          if (targetRun) {
-            targetRun.logs = Array.isArray(targetRun.logs) ? targetRun.logs : [];
-            targetRun.logs.push(payload);
-            if (targetRun.id === state.selectedRunId) {
-              renderRunLogs(targetRun);
-            }
-          }
-        } else if (event === 'task:created') {
-          state.pendingTasks.push(payload);
-          renderRelayZone();
-        } else if (event === 'task:updated') {
-          const idx = state.pendingTasks.findIndex((t) => t.id === payload.id);
-          if (idx >= 0) state.pendingTasks[idx] = payload;
-          renderRelayZone();
-        } else if (event === 'task:resolved') {
-          state.pendingTasks = state.pendingTasks.filter((t) => t.id !== payload.taskId);
-          if (state.clipboardCandidate?.taskId === payload.taskId) {
-            state.clipboardCandidate = null;
-          }
-          renderRelayZone();
-        } else if (event === 'clipboard:captured') {
-          state.clipboardCandidate = payload;
-          renderRelayZone();
-        } else if (event === 'clipboard:cleared') {
-          if (!payload?.taskId || state.clipboardCandidate?.taskId === payload.taskId) {
-            state.clipboardCandidate = null;
-            renderRelayZone();
-          }
+        const res = await api(`/api/runs/${encodeURIComponent(runId)}/retry`, {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        });
+        await refreshStateSilent();
+        showToast('已创建恢复重试任务并开始执行', 'success');
+        navigate('run', res.run.id);
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+    },
+
+    async confirmSwitchAgentRetry(runId) {
+      const nextAgent = document.getElementById('switchAgentSelect')?.value;
+      if (!nextAgent) return;
+      try {
+        const res = await api(`/api/runs/${encodeURIComponent(runId)}/retry`, {
+          method: 'POST',
+          body: JSON.stringify({ mode: 'continue_stage', overrideAgentId: nextAgent }),
+        });
+        closeModal();
+        await refreshStateSilent();
+        showToast('已更换执行成员并继续执行', 'success');
+        navigate('run', res.run.id);
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+    },
+
+    async takeoverExtraRound(runId) {
+      try {
+        await api(`/api/runs/${encodeURIComponent(runId)}/takeover`, {
+          method: 'POST',
+          body: JSON.stringify({ action: 'extra_round', note: '用户确认追加返工轮次' }),
+        });
+        await refreshStateSilent();
+        showToast('已追加返工轮次，AI 正在修复', 'success');
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+    },
+
+    openForceApproveModal(runId) {
+      openModal(
+        '确认人工强制放行？',
+        `
+          <div style="display:flex;flex-direction:column;gap:12px;">
+            <div class="takeover-box" style="margin:0;">
+              <div style="font-size:13.5px;">
+                <strong>风险提示：</strong>该任务尚未通过自动代码审计。强制放行后将在交付页面与导出的 Markdown 报告中明确标记「人工强制放行」。建议优先选择「继续返工」。
+              </div>
+            </div>
+            <div class="field-group">
+              <label class="field-label">放行说明（将记录到交付报告中）</label>
+              <input id="forceApproveNote" class="input" placeholder="例如：已人工复核，非阻塞问题留待后续迭代修复" />
+            </div>
+          </div>
+        `,
+        `
+          <button class="btn btn-secondary btn-sm" onclick="window.appUI.closeModal()">取消</button>
+          <button class="btn btn-danger btn-sm" onclick="window.appUI.confirmForceApprove(${jsArg(runId)})">确认强制放行</button>
+        `
+      );
+    },
+
+    async confirmForceApprove(runId) {
+      const note = document.getElementById('forceApproveNote')?.value?.trim() || '人工复核后确认强制放行';
+      try {
+        await api(`/api/runs/${encodeURIComponent(runId)}/takeover`, {
+          method: 'POST',
+          body: JSON.stringify({ action: 'approve', note }),
+        });
+        closeModal();
+        await refreshStateSilent();
+        showToast('已人工强制放行，并记录至交付报告', 'info');
+        navigate('delivery', runId);
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+    },
+
+    openHandoffFixModal(runId) {
+      const run = getRunById(runId);
+      if (!run) return;
+      openModal(
+        '转交开发 AI 发起独立修复任务',
+        `
+          <div style="display:flex;flex-direction:column;gap:12px;">
+            <p class="muted" style="margin:0;font-size:13.5px;">
+              本次只读代码审查不会修改任何项目文件。确认后将基于审查报告创建一个<strong>全新的独立开发与审计任务</strong>，由开发 AI 按清单修复并由审计官复审。
+            </p>
+            <div class="field-group">
+              <label class="field-label">指派开发 AI</label>
+              <select id="handoffDevAgent" class="select">${renderAgentOptions(state.draft.roles.developer)}</select>
+            </div>
+            <div class="field-group">
+              <label class="field-label">指派复审审计 AI</label>
+              <select id="handoffAuditAgent" class="select">${renderAgentOptions(state.draft.roles.auditor)}</select>
+            </div>
+          </div>
+        `,
+        `
+          <button class="btn btn-secondary btn-sm" onclick="window.appUI.closeModal()">取消</button>
+          <button class="btn btn-primary btn-sm" onclick="window.appUI.confirmHandoffFix(${jsArg(runId)})">发起独立修复任务</button>
+        `
+      );
+    },
+
+    async confirmHandoffFix(runId) {
+      const run = getRunById(runId);
+      if (!run) return;
+      const devId = document.getElementById('handoffDevAgent')?.value;
+      const audId = document.getElementById('handoffAuditAgent')?.value;
+      const reviewSummary = (run.finalOutput || run.delivery?.finalImplementation || '').slice(0, 6000);
+      try {
+        const res = await api('/api/runs', {
+          method: 'POST',
+          body: JSON.stringify({
+            pipelineId: 'dev-audit-loop',
+            collabMode: 'auto_dev_audit',
+            customTitle: `修复：${run.title || '代码审查问题'}`,
+            input: `请根据以下只读代码审查报告中的高危/中危问题逐项修复代码并补充验证：\n\n${reviewSummary}`,
+            workspaceDir: run.workspaceDir,
+            roleAssignments: { developer: devId, auditor: audId },
+            sourceRunId: run.id,
+          }),
+        });
+        closeModal();
+        await refreshStateSilent();
+        showToast('已创建独立修复任务并开始执行', 'success');
+        navigate('run', res.run.id);
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+    },
+
+    async recopyPendingTask(taskId) {
+      try {
+        await api(`/api/tasks/${encodeURIComponent(taskId)}/recopy`, { method: 'POST', body: '{}' });
+        showToast('已复制提示词到系统剪贴板', 'success');
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+    },
+
+    async submitManualTask(taskId, verdict) {
+      const content = document.getElementById(`reply_${taskId}`)?.value?.trim();
+      if (!content) {
+        showToast('请先输入回复内容', 'error');
+        return;
+      }
+      try {
+        await api(`/api/tasks/${encodeURIComponent(taskId)}/reply`, {
+          method: 'POST',
+          body: JSON.stringify({ content, verdict }),
+        });
+        showToast('已提交回复', 'success');
+        await refreshStateSilent();
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+    },
+
+    openRenameRunModal(runId) {
+      const run = getRunById(runId);
+      if (!run) return;
+      openModal(
+        '重命名任务',
+        `
+          <div class="field-group">
+            <label class="field-label">任务标题</label>
+            <input id="renameRunInput" class="input" value="${escapeHtml(run.title || run.pipelineName)}" />
+          </div>
+        `,
+        `
+          <button class="btn btn-secondary btn-sm" onclick="window.appUI.closeModal()">取消</button>
+          <button class="btn btn-primary btn-sm" onclick="window.appUI.confirmRenameRun(${jsArg(runId)})">保存</button>
+        `
+      );
+    },
+
+    async confirmRenameRun(runId) {
+      const title = document.getElementById('renameRunInput')?.value?.trim();
+      if (!title) return;
+      await api(`/api/runs/${encodeURIComponent(runId)}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ title }),
+      });
+      closeModal();
+      await refreshStateSilent();
+      showToast('已重命名任务', 'success');
+    },
+
+    async togglePinRun(runId) {
+      const run = getRunById(runId);
+      if (!run) return;
+      await api(`/api/runs/${encodeURIComponent(runId)}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ pinned: !run.pinned }),
+      });
+      await refreshStateSilent();
+    },
+
+    async toggleArchiveRun(runId) {
+      const run = getRunById(runId);
+      if (!run) return;
+      await api(`/api/runs/${encodeURIComponent(runId)}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ archived: !run.archived }),
+      });
+      await refreshStateSilent();
+      showToast(run.archived ? '已取消归档' : '任务已归档', 'info');
+    },
+
+    setPreviewViewport(vp) {
+      state.previewViewport = vp;
+      renderCurrentPage();
+    },
+
+    reloadPreviewFrame() {
+      const fr = document.getElementById('deliveryPreviewFrame');
+      if (fr) fr.src = fr.src;
+    },
+
+    continueFromRun(runId, kind) {
+      const run = getRunById(runId);
+      if (!run) return;
+      if (run.workspaceDir) {
+        state.draft.workspaceMode = 'selected';
+        state.draft.workspacePath = run.workspaceDir;
+        state.draft.projectName = run.workspaceDir.split(/[\\/]/).pop() || run.workspaceDir;
+      }
+      state.draft.prompt =
+        kind === 'modify'
+          ? `基于「${run.title || run.id}」的当前实现继续优化：`
+          : '';
+      navigate('home');
+    },
+
+    async openLocalFolder(dirPath) {
+      if (!dirPath) return;
+      try {
+        await api('/api/system/open-folder', {
+          method: 'POST',
+          body: JSON.stringify({ path: dirPath }),
+        });
+        showToast('已在文件管理器中打开目录', 'success');
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+    },
+
+    async openLocalEditor(dirPath) {
+      if (!dirPath) return;
+      try {
+        const res = await api('/api/system/open-editor', {
+          method: 'POST',
+          body: JSON.stringify({ path: dirPath }),
+        });
+        showToast(res.message || '已打开编辑器', 'success');
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+    },
+
+    async redetectClients() {
+      try {
+        await api('/api/clients/detect', { method: 'POST', body: '{}' });
+        await refreshStateSilent();
+        showToast('已完成本机客户端重新检测', 'success');
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+    },
+
+    async testAgentConnection(agentId) {
+      state.testingAgents.add(agentId);
+      renderCurrentPage();
+      try {
+        const res = await api(`/api/agents/${encodeURIComponent(agentId)}/test`, {
+          method: 'POST',
+          body: JSON.stringify({}),
+        });
+        await refreshStateSilent();
+        if (res.ok) {
+          showToast(`连接验证通过：${(res.reply || res.message || 'OK').slice(0, 60)}`, 'success');
+        } else {
+          showToast(res.message || '连接尚未就绪', 'error');
         }
-      } catch {}
+      } catch (err) {
+        await refreshStateSilent();
+        showToast(`连接验证失败：${err.message}`, 'error');
+      } finally {
+        state.testingAgents.delete(agentId);
+        renderCurrentPage();
+      }
+    },
+
+    async oneClickClientApply(clientId) {
+      try {
+        const res = await api(`/api/clients/${encodeURIComponent(clientId)}/apply`, {
+          method: 'POST',
+          body: JSON.stringify({ writeAntigravityMcpFile: clientId === 'antigravity' }),
+        });
+        await refreshStateSilent();
+        showToast(res.message || '配置已更新', res.ok ? 'success' : 'error');
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+    },
+
+    async quickUpdateAgentRole(agentId, newRole) {
+      try {
+        await api(`/api/agents/${encodeURIComponent(agentId)}`, {
+          method: 'PUT',
+          body: JSON.stringify({ role: newRole }),
+        });
+        await refreshStateSilent();
+        showToast(`已更新成员角色为「${newRole}」`, 'success');
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+    },
+
+    async saveAgentModal(isEdit) {
+      const id = document.getElementById('agId')?.value?.trim();
+      const name = document.getElementById('agName')?.value?.trim();
+      const role = document.getElementById('agRole')?.value?.trim();
+      const adapter = document.getElementById('agAdapter')?.value;
+      const cliPreset = document.getElementById('agCliPreset')?.value;
+      const modelVal = document.getElementById('agModel')?.value?.trim();
+      const codexSandbox = document.getElementById('agSandbox')?.value;
+      const timeoutSec = Number(document.getElementById('agTimeout')?.value) || 900;
+      const cliPath = document.getElementById('agCliPath')?.value?.trim();
+      const apiBaseUrl = document.getElementById('agApiUrl')?.value?.trim();
+      const apiKey = document.getElementById('agApiKey')?.value?.trim();
+      const systemPrompt = document.getElementById('agSysPrompt')?.value || '';
+
+      if (!id || !name) {
+        showToast('成员 ID 与显示名称不能为空', 'error');
+        return;
+      }
+
+      const config = {
+        cliPreset,
+        codexSandbox,
+        cliTimeoutSec: timeoutSec,
+        apiTimeoutSec: timeoutSec,
+        cliModel: modelVal || undefined,
+        model: modelVal || undefined,
+        apiBaseUrl: apiBaseUrl || undefined,
+        apiKey: apiKey || undefined,
+      };
+      if (cliPath) {
+        if (cliPreset === 'dsh') config.dshBinPath = cliPath;
+        else config.cliCommand = cliPath;
+      }
+
+      try {
+        if (isEdit) {
+          await api(`/api/agents/${encodeURIComponent(id)}`, {
+            method: 'PUT',
+            body: JSON.stringify({ name, role, adapter, systemPrompt, config }),
+          });
+        } else {
+          await api('/api/agents', {
+            method: 'POST',
+            body: JSON.stringify({ id, name, role, adapter, systemPrompt, config }),
+          });
+        }
+        closeModal();
+        await refreshStateSilent();
+        showToast('AI 成员配置已保存', 'success');
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+    },
+
+    usePipelineInHome(pipelineId) {
+      const map = {
+        'dev-audit-loop': 'auto_dev_audit',
+        'code-review-only': 'code_review',
+        'two-ai-dialogue': 'roundtable',
+        'direct-relay': 'single_ai',
+      };
+      state.draft.collabMode = map[pipelineId] || 'auto_dev_audit';
+      navigate('home');
+    },
+
+    setHistoryFilter(f) {
+      state.historyFilter = f;
+      renderCurrentPage();
+    },
+
+    setHistoryQuery(q) {
+      state.historyQuery = q;
+      renderCurrentPage();
+    },
+
+    async saveGeneralSettings() {
+      const defaultWorkspaceDir = document.getElementById('setDefaultWs')?.value?.trim() || '';
+      const defaultTimeoutSec = Math.max(30, Number(document.getElementById('setDefaultTimeout')?.value) || 900);
+      const clipboardWatcherEnabled = Boolean(document.getElementById('setClipboardEnabled')?.checked);
+      try {
+        await api('/api/settings', {
+          method: 'PUT',
+          body: JSON.stringify({ defaultWorkspaceDir, defaultTimeoutSec, clipboardWatcherEnabled }),
+        });
+        await refreshStateSilent();
+        showToast('系统设置已保存', 'success');
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+    },
+
+    async writeAntigravityMcp() {
+      try {
+        const res = await api('/api/clients/antigravity/apply', {
+          method: 'POST',
+          body: JSON.stringify({ writeAntigravityMcpFile: true }),
+        });
+        await refreshStateSilent();
+        showToast(res.message || '已写入 Antigravity MCP 配置', 'success');
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+    },
+
+    async exportBrowserExtension() {
+      try {
+        const res = await api('/api/bridge/export-extension', { method: 'POST', body: '{}' });
+        showToast(`浏览器扩展已导出至：${res.dir}`, 'success');
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+    },
+  };
+
+  // ------------------------------------------------------------------------
+  // 16. Boot & Event Wiring (Sidebar, Drag-Resizer, Shortcuts, Theme Sync)
+  // ------------------------------------------------------------------------
+  function initStaticIconsAndListeners() {
+    const setHtml = (id, html) => {
+      const el = document.getElementById(id);
+      if (el) el.innerHTML = html;
+    };
+
+    setHtml('brandIcon', icon('zap'));
+    setHtml('collapseSidebarBtn', icon('panelLeft'));
+    setHtml('newTaskBtnInner', `${icon('plus', 'svg-icon-sm')}<span class="sidebar-label">新建任务</span>`);
+    setHtml('sidebarSearchIcon', icon('search', 'svg-icon-sm'));
+    setHtml('mobileMenuBtn', icon('menu'));
+    setHtml('settingsQuickBtn', icon('settings'));
+
+    document.getElementById('collapseSidebarBtn')?.addEventListener('click', () => {
+      state.sidebarCollapsed = !state.sidebarCollapsed;
+      writeStorage(LS.sidebarCollapsed, state.sidebarCollapsed);
+      renderChrome();
     });
 
-    ws.addEventListener('close', () => {
-      pill.textContent = '已断开，重连中...';
-      pill.classList.add('offline');
-      setTimeout(connectUiWs, 2000);
+    document.getElementById('mobileMenuBtn')?.addEventListener('click', () => {
+      state.mobileSidebarOpen = !state.mobileSidebarOpen;
+      renderChrome();
     });
+
+    document.getElementById('newTaskBtn')?.addEventListener('click', () => navigate('home'));
+    document.getElementById('backHomeBtn')?.addEventListener('click', () => navigate('home'));
+    document.getElementById('topProjectPill')?.addEventListener('click', () => navigate('projects'));
+    document.getElementById('topAiStatusPill')?.addEventListener('click', () => navigate('team'));
+    document.getElementById('inspectorToggleBtn')?.addEventListener('click', () => window.appUI.toggleInspector());
+    document.getElementById('themeQuickBtn')?.addEventListener('click', cycleTheme);
+    document.getElementById('settingsQuickBtn')?.addEventListener('click', () => navigate('settings'));
+
+    document.getElementById('btnModeSimple')?.addEventListener('click', () => setUiMode('simple'));
+    document.getElementById('btnModePro')?.addEventListener('click', () => setUiMode('pro'));
+
+    document.getElementById('sidebarSearch')?.addEventListener('input', (e) => {
+      state.sidebarQuery = e.target.value || '';
+      renderSidebarLists();
+    });
+
+    // Drag-resizer for Right Detail Inspector
+    const resizer = document.getElementById('inspectorResizer');
+    if (resizer) {
+      let dragging = false;
+      resizer.addEventListener('mousedown', (e) => {
+        dragging = true;
+        resizer.classList.add('dragging');
+        e.preventDefault();
+      });
+      window.addEventListener('mousemove', (e) => {
+        if (!dragging) return;
+        const w = Math.min(640, Math.max(300, window.innerWidth - e.clientX));
+        state.inspectorWidth = w;
+        const panel = document.getElementById('rightInspector');
+        if (panel) panel.style.width = `${w}px`;
+      });
+      window.addEventListener('mouseup', () => {
+        if (!dragging) return;
+        dragging = false;
+        resizer.classList.remove('dragging');
+        writeStorage(LS.rightWidth, state.inspectorWidth);
+      });
+    }
+
+    // Keyboard shortcuts: Ctrl+N new task, Esc close modal
+    window.addEventListener('keydown', (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'n') {
+        e.preventDefault();
+        navigate('home');
+      } else if (e.key === 'Escape') {
+        closeModal();
+      }
+    });
+
+    // Follow System live OS theme listener
+    if (window.matchMedia) {
+      window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => {
+        if (state.themePref === 'system') applyTheme('system', false);
+      });
+    }
+
+    window.addEventListener('hashchange', handleRouteChange);
   }
 
-  async function init() {
+  async function boot() {
+    initStaticIconsAndListeners();
+    applyTheme(state.themePref, false);
+
+    // Restore route on refresh (or default to #/home)
+    if (!location.hash) {
+      const saved = readStorage(LS.lastRoute, '#/home');
+      location.hash = saved && saved.startsWith('#/') ? saved : '#/home';
+    }
+    state.route = parseHash();
+    renderChrome();
+
     try {
       const snap = await api('/api/state');
       applySnapshot(snap);
-    } catch {}
-    connectUiWs();
+    } catch (err) {
+      showToast(`初始化连接失败：${err.message}`, 'error');
+    }
+
+    handleRouteChange();
+    connectWs();
   }
 
-  void init();
+  boot();
 })();

@@ -7,6 +7,7 @@ import { Store } from './store';
 import type {
   AdapterType,
   AgentConfig,
+  AgentConnectionState,
   AgentRuntimeStatus,
   DetectedClientInfo,
   PendingTask,
@@ -44,6 +45,10 @@ export class Hub extends EventEmitter {
   private pendingTasks: Map<string, PendingTaskEntry> = new Map();
   private runControls: Map<string, RunControl> = new Map();
   private detectedClients: DetectedClientInfo[] = [];
+  private verifiedAgents: Map<string, { verifiedAt: string; detail?: string }> = new Map();
+  private agentLastErrors: Map<string, { at: string; message: string }> = new Map();
+  private activeAgentRuns: Map<string, { runId: string; taskTitle: string; startedAt: string }> =
+    new Map();
   private latestClipboardCandidate: {
     taskId: string;
     agentId: string;
@@ -171,6 +176,42 @@ export class Hub extends EventEmitter {
   touchMcpAgent(agentId: string): void {
     const now = new Date().toISOString();
     this.mcpHeartbeats.set(agentId, now);
+    this.verifiedAgents.set(agentId, { verifiedAt: now, detail: 'MCP 实时通信已验证' });
+    this.agentLastErrors.delete(agentId);
+    this.emit('agents:status', this.getAgentStatuses());
+  }
+
+  markAgentRunning(agentId: string, runId: string, taskTitle: string): void {
+    this.activeAgentRuns.set(agentId, {
+      runId,
+      taskTitle,
+      startedAt: new Date().toISOString(),
+    });
+    this.emit('agents:status', this.getAgentStatuses());
+  }
+
+  markAgentIdle(agentId: string, runId?: string): void {
+    const cur = this.activeAgentRuns.get(agentId);
+    if (cur && (!runId || cur.runId === runId)) {
+      this.activeAgentRuns.delete(agentId);
+      this.emit('agents:status', this.getAgentStatuses());
+    }
+  }
+
+  markAgentVerified(agentId: string, detail?: string): void {
+    this.verifiedAgents.set(agentId, {
+      verifiedAt: new Date().toISOString(),
+      detail,
+    });
+    this.agentLastErrors.delete(agentId);
+    this.emit('agents:status', this.getAgentStatuses());
+  }
+
+  markAgentError(agentId: string, message: string): void {
+    this.agentLastErrors.set(agentId, {
+      at: new Date().toISOString(),
+      message,
+    });
     this.emit('agents:status', this.getAgentStatuses());
   }
 
@@ -256,80 +297,222 @@ export class Hub extends EventEmitter {
     const nowMs = Date.now();
     const dshDetected = this.detectedClients.find((c) => c.id === 'deepseek-harness');
     const codexDetected = this.detectedClients.find((c) => c.id === 'codex');
+    const agyDetected = this.detectedClients.find((c) => c.id === 'antigravity');
+
+    const STATE_LABELS: Record<AgentConnectionState, string> = {
+      not_installed: '未安装',
+      installed: '已安装',
+      auth_detected: '已检测到登录信息',
+      verified: '连接验证通过',
+      running: '正在执行',
+      offline_or_error: '离线或异常',
+    };
 
     return agents.map((agent) => {
       const waitingTaskCount = this.listPendingTasks(agent.id).length;
       const bridge = this.getBridgeClient(agent.id);
       const mcpSeen = this.mcpHeartbeats.get(agent.id);
+      const verified = this.verifiedAgents.get(agent.id);
+      const lastErr = this.agentLastErrors.get(agent.id);
+      const activeRun = this.activeAgentRuns.get(agent.id);
 
+      let state: AgentConnectionState = 'not_installed';
       let online = false;
-      let lastSeen: string | undefined;
+      let lastSeen: string | undefined = verified?.verifiedAt || mcpSeen;
       let detail: string | undefined;
+      let actualModel: string | undefined;
+      let reasoningEffort: string | undefined;
+      let version: string | undefined;
+      let installPath: string | undefined;
+      let authSummary: string | undefined;
+      let permissionLabel: string | undefined;
 
       switch (agent.adapter) {
         case 'mcp': {
-          lastSeen = mcpSeen;
+          lastSeen = mcpSeen || verified?.verifiedAt;
+          actualModel = agyDetected?.defaultModel || 'Gemini 4';
+          version = agyDetected?.version;
+          installPath = agyDetected?.executablePath || agyDetected?.entryPath;
+          permissionLabel = 'MCP 协议双向调度';
           if (mcpSeen && nowMs - Date.parse(mcpSeen) < 120_000) {
+            state = 'verified';
             online = true;
-            detail = 'MCP 已连接';
+            authSummary = agyDetected?.authMethod || 'Antigravity MCP 实时会话';
+            detail = 'MCP 实时通信已验证';
+          } else if (agyDetected?.installed) {
+            state = agyDetected.authStatus === 'authenticated' ? 'auth_detected' : 'installed';
+            online = false;
+            authSummary = agyDetected.authMethod || '已检测到 Antigravity';
+            detail = agyDetected.detail || '已安装，等待 MCP 客户端发起实时调用';
           } else {
-            detail = '等待 MCP 客户端连接';
+            state = 'not_installed';
+            online = false;
+            authSummary = '未检测到 Antigravity 客户端';
+            detail = '等待 Antigravity MCP 客户端接入';
           }
           break;
         }
         case 'web_bridge': {
+          permissionLabel = '浏览器网页桥接';
           if (bridge) {
+            state = 'verified';
             online = true;
             lastSeen = bridge.lastSeen;
             const url = typeof bridge.meta.url === 'string' ? bridge.meta.url : '';
+            authSummary = '复用浏览器当前登录态';
             detail = url ? `浏览器已挂载: ${url}` : '浏览器桥接已连接';
           } else {
-            detail = '未检测到浏览器桥接标签页';
+            state = 'offline_or_error';
+            online = false;
+            authSummary = '未挂载浏览器页面';
+            detail = '未检测到在线浏览器桥接标签页';
           }
           break;
         }
         case 'clipboard_relay': {
-          online = true;
+          permissionLabel = '本机剪贴板中继';
+          authSummary = '人工复制/回传模式';
+          state = verified ? 'verified' : 'installed';
+          online = Boolean(verified);
           detail = agent.config.clipboardAutoForward
             ? '剪贴板中继（自动捕获转发）'
             : '剪贴板中继（复制/确认回传）';
           break;
         }
         case 'folder_bridge': {
-          online = true;
+          permissionLabel = '共享文件夹读写';
+          authSummary = '本地文件交换通道';
+          state = verified ? 'verified' : 'installed';
+          online = Boolean(verified);
           detail = `文件夹桥接: ${agent.config.folderDir || '默认目录'}`;
           break;
         }
         case 'cli': {
           const preset = agent.config.cliPreset || 'generic';
           if (preset === 'dsh') {
-            online = Boolean(agent.config.dshBinPath || dshDetected?.installed);
-            detail = online
-              ? `原生 DSH CLI (${agent.config.cliModel || dshDetected?.defaultModel || 'deepseek-flash'} · ${agent.config.dshProvider || dshDetected?.defaultProvider || 'deepseek-account'})`
-              : '未检测到 dsh CLI';
+            const hasBin = Boolean(agent.config.dshBinPath || dshDetected?.installed);
+            actualModel = agent.config.cliModel || dshDetected?.defaultModel || 'deepseek-flash';
+            reasoningEffort = agent.config.dshReasoningEffort || 'high';
+            version = dshDetected?.version;
+            installPath = agent.config.dshBinPath || dshDetected?.entryPath;
+            authSummary =
+              dshDetected?.authMethod ||
+              (agent.config.dshProvider === 'deepseek-account'
+                ? 'DeepSeek 桌面账号登录授权'
+                : 'DeepSeek API Key');
+            permissionLabel = '工作区开发读写 (headless CLI)';
+            if (!hasBin) {
+              state = 'not_installed';
+              online = false;
+              detail = '未检测到 DeepSeek Harness CLI';
+            } else if (verified) {
+              state = 'verified';
+              online = true;
+              detail = `已通过连接验证 · ${actualModel}`;
+            } else if (dshDetected?.authStatus === 'authenticated') {
+              state = 'auth_detected';
+              online = false;
+              detail = `已检测到登录凭证（${actualModel}），点击测试连接完成验证`;
+            } else {
+              state = 'installed';
+              online = false;
+              detail = '已检测到 dsh CLI，尚未检测到登录信息';
+            }
           } else if (preset === 'codex') {
-            online = Boolean(agent.config.cliCommand || codexDetected?.installed);
-            detail = online
-              ? `原生 Codex CLI (${agent.config.codexSandbox || 'read-only'} · ${agent.config.cliModel || codexDetected?.defaultModel || '默认模型'})`
-              : '未检测到 codex CLI';
+            const hasBin = Boolean(agent.config.cliCommand || codexDetected?.installed);
+            const sandbox = agent.config.codexSandbox || 'read-only';
+            actualModel = agent.config.cliModel || codexDetected?.defaultModel || 'gpt-6.3-astra';
+            version = codexDetected?.version;
+            installPath = agent.config.cliCommand || codexDetected?.executablePath;
+            authSummary = codexDetected?.authMethod || '未检测到 Codex 登录态';
+            permissionLabel =
+              sandbox === 'read-only'
+                ? '只读沙箱 (read-only)'
+                : sandbox === 'workspace-write'
+                  ? '工作区读写 (workspace-write)'
+                  : '完全访问 (danger-full-access)';
+            if (!hasBin) {
+              state = 'not_installed';
+              online = false;
+              detail = '未检测到可执行的 Codex CLI';
+            } else if (verified) {
+              state = 'verified';
+              online = true;
+              detail = `已通过连接验证 · ${actualModel} (${sandbox})`;
+            } else if (codexDetected?.authStatus === 'authenticated') {
+              state = 'auth_detected';
+              online = false;
+              detail = `已检测到 ChatGPT 登录授权（${actualModel}），点击测试连接完成验证`;
+            } else {
+              state = 'installed';
+              online = false;
+              detail = '已检测到 Codex CLI，尚未检测到登录授权';
+            }
           } else {
-            online = Boolean(agent.config.cliCommand?.trim());
-            detail = online ? `CLI: ${agent.config.cliCommand}` : '未配置 CLI 命令';
+            const hasCmd = Boolean(agent.config.cliCommand?.trim());
+            actualModel = agent.config.cliModel || 'custom-cli';
+            installPath = agent.config.cliCommand?.trim();
+            authSummary = '本地命令行环境';
+            permissionLabel = '自定义 CLI 执行';
+            if (!hasCmd) {
+              state = 'not_installed';
+              online = false;
+              detail = '未配置 CLI 命令';
+            } else if (verified) {
+              state = 'verified';
+              online = true;
+              detail = `CLI 已验证: ${agent.config.cliCommand}`;
+            } else {
+              state = 'installed';
+              online = false;
+              detail = `CLI 已配置: ${agent.config.cliCommand}（未测试连接）`;
+            }
           }
           break;
         }
         case 'api': {
-          online = Boolean(agent.config.apiKey?.trim() || agent.config.apiBaseUrl?.trim());
-          detail = online
-            ? `API (${agent.config.apiFormat || 'openai'}): ${agent.config.model || '未指定模型'}`
-            : '未配置 API Key / Base URL';
+          const configured = Boolean(agent.config.apiKey?.trim() || agent.config.apiBaseUrl?.trim());
+          actualModel = agent.config.model || '未指定模型';
+          authSummary = agent.config.apiKey?.trim() ? '已配置 API Key' : '无 API Key（自定义网关）';
+          permissionLabel = '远程 API 文本推理';
+          if (!configured) {
+            state = 'not_installed';
+            online = false;
+            detail = '未配置 API Key / Base URL';
+          } else if (verified) {
+            state = 'verified';
+            online = true;
+            detail = `API 已验证 (${agent.config.apiFormat || 'openai'}): ${actualModel}`;
+          } else {
+            state = 'auth_detected';
+            online = false;
+            detail = `已配置 API 凭证（${actualModel}），点击测试连接验证连通性`;
+          }
           break;
         }
         case 'desktop_ui': {
+          state = 'not_installed';
           online = false;
+          permissionLabel = '桌面 UI 预留通道';
+          authSummary = '未启用';
           detail = '预留备用通道（当前未启用）';
           break;
         }
+      }
+
+      if (activeRun) {
+        state = 'running';
+        online = true;
+        lastSeen = activeRun.startedAt;
+        detail = `正在执行：${activeRun.taskTitle}`;
+      } else if (
+        lastErr &&
+        (!verified || Date.parse(lastErr.at) > Date.parse(verified.verifiedAt))
+      ) {
+        state = 'offline_or_error';
+        online = false;
+        lastSeen = lastErr.at;
+        detail = `最近连接/执行异常：${lastErr.message.slice(0, 120)}`;
       }
 
       return {
@@ -339,6 +522,18 @@ export class Hub extends EventEmitter {
         lastSeen,
         detail,
         waitingTaskCount,
+        state,
+        stateLabel: STATE_LABELS[state],
+        actualModel,
+        reasoningEffort,
+        version,
+        installPath,
+        authSummary,
+        permissionLabel,
+        verifiedAt: verified?.verifiedAt,
+        activeRunId: activeRun?.runId,
+        activeTaskTitle: activeRun?.taskTitle,
+        lastError: lastErr?.message,
       };
     });
   }

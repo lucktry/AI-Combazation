@@ -1,187 +1,128 @@
 <!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-theme="dark">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>AI Combazation · 多 AI 协作通信中枢</title>
+  <title>AI Combazation · 多 AI 协作工作台</title>
+  <script>
+    (function () {
+      try {
+        var pref = localStorage.getItem('combazation.theme') || 'system';
+        var resolved = pref === 'system'
+          ? (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light')
+          : pref;
+        document.documentElement.dataset.theme = resolved;
+        document.documentElement.dataset.themePref = pref;
+      } catch (e) {}
+    })();
+  </script>
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
-  <div class="app-shell">
-    <header class="topbar">
-      <div class="brand">
-        <span class="brand-logo">⚡</span>
-        <div>
-          <div class="brand-title">AI Combazation</div>
-          <div class="brand-sub">原生 CLI 全自动调度 · 跨应用多 AI 协作中枢</div>
+  <div id="app" class="app-shell">
+    <!-- Unfinished / Recoverable Task Resume Banner -->
+    <div id="resumeBanner" class="resume-banner hidden" role="status"></div>
+
+    <div class="workspace-frame">
+      <!-- Mobile Sidebar Backdrop -->
+      <div id="sidebarBackdrop" class="sidebar-backdrop hidden" onclick="window.appUI && window.appUI.closeMobileSidebar()"></div>
+
+      <!-- LEFT NAVIGATION SIDEBAR -->
+      <aside id="leftSidebar" class="left-sidebar" aria-label="主导航">
+        <div class="sidebar-top">
+          <div class="brand-row">
+            <div class="brand-group" onclick="window.appUI && window.appUI.navigate('home')" role="button" tabindex="0">
+              <div class="brand-icon" id="brandIcon"></div>
+              <div class="brand-text sidebar-label">
+                <div class="brand-title">AI Combazation</div>
+                <div class="brand-sub">多 AI 协作工作台 V2.0</div>
+              </div>
+            </div>
+            <button id="collapseSidebarBtn" class="icon-btn" title="折叠或展开导航栏" aria-label="折叠导航栏"></button>
+          </div>
+
+          <button id="newTaskBtn" class="btn btn-primary btn-block new-task-btn">
+            <span class="btn-inline" id="newTaskBtnInner"></span>
+            <span class="kbd sidebar-label">Ctrl+N</span>
+          </button>
+
+          <nav id="primaryNav" class="primary-nav" aria-label="页面导航"></nav>
         </div>
-        <span id="wsStatusPill" class="pill-badge offline">连接中...</span>
-      </div>
-      <div class="topbar-actions">
-        <label class="toggle-chip" title="开启后自动监听剪贴板变化，方便无 CLI / 封闭客户端一键回传">
-          <input type="checkbox" id="clipboardWatcherToggle" />
-          <span>剪贴板监听</span>
-        </label>
-        <button class="btn secondary" id="openDirectMsgBtn">💬 快速传话</button>
-        <button class="btn secondary" id="openBridgeModalBtn">🌐 浏览器桥接</button>
-        <button class="btn primary" id="openMcpModalBtn">🔌 Antigravity MCP 配置</button>
-      </div>
-    </header>
 
-    <div class="layout">
-      <aside class="sidebar">
-        <section class="panel-block">
-          <div class="panel-header">
-            <h3>AI 成员花名册</h3>
-            <button class="btn-xs" id="addAgentBtn">+ 新增</button>
+        <div class="sidebar-lists sidebar-label">
+          <div class="sidebar-search-wrap">
+            <span class="search-icon" id="sidebarSearchIcon"></span>
+            <input
+              id="sidebarSearch"
+              type="text"
+              class="input input-sm sidebar-search"
+              placeholder="搜索项目或任务..."
+              autocomplete="off"
+            />
           </div>
-          <div id="agentList" class="card-list"></div>
-        </section>
 
-        <section class="panel-block">
-          <div class="panel-header">
-            <h3>协作流水线</h3>
-            <button class="btn-xs" id="addPipelineBtn">+ 新建</button>
+          <div class="sidebar-section">
+            <div class="sidebar-section-header">
+              <span>最近项目</span>
+              <button class="link-btn" onclick="window.appUI && window.appUI.navigate('projects')">管理</button>
+            </div>
+            <div id="sidebarProjects" class="sidebar-item-list"></div>
           </div>
-          <div id="pipelineList" class="card-list"></div>
-        </section>
 
-        <section class="panel-block runs-block">
-          <div class="panel-header">
-            <h3>最近协作记录</h3>
+          <div class="sidebar-section">
+            <div class="sidebar-section-header">
+              <span>最近任务</span>
+              <button class="link-btn" onclick="window.appUI && window.appUI.navigate('history')">全部</button>
+            </div>
+            <div id="sidebarRuns" class="sidebar-item-list"></div>
           </div>
-          <div id="runList" class="card-list"></div>
-        </section>
+        </div>
       </aside>
 
-      <main class="main-stage">
-        <section class="clients-card">
-          <div class="clients-header">
-            <div>
-              <strong>🔍 本机客户端自动检测（无需手动复制粘贴 · 优先复用官方登录授权）</strong>
-            </div>
-            <button class="btn-sm secondary" id="refreshClientsBtn">🔄 重新检测</button>
-          </div>
-          <div id="detectedClientsGrid" class="clients-grid"></div>
-        </section>
-
-        <section class="launcher-card">
-          <div class="launcher-top">
-            <div class="launcher-field">
-              <label>选择流水线</label>
-              <select id="launchPipelineSelect"></select>
-            </div>
-            <div class="launcher-field hidden" id="targetOverrideWrap">
-              <label>目标接收 AI</label>
-              <select id="launchTargetSelect"></select>
-            </div>
-            <div class="launcher-field small">
-              <label>最大轮次</label>
-              <input type="number" id="launchMaxRounds" min="1" max="10" value="3" />
-            </div>
+      <!-- CENTER COLUMN + RIGHT INSPECTOR -->
+      <div class="center-column">
+        <!-- MINIMAL TOP HEADER -->
+        <header id="topBar" class="top-bar">
+          <div class="top-bar-left">
+            <button id="mobileMenuBtn" class="icon-btn mobile-only" title="打开导航菜单" aria-label="打开导航菜单"></button>
+            <button id="backHomeBtn" class="btn btn-ghost btn-sm hidden"></button>
+            <button id="topProjectPill" class="project-pill" title="切换或管理项目"></button>
+            <span class="crumb-sep">/</span>
+            <h1 id="topPageTitle" class="top-title">工作台</h1>
           </div>
 
-          <textarea
-            id="launchInput"
-            rows="3"
-            placeholder="输入要让多个 AI 协同处理的任务，例如：在工作目录实现一个限流器模块并补全单元测试，由 GPT 6.3 Astra 在只读沙箱审计直到通过..."
-          ></textarea>
-
-          <details class="context-details" open>
-            <summary>📎 工作目录 / 代码上下文 / 自动化测试命令</summary>
-            <div class="context-grid-4">
-              <div>
-                <label>项目工作目录（dsh / codex 将在此目录运行）</label>
-                <input type="text" id="launchWorkspaceDir" placeholder="例如 I:\MyProject 或 /home/user/project" />
-              </div>
-              <div>
-                <label>每轮审计前自动执行的测试命令（可选）</label>
-                <input type="text" id="launchTestCommand" placeholder="例如 node --test 或 pytest" />
-              </div>
-              <div>
-                <label>附加初始文件（逗号或换行分隔）</label>
-                <input type="text" id="launchWorkspaceFiles" placeholder="例如 src/auth.ts, package.json" />
-              </div>
-              <label class="checkbox-inline">
-                <input type="checkbox" id="launchIncludeDiff" checked />
-                <span>每轮自动附带 git diff</span>
-              </label>
+          <div class="top-bar-right">
+            <div class="segmented" role="group" aria-label="界面模式">
+              <button id="btnModeSimple" class="seg-btn active" title="隐藏底层参数与原始日志">简洁模式</button>
+              <button id="btnModePro" class="seg-btn" title="显示 CLI 日志、提示词、Diff 与用量详情">专业模式</button>
             </div>
-          </details>
 
-          <div class="launcher-actions">
-            <div class="hint-text" id="pipelineDescHint"></div>
-            <button class="btn primary lg" id="startRunBtn">▶ 启动 AI 全自动协作</button>
+            <button id="topAiStatusPill" class="status-pill" title="查看 AI 团队连接与验证状态"></button>
+            <span id="topHubStatusPill" class="status-pill status-pill-static"></span>
+
+            <button id="inspectorToggleBtn" class="btn btn-secondary btn-sm hidden"></button>
+            <button id="themeQuickBtn" class="icon-btn" title="切换深色 / 浅色 / 跟随系统"></button>
+            <button id="settingsQuickBtn" class="icon-btn" title="系统设置"></button>
           </div>
-        </section>
+        </header>
 
-        <section id="activeRelayZone" class="relay-zone hidden"></section>
+        <!-- MAIN WORKSPACE + COLLAPSIBLE RIGHT INSPECTOR -->
+        <div class="content-row">
+          <main id="mainContent" class="main-content" tabindex="-1"></main>
 
-        <section class="stream-card">
-          <div class="stream-header">
-            <div class="stream-title-wrap">
-              <h2 id="activeRunTitle">等待发起协作任务</h2>
-              <div id="activeRunMeta" class="run-meta"></div>
-            </div>
-            <div class="stream-controls" id="runControls" style="display:none;">
-              <button class="btn-sm secondary" id="pauseRunBtn">⏸ 暂停</button>
-              <button class="btn-sm secondary" id="resumeRunBtn" style="display:none;">▶ 继续</button>
-              <button class="btn-sm danger" id="abortRunBtn">⏹ 中止</button>
-              <button class="btn-sm secondary" id="exportRunBtn">⬇ 导出完整报告</button>
-            </div>
-          </div>
-
-          <div id="stepProgressBar" class="step-progress hidden"></div>
-
-          <div id="reviewFailedBanner" class="review-failed-banner hidden">
-            <div>
-              <strong>⚠️ 审计未通过 / 需要人工接管 (review_failed)</strong>
-              <div id="reviewFailedReason" style="font-size:12px;color:#fecaca;margin-top:2px;"></div>
-            </div>
-            <div style="display:flex;gap:8px;flex-wrap:wrap;">
-              <button class="btn-sm success" id="takeoverApproveBtn">✅ 人工接管放行</button>
-              <button class="btn-sm warning" id="takeoverExtraRoundBtn">🔁 追加一轮返工</button>
-            </div>
-          </div>
-
-          <div id="deliverySummaryBox" class="delivery-box hidden"></div>
-
-          <details id="liveLogsDetails" class="logs-details hidden">
-            <summary>📟 实时执行日志 (<span id="liveLogsCount">0</span>)</summary>
-            <pre id="liveLogsOutput" class="logs-pre"></pre>
-          </details>
-
-          <div id="messageStream" class="message-stream">
-            <div class="empty-state">
-              <div class="empty-icon">🤖 ⇄ 🤖</div>
-              <div class="empty-title">原生 CLI 全自动协作就绪，告别手动复制粘贴</div>
-              <p>
-                上方已自动检测本机 <b>DeepSeek Harness (`dsh`)</b>、<b>Codex (`codex`)</b> 和 <b>Antigravity</b>，
-                直接填写工作目录与需求即可全自动完成「开发 → 只读审计 → 返工修复 → 最终交付」。
-              </p>
-            </div>
-          </div>
-
-          <div id="injectBar" class="inject-bar hidden">
-            <input type="text" id="injectInput" placeholder="人工插话 / 补充约束条件给接下来的 AI..." />
-            <button class="btn secondary" id="injectSendBtn">发送补充指令</button>
-          </div>
-        </section>
-      </main>
-    </div>
-  </div>
-
-  <div id="modalBackdrop" class="modal-backdrop hidden">
-    <div class="modal-dialog" id="modalDialog">
-      <div class="modal-header">
-        <h3 id="modalTitle">Modal</h3>
-        <button class="icon-btn" id="modalCloseBtn">✕</button>
+          <div id="inspectorResizer" class="inspector-resizer hidden" title="拖动调整详情栏宽度"></div>
+          <aside id="rightInspector" class="right-inspector hidden" aria-label="任务实时详情"></aside>
+        </div>
       </div>
-      <div class="modal-body" id="modalBody"></div>
     </div>
   </div>
 
-  <div id="toastContainer" class="toast-container"></div>
+  <!-- MODAL OVERLAY -->
+  <div id="modalRoot" class="modal-root hidden" role="dialog" aria-modal="true"></div>
+
+  <!-- TOAST CONTAINER -->
+  <div id="toastRoot" class="toast-root" aria-live="polite"></div>
+
   <script src="/app.js"></script>
 </body>
 </html>

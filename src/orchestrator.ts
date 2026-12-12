@@ -3,14 +3,21 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { dispatchToAgent } from './adapters';
+import {
+  generateConciseTitle,
+  inferCollabMode,
+  parseCodeReviewIssues,
+} from './diagnostics';
 import type { Hub } from './hub';
 import type {
   AuditVerdict,
+  CollabMode,
   DeliveryProvenance,
   DeliverySummary,
   MessageRecord,
   PipelineConfig,
   PipelineStep,
+  ReviewScope,
   RoundSnapshot,
   RunRecord,
 } from './types';
@@ -26,6 +33,22 @@ export interface StartPipelineParams {
   maxRoundsOverride?: number;
   targetAgentOverride?: string;
   timeoutSec?: number;
+  collabMode?: CollabMode;
+  reviewScope?: ReviewScope;
+  reviewTargetFiles?: string[];
+  roleAssignments?: Record<string, string>;
+  customTitle?: string;
+  sourceRunId?: string;
+  initialStepIndex?: number;
+  extraContextNote?: string;
+}
+
+export interface RetryRunOptions {
+  mode: 'extend_timeout' | 'continue_stage' | 'keep_changes';
+  timeoutSec?: number;
+  overrideAgentId?: string;
+  editedInput?: string;
+  workspaceDir?: string;
 }
 
 export interface DirectMessageParams {
@@ -258,6 +281,127 @@ export async function loadWorkspaceContext(params: {
   return sections.join('\n\n');
 }
 
+function listProjectSourceFiles(rootDir: string, maxFiles = 150): string[] {
+  const results: string[] = [];
+  const skipDirs = new Set([
+    '.git',
+    'node_modules',
+    'dist',
+    'backups',
+    'build',
+    '.next',
+    '.cache',
+    'coverage',
+    '__pycache__',
+  ]);
+
+  const walk = (dir: string, depth: number) => {
+    if (depth > 4 || results.length >= maxFiles) return;
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (results.length >= maxFiles) break;
+      if (entry.isDirectory()) {
+        if (skipDirs.has(entry.name)) continue;
+        walk(path.join(dir, entry.name), depth + 1);
+      } else if (entry.isFile()) {
+        results.push(path.relative(rootDir, path.join(dir, entry.name)));
+      }
+    }
+  };
+
+  walk(rootDir, 0);
+  return results;
+}
+
+async function collectReadOnlyReviewContext(params: {
+  workspaceDir?: string;
+  scope: ReviewScope;
+  targetFiles?: string[];
+  signal: AbortSignal;
+}): Promise<{
+  scopeLabel: string;
+  changedFiles: string[];
+  gitDiff: string;
+  extraContext: string;
+}> {
+  const dir = params.workspaceDir?.trim() ? path.resolve(params.workspaceDir.trim()) : '';
+  if (!dir || !fs.existsSync(dir)) {
+    return {
+      scopeLabel:
+        params.scope === 'git'
+          ? 'Git 未提交变更（未指定有效工作目录）'
+          : params.scope === 'files'
+            ? '指定文件审查'
+            : '整个项目（未指定有效工作目录）',
+      changedFiles: [],
+      gitDiff: '',
+      extraContext: '',
+    };
+  }
+
+  if (params.scope === 'git') {
+    const ev = await collectRoundEvidence({
+      workspaceDir: dir,
+      includeGitDiff: true,
+      signal: params.signal,
+    });
+    return {
+      scopeLabel: `Git 未提交变更（目录：${dir}）`,
+      changedFiles: ev.changedFiles,
+      gitDiff: ev.gitDiff,
+      extraContext:
+        ev.changedFiles.length === 0
+          ? '当前工作目录中未检测到 Git 未提交变更，请提示用户确认变更状态或改选「整个项目」范围。'
+          : '',
+    };
+  }
+
+  if (params.scope === 'files') {
+    const files = (params.targetFiles || []).map((f) => f.trim()).filter(Boolean);
+    const loaded = await loadWorkspaceContext({
+      workspaceDir: dir,
+      workspaceFiles: files,
+      includeGitDiff: false,
+    });
+    return {
+      scopeLabel: `指定文件审查（${files.length} 个文件，目录：${dir}）`,
+      changedFiles: files,
+      gitDiff: '',
+      extraContext: loaded,
+    };
+  }
+
+  const projectFiles = listProjectSourceFiles(dir, 150);
+  const textExts = /\.(ts|tsx|js|jsx|mjs|cjs|html|css|scss|json|py|go|rs|java|md|yml|yaml|toml|sql)$/i;
+  const candidateFiles = projectFiles.filter((f) => textExts.test(f)).slice(0, 20);
+  const loaded = await loadWorkspaceContext({
+    workspaceDir: dir,
+    workspaceFiles: candidateFiles,
+    includeGitDiff: false,
+  });
+  const ev = await collectRoundEvidence({
+    workspaceDir: dir,
+    includeGitDiff: false,
+    signal: params.signal,
+  });
+  const treeBlock =
+    projectFiles.length > 0
+      ? `### 项目文件列表（共 ${projectFiles.length} 个）\n${projectFiles.map((f) => `- ${f}`).join('\n')}`
+      : '（项目目录为空）';
+
+  return {
+    scopeLabel: `整个项目（目录：${dir}，已扫描 ${projectFiles.length} 个文件）`,
+    changedFiles: ev.changedFiles,
+    gitDiff: '',
+    extraContext: [treeBlock, loaded].filter(Boolean).join('\n\n'),
+  };
+}
+
 export function renderTemplate(template: string, vars: Record<string, string>): string {
   let output = template.replace(
     /\{\{#if\s+([a-zA-Z0-9_.-]+)\}\}([\s\S]*?)\{\{\/if\}\}/g,
@@ -366,6 +510,10 @@ function buildDeliverySummary(hub: Hub, run: RunRecord): DeliverySummary {
       authSource: typeof meta.authSource === 'string' ? meta.authSource : undefined,
       billingSource: typeof meta.billingSource === 'string' ? meta.billingSource : undefined,
       sessionId: typeof meta.sessionId === 'string' ? meta.sessionId : run.sessions[msg.fromAgentId],
+      usage:
+        meta.usage && typeof meta.usage === 'object'
+          ? (meta.usage as DeliveryProvenance['usage'])
+          : undefined,
     });
   }
 
@@ -401,6 +549,9 @@ function buildDeliverySummary(hub: Hub, run: RunRecord): DeliverySummary {
     .reverse()
     .find((s) => s.testCommand !== undefined && s.testExitCode !== undefined);
 
+  const isCodeReview = run.collabMode === 'code_review' || run.pipelineId === 'code-review-only';
+  const reviewText = lastWork?.content || lastAudit?.content || run.finalOutput || '';
+
   return {
     status: run.status,
     finalVerdict: lastAudit?.verdict,
@@ -416,7 +567,31 @@ function buildDeliverySummary(hub: Hub, run: RunRecord): DeliverySummary {
       : undefined,
     roundHistory,
     provenance: Array.from(provenanceMap.values()),
+    reviewIssues: isCodeReview ? parseCodeReviewIssues(reviewText) : undefined,
   };
+}
+
+function resolveStepAgentId(
+  pipeline: PipelineConfig,
+  step: PipelineStep,
+  params: StartPipelineParams
+): string {
+  const roles = params.roleAssignments || {};
+  if (roles[step.id]?.trim()) return roles[step.id].trim();
+  if (step.id === 'implement' && roles.developer?.trim()) return roles.developer.trim();
+  if (step.id === 'audit' && roles.auditor?.trim()) return roles.auditor.trim();
+  if (step.id === 'readonly-review' && roles.reviewer?.trim()) return roles.reviewer.trim();
+  if (step.id === 'turn-a' && (roles.participant_a?.trim() || roles.developer?.trim())) {
+    return (roles.participant_a || roles.developer).trim();
+  }
+  if (step.id === 'turn-b' && (roles.participant_b?.trim() || roles.auditor?.trim())) {
+    return (roles.participant_b || roles.auditor).trim();
+  }
+  if (step.id === 'relay' && roles.single?.trim()) return roles.single.trim();
+  if (pipeline.steps.length === 1 && params.targetAgentOverride?.trim()) {
+    return params.targetAgentOverride.trim();
+  }
+  return step.agentId;
 }
 
 export function startPipelineRun(
@@ -433,14 +608,27 @@ export function startPipelineRun(
 
   const settings = hub.store.getSettings();
   const auditMax = pipeline.steps.find((s) => typeof s.maxRounds === 'number' && s.maxRounds > 0)?.maxRounds;
-  const maxRounds = Math.max(1, params.maxRoundsOverride ?? auditMax ?? 3);
+  const maxRounds = Math.max(1, params.maxRoundsOverride ?? auditMax ?? (pipeline.id === 'code-review-only' ? 1 : 3));
   const initiatorAgentId = params.initiatorAgentId?.trim() || 'human';
   const workspaceDir =
     params.workspaceDir?.trim() || settings.defaultWorkspaceDir?.trim() || '';
+  if (workspaceDir) {
+    hub.store.touchProjectByPath(workspaceDir);
+  }
   const now = new Date().toISOString();
+  const initialStepIdx = Math.min(
+    Math.max(0, params.initialStepIndex ?? 0),
+    pipeline.steps.length - 1
+  );
 
   const run: RunRecord = {
     id: `run_${crypto.randomBytes(6).toString('hex')}`,
+    title: params.customTitle?.trim() || generateConciseTitle(params.input, pipeline.name),
+    collabMode: params.collabMode || inferCollabMode(pipeline.id),
+    reviewScope: params.reviewScope,
+    reviewTargetFiles: params.reviewTargetFiles,
+    roleAssignments: params.roleAssignments,
+    sourceRunId: params.sourceRunId,
     pipelineId: pipeline.id,
     pipelineName: pipeline.name,
     initiatorAgentId,
@@ -449,7 +637,7 @@ export function startPipelineRun(
     workspaceDir: workspaceDir || undefined,
     testCommand: params.testCommand?.trim() || undefined,
     status: 'running',
-    currentStepId: pipeline.steps[0].id,
+    currentStepId: pipeline.steps[initialStepIdx].id,
     round: 1,
     maxRounds,
     messages: [],
@@ -472,7 +660,7 @@ export function startPipelineRun(
     params,
     abortController,
     settings.defaultTimeoutSec,
-    0
+    initialStepIdx
   );
   hub.registerRunControl(run.id, {
     abortController,
@@ -510,15 +698,21 @@ async function executePipeline(
   pipeline.steps.forEach((s, idx) => stepIndexById.set(s.id, idx));
 
   const timeoutMs = Math.max(10, params.timeoutSec ?? defaultTimeoutSec) * 1000;
+  const timeoutOverrideMs =
+    typeof params.timeoutSec === 'number' && params.timeoutSec > 0
+      ? Math.max(10, params.timeoutSec) * 1000
+      : undefined;
+  let reviewScopeLabel = '';
 
   try {
     if (run.messages.length === 0) {
-      const contextText = await loadWorkspaceContext({
+      const baseContext = await loadWorkspaceContext({
         workspaceDir: run.workspaceDir,
         workspaceFiles: params.workspaceFiles,
         includeGitDiff: params.includeGitDiff,
       });
-      run.contextText = contextText;
+      const contextParts = [baseContext, params.extraContextNote || ''].filter((s) => s.trim());
+      run.contextText = contextParts.join('\n\n');
 
       appendMessage(hub, run, {
         runId: run.id,
@@ -540,6 +734,32 @@ async function executePipeline(
       signal: abortController.signal,
     });
 
+    if (pipeline.id === 'code-review-only' || run.collabMode === 'code_review') {
+      const reviewScope: ReviewScope = params.reviewScope || run.reviewScope || 'project';
+      hub.appendRunLog(run.id, {
+        stepId: pipeline.steps[0]?.id || 'readonly-review',
+        round: run.round,
+        agentId: 'hub',
+        stream: 'info',
+        text: `[证据采集] 正在以只读方式采集审查范围（${reviewScope}）...`,
+      });
+      const ro = await collectReadOnlyReviewContext({
+        workspaceDir: run.workspaceDir,
+        scope: reviewScope,
+        targetFiles: params.reviewTargetFiles || params.workspaceFiles,
+        signal: abortController.signal,
+      });
+      reviewScopeLabel = ro.scopeLabel;
+      latestEvidence = {
+        changedFiles: ro.changedFiles,
+        gitDiff: ro.gitDiff,
+        testResult: undefined,
+      };
+      if (ro.extraContext) {
+        run.contextText = [run.contextText, ro.extraContext].filter((s) => s.trim()).join('\n\n');
+      }
+    }
+
     while (stepIdx < pipeline.steps.length) {
       if (abortController.signal.aborted) {
         throw new Error('Run aborted');
@@ -551,10 +771,7 @@ async function executePipeline(
       }
 
       const step = pipeline.steps[stepIdx];
-      const effectiveAgentId =
-        pipeline.steps.length === 1 && params.targetAgentOverride?.trim()
-          ? params.targetAgentOverride.trim()
-          : step.agentId;
+      const effectiveAgentId = resolveStepAgentId(pipeline, step, params);
 
       const agent = hub.store.getAgent(effectiveAgentId);
       if (!agent) {
@@ -606,6 +823,7 @@ async function executePipeline(
         changed_files: changedFilesStr,
         git_diff: latestEvidence.gitDiff,
         test_results: testResultsStr,
+        review_scope: reviewScopeLabel,
         round: String(run.round),
         max_rounds: String(run.maxRounds),
         initiator: initiatorObj ? initiatorObj.name : run.initiatorAgentId,
@@ -615,6 +833,10 @@ async function executePipeline(
       }
 
       const renderedPrompt = renderTemplate(step.promptTemplate, vars);
+      const forceReadOnly =
+        pipeline.id === 'code-review-only' ||
+        run.collabMode === 'code_review' ||
+        step.id === 'readonly-review';
 
       appendMessage(hub, run, {
         runId: run.id,
@@ -624,29 +846,46 @@ async function executePipeline(
         toAgentId: agent.id,
         role: 'system',
         content: renderedPrompt,
-        metadata: { kind: 'dispatch', stepName: step.name, adapter: agent.adapter },
+        metadata: { kind: 'dispatch', stepName: step.name, adapter: agent.adapter, forceReadOnly },
       });
 
       const t0 = Date.now();
-      let result = await dispatchToAgent(hub, agent, renderedPrompt, {
-        runId: run.id,
-        stepId: step.id,
-        fromAgentId: prevSenderId,
-        timeoutMs,
-        signal: abortController.signal,
-        workspaceDir: run.workspaceDir,
-        stepType: step.stepType,
-        sessionId: run.sessions[agent.id],
-        onLog: (stream, text) => {
-          hub.appendRunLog(run.id, {
-            stepId: step.id,
-            round: run.round,
-            agentId: agent.id,
-            stream,
-            text,
-          });
-        },
-      });
+      let result: { content: string; metadata?: Record<string, unknown> };
+      hub.markAgentRunning(agent.id, run.id, run.title || run.pipelineName);
+      try {
+        result = await dispatchToAgent(hub, agent, renderedPrompt, {
+          runId: run.id,
+          stepId: step.id,
+          fromAgentId: prevSenderId,
+          timeoutMs,
+          timeoutOverrideMs,
+          signal: abortController.signal,
+          workspaceDir: run.workspaceDir,
+          stepType: step.stepType,
+          forceReadOnly,
+          sessionId: run.sessions[agent.id],
+          onLog: (stream, text) => {
+            hub.appendRunLog(run.id, {
+              stepId: step.id,
+              round: run.round,
+              agentId: agent.id,
+              stream,
+              text,
+            });
+          },
+        });
+        hub.markAgentVerified(agent.id, '任务调用成功');
+      } catch (dispatchErr) {
+        if (!abortController.signal.aborted) {
+          hub.markAgentError(
+            agent.id,
+            dispatchErr instanceof Error ? dispatchErr.message : String(dispatchErr)
+          );
+        }
+        throw dispatchErr;
+      } finally {
+        hub.markAgentIdle(agent.id, run.id);
+      }
       let durationMs = Date.now() - t0;
 
       if (typeof result.metadata?.sessionId === 'string' && result.metadata.sessionId) {
@@ -691,25 +930,32 @@ async function executePipeline(
           });
 
           const retryStart = Date.now();
-          result = await dispatchToAgent(hub, agent, retryPrompt, {
-            runId: run.id,
-            stepId: step.id,
-            fromAgentId: 'hub',
-            timeoutMs,
-            signal: abortController.signal,
-            workspaceDir: run.workspaceDir,
-            stepType: 'audit',
-            sessionId: run.sessions[agent.id],
-            onLog: (stream, text) => {
-              hub.appendRunLog(run.id, {
-                stepId: step.id,
-                round: run.round,
-                agentId: agent.id,
-                stream,
-                text,
-              });
-            },
-          });
+          hub.markAgentRunning(agent.id, run.id, run.title || run.pipelineName);
+          try {
+            result = await dispatchToAgent(hub, agent, retryPrompt, {
+              runId: run.id,
+              stepId: step.id,
+              fromAgentId: 'hub',
+              timeoutMs,
+              timeoutOverrideMs,
+              signal: abortController.signal,
+              workspaceDir: run.workspaceDir,
+              stepType: 'audit',
+              forceReadOnly: true,
+              sessionId: run.sessions[agent.id],
+              onLog: (stream, text) => {
+                hub.appendRunLog(run.id, {
+                  stepId: step.id,
+                  round: run.round,
+                  agentId: agent.id,
+                  stream,
+                  text,
+                });
+              },
+            });
+          } finally {
+            hub.markAgentIdle(agent.id, run.id);
+          }
           durationMs = Date.now() - retryStart;
           if (typeof result.metadata?.sessionId === 'string' && result.metadata.sessionId) {
             run.sessions[agent.id] = result.metadata.sessionId;
@@ -835,17 +1081,18 @@ export function takeoverRun(
   }
 
   if (options.action === 'approve') {
-    if (options.note?.trim()) {
-      appendMessage(hub, run, {
-        runId: run.id,
-        stepId: 'takeover',
-        round: run.round,
-        fromAgentId: 'human',
-        toAgentId: 'hub',
-        role: 'user',
-        content: `[人工接管放行] ${options.note.trim()}`,
-      });
-    }
+    const note = options.note?.trim() || '人工确认强制放行（未通过自动审计）';
+    run.forceApproved = true;
+    run.forceApproveNote = note;
+    appendMessage(hub, run, {
+      runId: run.id,
+      stepId: 'takeover',
+      round: run.round,
+      fromAgentId: 'human',
+      toAgentId: 'hub',
+      role: 'user',
+      content: `[人工强制放行] ${note}`,
+    });
     run.status = 'completed';
     run.error = undefined;
     run.delivery = buildDeliverySummary(hub, run);
@@ -895,6 +1142,9 @@ export function takeoverRun(
       workspaceDir: run.workspaceDir,
       testCommand: run.testCommand,
       includeGitDiff: true,
+      collabMode: run.collabMode,
+      roleAssignments: run.roleAssignments,
+      reviewScope: run.reviewScope,
     },
     abortController,
     hub.store.getSettings().defaultTimeoutSec,
@@ -908,6 +1158,74 @@ export function takeoverRun(
   });
 
   return structuredClone(run);
+}
+
+export function retryRun(
+  hub: Hub,
+  runId: string,
+  options: RetryRunOptions
+): { run: RunRecord; completion: Promise<RunRecord> } {
+  const orig = hub.store.getRun(runId);
+  if (!orig) {
+    throw new Error(`Run "${runId}" not found`);
+  }
+  const pipeline = hub.store.getPipeline(orig.pipelineId);
+  if (!pipeline || pipeline.steps.length === 0) {
+    throw new Error(`Pipeline "${orig.pipelineId}" not found`);
+  }
+
+  const nextRoles: Record<string, string> = { ...(orig.roleAssignments || {}) };
+  if (options.overrideAgentId?.trim()) {
+    const failedStepId = orig.currentStepId || pipeline.steps[0].id;
+    nextRoles[failedStepId] = options.overrideAgentId.trim();
+  }
+
+  let initialStepIndex = 0;
+  if (options.mode === 'continue_stage' && orig.currentStepId) {
+    const idx = pipeline.steps.findIndex((s) => s.id === orig.currentStepId);
+    if (idx >= 0) initialStepIndex = idx;
+  }
+
+  const prevTimeout = orig.errorInfo?.timeoutSec || 300;
+  const timeoutSec =
+    options.timeoutSec && options.timeoutSec > 0
+      ? options.timeoutSec
+      : options.mode === 'extend_timeout'
+        ? Math.max(prevTimeout * 2, 900)
+        : undefined;
+
+  const extraNotes: string[] = [];
+  if (options.mode === 'keep_changes' || options.mode === 'continue_stage') {
+    extraNotes.push(
+      `### 重试恢复说明（源自失败任务 ${orig.id}）\n请先检查工作目录中已有文件和改动，尽量保留有效进度并在此基础上继续完成剩余实现，不要盲目覆盖已有成果。`
+    );
+  }
+  if (options.mode === 'extend_timeout') {
+    extraNotes.push(
+      `### 重试恢复说明（源自超时任务 ${orig.id}）\n已将单步超时延长至 ${timeoutSec} 秒。如工作目录中已有部分代码，请在现有基础上继续完成。`
+    );
+  }
+
+  return startPipelineRun(hub, {
+    pipelineId: orig.pipelineId,
+    input: options.editedInput?.trim() || orig.input,
+    initiatorAgentId: orig.initiatorAgentId || 'human',
+    workspaceDir: options.workspaceDir?.trim() || orig.workspaceDir,
+    testCommand: orig.testCommand,
+    includeGitDiff: true,
+    maxRoundsOverride: orig.maxRounds,
+    timeoutSec,
+    collabMode: orig.collabMode,
+    reviewScope: orig.reviewScope,
+    reviewTargetFiles: orig.reviewTargetFiles,
+    roleAssignments: Object.keys(nextRoles).length > 0 ? nextRoles : undefined,
+    customTitle: options.editedInput?.trim()
+      ? generateConciseTitle(options.editedInput.trim(), orig.pipelineName)
+      : orig.title,
+    sourceRunId: orig.id,
+    initialStepIndex,
+    extraContextNote: extraNotes.join('\n\n'),
+  });
 }
 
 export function injectGuidanceToRun(hub: Hub, runId: string, content: string): RunRecord | undefined {
@@ -1089,15 +1407,25 @@ export async function sendDirectMessage(
 }
 
 export function formatRunAsMarkdown(hub: Hub, run: RunRecord): string {
+  const heading = run.title && run.title !== run.pipelineName
+    ? `${run.title} · ${run.pipelineName} (${run.id})`
+    : `${run.pipelineName} (${run.id})`;
   const lines: string[] = [
-    `# ${run.pipelineName} (${run.id})`,
-    `- 状态: ${run.status}`,
+    `# ${heading}`,
+    `- 状态: ${run.status}${run.forceApproved ? '（人工强制放行）' : ''}`,
     `- 发起者: ${run.initiatorAgentId}`,
     `- 轮次: ${run.round}/${run.maxRounds}`,
+    run.reviewScope ? `- 审查范围: ${run.reviewScope}` : '',
     run.workspaceDir ? `- 工作目录: ${run.workspaceDir}` : '',
     run.testCommand ? `- 测试命令: ${run.testCommand}` : '',
     `- 创建时间: ${run.createdAt}`,
     '',
+    ...(run.forceApproved
+      ? [
+          `> ⚠️ **人工强制放行（未通过自动审计）**：${run.forceApproveNote || '用户已确认放行，请注意自行复核风险。'}`,
+          '',
+        ]
+      : []),
     '## 初始需求',
     run.input,
     '',

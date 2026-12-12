@@ -10,6 +10,88 @@ export type AdapterType =
 export type CliPreset = 'generic' | 'dsh' | 'codex';
 export type CodexSandboxMode = 'read-only' | 'workspace-write' | 'danger-full-access';
 
+export type CollabMode =
+  | 'auto_dev_audit'
+  | 'roundtable'
+  | 'single_ai'
+  | 'code_review'
+  | 'custom_workflow';
+
+export type ReviewScope = 'project' | 'files' | 'git';
+
+export type ErrorCategory =
+  | 'client_not_installed'
+  | 'connection_failed'
+  | 'auth_expired'
+  | 'model_unavailable'
+  | 'quota_exceeded'
+  | 'timeout'
+  | 'test_failed'
+  | 'audit_rejected'
+  | 'user_aborted'
+  | 'workspace_error'
+  | 'execution';
+
+export type RecoveryActionId =
+  | 'inspect_workspace'
+  | 'extend_timeout_retry'
+  | 'keep_changes_retry'
+  | 'continue_from_stage'
+  | 'edit_requirement'
+  | 'switch_agent'
+  | 'view_logs';
+
+export interface ClassifiedError {
+  category: ErrorCategory;
+  categoryLabel: string;
+  title: string;
+  summary: string;
+  detail: string;
+  failedStageLabel: string;
+  elapsedText: string;
+  elapsedMs: number;
+  timeoutSec?: number;
+  failedAgentId?: string;
+  failedAgentName?: string;
+  recoveryActions: Array<{
+    id: RecoveryActionId;
+    label: string;
+    primary?: boolean;
+  }>;
+  rawError: string;
+}
+
+export interface CodeReviewIssue {
+  id: string;
+  severity: 'high' | 'medium' | 'low';
+  severityLabel: string;
+  title: string;
+  filePath?: string;
+  line?: number;
+  description: string;
+  suggestion?: string;
+}
+
+export interface ProjectRecord {
+  id: string;
+  name: string;
+  path: string;
+  description?: string;
+  techStack?: string;
+  pinned?: boolean;
+  archived?: boolean;
+  lastUsedAt: string;
+  createdAt: string;
+}
+
+export type AgentConnectionState =
+  | 'not_installed'
+  | 'installed'
+  | 'auth_detected'
+  | 'verified'
+  | 'running'
+  | 'offline_or_error';
+
 export interface AgentAdapterConfig {
   // API adapter
   apiFormat?: 'openai' | 'gemini';
@@ -159,6 +241,11 @@ export interface DeliveryProvenance {
   authSource?: string;
   billingSource?: string;
   sessionId?: string;
+  usage?: {
+    inputTokens?: number;
+    outputTokens?: number;
+    totalTokens?: number;
+  };
 }
 
 export interface DeliverySummary {
@@ -181,10 +268,22 @@ export interface DeliverySummary {
     testExitCode?: number;
   }>;
   provenance: DeliveryProvenance[];
+  reviewIssues?: CodeReviewIssue[];
 }
 
 export interface RunRecord {
   id: string;
+  title?: string;
+  pinned?: boolean;
+  archived?: boolean;
+  collabMode?: CollabMode;
+  reviewScope?: ReviewScope;
+  reviewTargetFiles?: string[];
+  roleAssignments?: Record<string, string>;
+  sourceRunId?: string;
+  forceApproved?: boolean;
+  forceApproveNote?: string;
+  errorInfo?: ClassifiedError;
   pipelineId: string;
   pipelineName: string;
   initiatorAgentId: string;
@@ -211,12 +310,20 @@ export interface AppSettings {
   clipboardWatcherEnabled: boolean;
   defaultWorkspaceDir: string;
   defaultTimeoutSec: number;
+  theme?: 'system' | 'dark' | 'light';
+  uiMode?: 'simple' | 'pro';
+  rightPanelWidth?: number;
+  leftSidebarCollapsed?: boolean;
+  lastProjectId?: string;
+  lastCollabMode?: CollabMode;
+  lastRoleAssignments?: Record<string, string>;
 }
 
 export interface AppConfig {
   version: number;
   agents: AgentConfig[];
   pipelines: PipelineConfig[];
+  projects?: ProjectRecord[];
   settings: AppSettings;
 }
 
@@ -227,6 +334,18 @@ export interface AgentRuntimeStatus {
   lastSeen?: string;
   detail?: string;
   waitingTaskCount: number;
+  state?: AgentConnectionState;
+  stateLabel?: string;
+  actualModel?: string;
+  reasoningEffort?: string;
+  version?: string;
+  installPath?: string;
+  authSummary?: string;
+  permissionLabel?: string;
+  verifiedAt?: string;
+  activeRunId?: string;
+  activeTaskTitle?: string;
+  lastError?: string;
 }
 
 export type DetectedClientId = 'deepseek-harness' | 'codex' | 'antigravity';

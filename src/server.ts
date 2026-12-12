@@ -1,5 +1,8 @@
+import { spawn } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http, { type IncomingMessage, type ServerResponse } from 'node:http';
+import os from 'node:os';
 import path from 'node:path';
 import { WebSocket, WebSocketServer } from 'ws';
 import { dispatchToAgent } from './adapters';
@@ -14,13 +17,23 @@ import {
 import type { Hub } from './hub';
 import { handleMcpRequest, type JsonRpcRequest } from './mcp/protocol';
 import {
+  collectRoundEvidence,
   formatRunAsMarkdown,
   injectGuidanceToRun,
+  retryRun,
   sendDirectMessage,
   startPipelineRun,
   takeoverRun,
 } from './orchestrator';
-import type { AgentConfig, DetectedClientId, PipelineConfig } from './types';
+import type {
+  AgentConfig,
+  AppSettings,
+  CollabMode,
+  DetectedClientId,
+  PipelineConfig,
+  ProjectRecord,
+  ReviewScope,
+} from './types';
 
 export interface ServerInstance {
   httpServer: http.Server;
@@ -87,6 +100,173 @@ function sanitizeAgentForClient(agent: AgentConfig): AgentConfig {
   return agent;
 }
 
+const PREVIEW_MIME_MAP: Record<string, string> = {
+  '.html': 'text/html; charset=utf-8',
+  '.htm': 'text/html; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.mjs': 'application/javascript; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.gif': 'image/gif',
+  '.webp': 'image/webp',
+  '.ico': 'image/x-icon',
+  '.woff': 'font/woff',
+  '.woff2': 'font/woff2',
+  '.ttf': 'font/ttf',
+  '.txt': 'text/plain; charset=utf-8',
+  '.md': 'text/markdown; charset=utf-8',
+  '.mp3': 'audio/mpeg',
+  '.wav': 'audio/wav',
+  '.ogg': 'audio/ogg',
+};
+
+const PREVIEW_BLOCKED_EXTS = new Set([
+  '.exe',
+  '.dll',
+  '.blob',
+  '.cjs',
+  '.bat',
+  '.cmd',
+  '.ps1',
+  '.sh',
+  '.env',
+  '.key',
+  '.pem',
+  '.msi',
+  '.com',
+]);
+
+function listWorkspaceTree(
+  rootDir: string,
+  maxEntries = 200
+): Array<{ path: string; size: number; isDir: boolean }> {
+  const out: Array<{ path: string; size: number; isDir: boolean }> = [];
+  const skip = new Set(['.git', 'node_modules', 'backups', '.npm-cache']);
+  const walk = (dir: string, depth: number) => {
+    if (depth > 4 || out.length >= maxEntries) return;
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    entries.sort((a, b) => {
+      if (a.isDirectory() !== b.isDirectory()) return a.isDirectory() ? -1 : 1;
+      return a.name.localeCompare(b.name);
+    });
+    for (const entry of entries) {
+      if (out.length >= maxEntries) break;
+      if (skip.has(entry.name)) continue;
+      const full = path.join(dir, entry.name);
+      const rel = path.relative(rootDir, full).replace(/\\/g, '/');
+      if (entry.isDirectory()) {
+        out.push({ path: rel, size: 0, isDir: true });
+        walk(full, depth + 1);
+      } else if (entry.isFile()) {
+        let size = 0;
+        try {
+          size = fs.statSync(full).size;
+        } catch {
+          // ignore
+        }
+        out.push({ path: rel, size, isDir: false });
+      }
+    }
+  };
+  walk(rootDir, 0);
+  return out;
+}
+
+function detectPreviewEntry(rootDir: string): string | undefined {
+  const candidates = ['index.html', 'public/index.html', 'src/index.html', 'dist/index.html'];
+  for (const rel of candidates) {
+    if (fs.existsSync(path.join(rootDir, rel))) {
+      return rel;
+    }
+  }
+  return undefined;
+}
+
+function openLocalFolder(dirPath: string): void {
+  if (process.platform === 'win32') {
+    const child = spawn('explorer.exe', [dirPath], { detached: true, stdio: 'ignore' });
+    child.unref();
+  } else if (process.platform === 'darwin') {
+    const child = spawn('open', [dirPath], { detached: true, stdio: 'ignore' });
+    child.unref();
+  } else {
+    const child = spawn('xdg-open', [dirPath], { detached: true, stdio: 'ignore' });
+    child.unref();
+  }
+}
+
+function openInLocalEditor(dirPath: string): Promise<{ ok: boolean; editor: string; message: string }> {
+  return new Promise((resolve) => {
+    const candidates: Array<{ label: string; cmd: string; args: string[] }> =
+      process.platform === 'win32'
+        ? [
+            { label: 'VS Code', cmd: 'code.cmd', args: [dirPath] },
+            ...(process.env.LOCALAPPDATA
+              ? [
+                  {
+                    label: 'Antigravity',
+                    cmd: path.join(process.env.LOCALAPPDATA, 'Programs', 'antigravity', 'Antigravity.exe'),
+                    args: [dirPath],
+                  },
+                ]
+              : []),
+          ]
+        : [
+            { label: 'VS Code', cmd: 'code', args: [dirPath] },
+            { label: 'Antigravity', cmd: 'antigravity', args: [dirPath] },
+          ];
+
+    const tryNext = (idx: number) => {
+      if (idx >= candidates.length) {
+        openLocalFolder(dirPath);
+        resolve({
+          ok: true,
+          editor: '系统文件管理器',
+          message: '未检测到 VS Code / Antigravity 命令，已改为在文件管理器中打开目录。',
+        });
+        return;
+      }
+      const c = candidates[idx];
+      if (path.isAbsolute(c.cmd) && !fs.existsSync(c.cmd)) {
+        tryNext(idx + 1);
+        return;
+      }
+      try {
+        const child = spawn(c.cmd, c.args, {
+          detached: true,
+          stdio: 'ignore',
+          windowsHide: true,
+          shell: process.platform === 'win32' && c.cmd.endsWith('.cmd'),
+        });
+        let errored = false;
+        child.once('error', () => {
+          errored = true;
+          tryNext(idx + 1);
+        });
+        setTimeout(() => {
+          if (!errored) {
+            child.unref();
+            resolve({ ok: true, editor: c.label, message: `已使用 ${c.label} 打开项目目录。` });
+          }
+        }, 250);
+      } catch {
+        tryNext(idx + 1);
+      }
+    };
+
+    tryNext(0);
+  });
+}
+
 export async function startServer(
   hub: Hub,
   options: { host: string; port: number }
@@ -138,9 +318,10 @@ export async function startServer(
       statuses: hub.getAgentStatuses(),
       detectedClients: hub.getDetectedClients(),
       pipelines: hub.store.listPipelines(),
+      projects: hub.store.listProjects(),
       settings: hub.store.getSettings(),
       pendingTasks: hub.listPendingTasks(),
-      runs: hub.store.listRuns(30),
+      runs: hub.store.listRuns(50),
       clipboardCandidate: hub.getLatestClipboardCandidate(),
       serverInfo: {
         url: baseUrl,
@@ -241,7 +422,7 @@ export async function startServer(
 
   const httpServer = http.createServer(async (req, res) => {
     res.setHeader('Access-Control-Allow-Origin', '*');
-    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
     res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
 
     if (req.method === 'OPTIONS') {
@@ -297,12 +478,73 @@ export async function startServer(
         return sendText(res, 200, content, ctype);
       }
 
+      // Safe local static web preview: /preview/:runId/*
+      if (method === 'GET' && pathname.startsWith('/preview/')) {
+        const rawUrlPath = (req.url || '').split('?')[0];
+        if (
+          rawUrlPath.includes('..') ||
+          /%2e%2e/i.test(rawUrlPath) ||
+          rawUrlPath.includes('\0') ||
+          /%00/i.test(rawUrlPath)
+        ) {
+          return sendText(res, 403, 'Forbidden: invalid preview path');
+        }
+        const match = pathname.match(/^\/preview\/([^/]+)(?:\/(.*))?$/);
+        if (!match) return sendText(res, 404, 'Preview not found');
+        const runId = decodeURIComponent(match[1]);
+        const subPathRaw = match[2];
+        if (subPathRaw === undefined) {
+          res.writeHead(302, { Location: `/preview/${encodeURIComponent(runId)}/` });
+          res.end();
+          return;
+        }
+        const run = hub.store.getRun(runId);
+        if (!run || !run.workspaceDir || !fs.existsSync(run.workspaceDir)) {
+          return sendText(res, 404, '该任务没有可预览的本地项目目录');
+        }
+        const resolvedRoot = path.resolve(run.workspaceDir);
+        const relPath = decodeURIComponent(subPathRaw || '').replace(/^\/+/, '') || 'index.html';
+        if (relPath.includes('..') || path.isAbsolute(relPath)) {
+          return sendText(res, 403, 'Forbidden: path traversal denied');
+        }
+        let resolvedFile = path.resolve(resolvedRoot, relPath);
+        if (
+          resolvedFile !== resolvedRoot &&
+          !resolvedFile.startsWith(resolvedRoot + path.sep)
+        ) {
+          return sendText(res, 403, 'Forbidden: path outside project directory');
+        }
+        if (fs.existsSync(resolvedFile) && fs.statSync(resolvedFile).isDirectory()) {
+          resolvedFile = path.join(resolvedFile, 'index.html');
+        }
+        if (!resolvedFile.startsWith(resolvedRoot + path.sep)) {
+          return sendText(res, 403, 'Forbidden');
+        }
+        const ext = path.extname(resolvedFile).toLowerCase();
+        if (PREVIEW_BLOCKED_EXTS.has(ext)) {
+          return sendText(res, 403, `Forbidden: blocked file type "${ext}"`);
+        }
+        if (!fs.existsSync(resolvedFile) || !fs.statSync(resolvedFile).isFile()) {
+          return sendText(res, 404, 'Preview file not found');
+        }
+        const mime = PREVIEW_MIME_MAP[ext] || 'application/octet-stream';
+        const data = fs.readFileSync(resolvedFile);
+        res.writeHead(200, {
+          'Content-Type': mime,
+          'Cache-Control': 'no-store',
+          'X-Content-Type-Options': 'nosniff',
+          'Content-Security-Policy': "frame-ancestors 'self'",
+        });
+        res.end(data);
+        return;
+      }
+
       // Health & State
       if (method === 'GET' && pathname === '/api/health') {
         return sendJson(res, 200, {
           ok: true,
           app: 'ai-combazation',
-          version: '1.0.0',
+          version: '2.0.0-p0',
           uptimeSec: Math.round(process.uptime()),
           dataDir: hub.store.dataDir,
         });
@@ -358,6 +600,7 @@ export async function startServer(
                 '连接测试：请仅回复 OK',
                 { runId: 'test', stepId: 'test', fromAgentId: 'human', timeoutMs: 45_000, signal: ac.signal }
               );
+              hub.markAgentVerified(agent.id, '实时连接测试通过');
               return sendJson(res, 200, { ok: true, client: info, reply: resTest.content, metadata: resTest.metadata });
             }
           }
@@ -380,6 +623,7 @@ export async function startServer(
                 '连接测试：请仅回复 OK',
                 { runId: 'test', stepId: 'test', fromAgentId: 'human', timeoutMs: 45_000, signal: ac.signal, stepType: 'audit' }
               );
+              hub.markAgentVerified(agent.id, '实时连接测试通过');
               return sendJson(res, 200, { ok: true, client: info, reply: resTest.content, metadata: resTest.metadata });
             }
           }
@@ -465,19 +709,27 @@ export async function startServer(
 
         if (agent.adapter === 'api' || agent.adapter === 'cli') {
           const ac = new AbortController();
-          const result = await dispatchToAgent(hub, agent, testPrompt, {
-            runId: 'test',
-            stepId: 'test',
-            fromAgentId: 'human',
-            timeoutMs: 60_000,
-            signal: ac.signal,
-            stepType: agent.config.codexSandbox === 'read-only' ? 'audit' : 'work',
-          });
-          return sendJson(res, 200, { ok: true, reply: result.content, metadata: result.metadata });
+          try {
+            const result = await dispatchToAgent(hub, agent, testPrompt, {
+              runId: 'test',
+              stepId: 'test',
+              fromAgentId: 'human',
+              timeoutMs: 60_000,
+              signal: ac.signal,
+              stepType: agent.config.codexSandbox === 'read-only' ? 'audit' : 'work',
+            });
+            hub.markAgentVerified(agent.id, '实时连接测试通过');
+            return sendJson(res, 200, { ok: true, reply: result.content, metadata: result.metadata });
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            hub.markAgentError(agent.id, msg);
+            return sendJson(res, 500, { ok: false, error: msg });
+          }
         }
 
         if (agent.adapter === 'web_bridge') {
           const bridge = hub.getBridgeClient(agent.id);
+          if (bridge) hub.markAgentVerified(agent.id, '浏览器桥接在线');
           return sendJson(res, 200, {
             ok: Boolean(bridge),
             message: bridge
@@ -488,6 +740,7 @@ export async function startServer(
 
         if (agent.adapter === 'clipboard_relay') {
           await writeClipboard(testPrompt);
+          hub.markAgentVerified(agent.id, '剪贴板写入验证通过');
           return sendJson(res, 200, {
             ok: true,
             message: '已将测试提示词写入系统剪贴板。',
@@ -500,6 +753,7 @@ export async function startServer(
           const outbox = path.join(baseDir, agent.id, 'outbox');
           fs.mkdirSync(inbox, { recursive: true });
           fs.mkdirSync(outbox, { recursive: true });
+          hub.markAgentVerified(agent.id, '文件夹桥接目录就绪');
           return sendJson(res, 200, {
             ok: true,
             message: `文件夹桥接目录就绪: ${path.join(baseDir, agent.id)}`,
@@ -518,6 +772,100 @@ export async function startServer(
           ok: Boolean(status?.online),
           message: status?.detail || 'MCP 就绪，等待客户端连接。',
         });
+      }
+
+      // Projects CRUD
+      if (method === 'GET' && pathname === '/api/projects') {
+        return sendJson(res, 200, { projects: hub.store.listProjects() });
+      }
+
+      if (method === 'POST' && pathname === '/api/projects') {
+        const body = await readJsonBody<{
+          id?: string;
+          name?: string;
+          path?: string;
+          description?: string;
+          techStack?: string;
+          createDir?: boolean;
+          autoCreate?: boolean;
+          pinned?: boolean;
+        }>(req);
+
+        let targetPath = body.path?.trim() || '';
+        const name = body.name?.trim() || (targetPath ? path.basename(targetPath) : '新项目');
+        if (!targetPath && body.autoCreate) {
+          const slug = name
+            .toLowerCase()
+            .replace(/[^a-z0-9\u4e00-\u9fa5_-]+/g, '-')
+            .replace(/^-+|-+$/g, '')
+            .slice(0, 32) || 'workspace';
+          targetPath = path.join(
+            hub.store.dataDir,
+            'workspaces',
+            `${slug}-${Date.now().toString(36)}`
+          );
+        }
+        if (!targetPath) {
+          return sendJson(res, 400, { error: '项目目录路径不能为空' });
+        }
+        const resolvedPath = path.resolve(targetPath);
+        if (body.createDir || body.autoCreate) {
+          fs.mkdirSync(resolvedPath, { recursive: true });
+        } else if (!fs.existsSync(resolvedPath)) {
+          return sendJson(res, 400, { error: `目录不存在：${resolvedPath}（可勾选自动创建目录）` });
+        }
+
+        const now = new Date().toISOString();
+        const existing = hub.store
+          .listProjects()
+          .find((p) => path.resolve(p.path).toLowerCase() === resolvedPath.toLowerCase());
+        const project: ProjectRecord = existing
+          ? {
+              ...existing,
+              name: body.name?.trim() || existing.name,
+              description: body.description ?? existing.description,
+              techStack: body.techStack ?? existing.techStack,
+              pinned: body.pinned ?? existing.pinned,
+              lastUsedAt: now,
+            }
+          : {
+              id: body.id?.trim() || `proj_${crypto.randomBytes(5).toString('hex')}`,
+              name,
+              path: resolvedPath,
+              description: body.description?.trim() || '',
+              techStack: body.techStack?.trim() || '',
+              pinned: Boolean(body.pinned),
+              archived: false,
+              createdAt: now,
+              lastUsedAt: now,
+            };
+
+        const saved = hub.store.upsertProject(project);
+        broadcastUi('state:snapshot', buildStateSnapshot(req.headers.host));
+        return sendJson(res, 200, { project: saved });
+      }
+
+      const projectMatch = pathname.match(/^\/api\/projects\/([^/]+)$/);
+      if (projectMatch) {
+        const projectId = decodeURIComponent(projectMatch[1]);
+        if (method === 'PUT') {
+          const body = await readJsonBody<Partial<ProjectRecord>>(req);
+          const existing = hub.store.getProject(projectId);
+          if (!existing) return sendJson(res, 404, { error: 'Project not found' });
+          const updated = hub.store.upsertProject({
+            ...existing,
+            ...body,
+            id: projectId,
+            lastUsedAt: body.lastUsedAt || new Date().toISOString(),
+          });
+          broadcastUi('state:snapshot', buildStateSnapshot(req.headers.host));
+          return sendJson(res, 200, { project: updated });
+        }
+        if (method === 'DELETE') {
+          const deleted = hub.store.deleteProject(projectId);
+          broadcastUi('state:snapshot', buildStateSnapshot(req.headers.host));
+          return sendJson(res, deleted ? 200 : 404, { ok: deleted });
+        }
       }
 
       // Pipelines CRUD
@@ -570,23 +918,47 @@ export async function startServer(
           maxRoundsOverride?: number;
           targetAgentOverride?: string;
           timeoutSec?: number;
+          collabMode?: CollabMode;
+          reviewScope?: ReviewScope;
+          reviewTargetFiles?: string[];
+          roleAssignments?: Record<string, string>;
+          customTitle?: string;
+          sourceRunId?: string;
+          autoCreateWorkspace?: boolean;
         }>(req);
 
         if (!body.pipelineId || !body.input?.trim()) {
           return sendJson(res, 400, { error: 'pipelineId and input are required' });
         }
 
+        let resolvedWorkspace = body.workspaceDir?.trim() || undefined;
+        if (!resolvedWorkspace && body.autoCreateWorkspace) {
+          const autoDir = path.join(
+            hub.store.dataDir,
+            'workspaces',
+            `task-${Date.now().toString(36)}`
+          );
+          fs.mkdirSync(autoDir, { recursive: true });
+          resolvedWorkspace = autoDir;
+        }
+
         const { run } = startPipelineRun(hub, {
           pipelineId: body.pipelineId,
           input: body.input,
           initiatorAgentId: body.initiatorAgentId || 'human',
-          workspaceDir: body.workspaceDir,
+          workspaceDir: resolvedWorkspace,
           workspaceFiles: body.workspaceFiles,
           includeGitDiff: body.includeGitDiff,
           testCommand: body.testCommand,
           maxRoundsOverride: body.maxRoundsOverride,
           targetAgentOverride: body.targetAgentOverride,
           timeoutSec: body.timeoutSec,
+          collabMode: body.collabMode,
+          reviewScope: body.reviewScope,
+          reviewTargetFiles: body.reviewTargetFiles,
+          roleAssignments: body.roleAssignments,
+          customTitle: body.customTitle,
+          sourceRunId: body.sourceRunId,
         });
 
         return sendJson(res, 201, { run });
@@ -598,6 +970,82 @@ export async function startServer(
         const run = hub.store.getRun(runId);
         if (!run) return sendJson(res, 404, { error: 'Run not found' });
         return sendJson(res, 200, { run });
+      }
+
+      if (runMatch && method === 'PATCH') {
+        const runId = decodeURIComponent(runMatch[1]);
+        const body = await readJsonBody<{
+          title?: string;
+          pinned?: boolean;
+          archived?: boolean;
+        }>(req);
+        const updated = hub.store.updateRunMeta(runId, body);
+        if (!updated) return sendJson(res, 404, { error: 'Run not found' });
+        broadcastUi('run:updated', updated);
+        return sendJson(res, 200, { run: updated });
+      }
+
+      const runRetryMatch = pathname.match(/^\/api\/runs\/([^/]+)\/retry$/);
+      if (runRetryMatch && method === 'POST') {
+        const runId = decodeURIComponent(runRetryMatch[1]);
+        const body = await readJsonBody<{
+          mode?: 'extend_timeout' | 'continue_stage' | 'keep_changes';
+          timeoutSec?: number;
+          overrideAgentId?: string;
+          editedInput?: string;
+          workspaceDir?: string;
+        }>(req);
+        const { run } = retryRun(hub, runId, {
+          mode: body.mode || 'keep_changes',
+          timeoutSec: body.timeoutSec,
+          overrideAgentId: body.overrideAgentId,
+          editedInput: body.editedInput,
+          workspaceDir: body.workspaceDir,
+        });
+        return sendJson(res, 201, { run });
+      }
+
+      const runWorkspaceMatch = pathname.match(/^\/api\/runs\/([^/]+)\/workspace$/);
+      if (runWorkspaceMatch && method === 'GET') {
+        const runId = decodeURIComponent(runWorkspaceMatch[1]);
+        const run = hub.store.getRun(runId);
+        if (!run) return sendJson(res, 404, { error: 'Run not found' });
+        const dir = run.workspaceDir?.trim() ? path.resolve(run.workspaceDir.trim()) : '';
+        const exists = Boolean(dir && fs.existsSync(dir));
+        let files: Array<{ path: string; size: number; isDir: boolean }> = [];
+        let changedFiles: string[] = run.delivery?.changedFiles || [];
+        let gitDiff =
+          [...(run.roundSnapshots || [])].reverse().find((s) => s.gitDiff)?.gitDiff || '';
+        let previewEntry: string | undefined;
+
+        if (exists) {
+          files = listWorkspaceTree(dir, 200);
+          previewEntry = detectPreviewEntry(dir);
+          try {
+            const ac = new AbortController();
+            const liveEv = await collectRoundEvidence({
+              workspaceDir: dir,
+              includeGitDiff: true,
+              signal: ac.signal,
+            });
+            if (liveEv.changedFiles.length > 0) changedFiles = liveEv.changedFiles;
+            if (liveEv.gitDiff) gitDiff = liveEv.gitDiff;
+          } catch {
+            // Keep snapshot fallback
+          }
+        }
+
+        return sendJson(res, 200, {
+          workspaceDir: dir || null,
+          exists,
+          files,
+          changedFiles,
+          gitDiff,
+          previewEntry: previewEntry || null,
+          previewUrl: previewEntry
+            ? `/preview/${encodeURIComponent(runId)}/${previewEntry}`
+            : null,
+        });
       }
 
       const runExportMatch = pathname.match(/^\/api\/runs\/([^/]+)\/export$/);
@@ -709,13 +1157,49 @@ export async function startServer(
         return sendJson(res, 200, { ok: true });
       }
 
+      // System local folder / editor / directory browser
+      if (method === 'POST' && pathname === '/api/system/open-folder') {
+        const body = await readJsonBody<{ path?: string }>(req);
+        const dir = body.path?.trim() ? path.resolve(body.path.trim()) : '';
+        if (!dir || !fs.existsSync(dir)) {
+          return sendJson(res, 400, { error: `目录不存在：${dir || '(空路径)'}` });
+        }
+        openLocalFolder(dir);
+        return sendJson(res, 200, { ok: true, path: dir });
+      }
+
+      if (method === 'POST' && pathname === '/api/system/open-editor') {
+        const body = await readJsonBody<{ path?: string }>(req);
+        const dir = body.path?.trim() ? path.resolve(body.path.trim()) : '';
+        if (!dir || !fs.existsSync(dir)) {
+          return sendJson(res, 400, { error: `目录不存在：${dir || '(空路径)'}` });
+        }
+        const info = await openInLocalEditor(dir);
+        return sendJson(res, 200, info);
+      }
+
+      if (method === 'GET' && pathname === '/api/system/browse-dirs') {
+        const rawDir = reqUrl.searchParams.get('path')?.trim() || os.homedir();
+        const dir = path.resolve(rawDir);
+        if (!fs.existsSync(dir)) {
+          return sendJson(res, 400, { error: `目录不存在：${dir}` });
+        }
+        const entries = fs
+          .readdirSync(dir, { withFileTypes: true })
+          .filter((e) => e.isDirectory() && !e.name.startsWith('.'))
+          .slice(0, 80)
+          .map((e) => ({ name: e.name, path: path.join(dir, e.name) }));
+        const parent = path.dirname(dir);
+        return sendJson(res, 200, {
+          path: dir,
+          parent: parent !== dir ? parent : null,
+          directories: entries,
+        });
+      }
+
       // Settings
       if (method === 'PUT' && pathname === '/api/settings') {
-        const body = await readJsonBody<{
-          clipboardWatcherEnabled?: boolean;
-          defaultWorkspaceDir?: string;
-          defaultTimeoutSec?: number;
-        }>(req);
+        const body = await readJsonBody<Partial<AppSettings>>(req);
         const updated = hub.store.updateSettings(body);
         if (updated.clipboardWatcherEnabled) {
           void hub.clipboardWatcher.start().catch(() => {});
