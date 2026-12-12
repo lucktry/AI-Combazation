@@ -588,7 +588,7 @@ pre,
 .main-content {
   flex: 1;
   min-width: 0;
-  padding: 26px 28px 40px;
+  padding: 18px 24px 32px;
 }
 
 .inspector-resizer {
@@ -863,39 +863,33 @@ pre,
 
 .home-wrap {
   max-width: 820px;
-  margin: 18px auto 0;
+  margin: 6px auto 0;
   display: flex;
   flex-direction: column;
-  gap: 22px;
+  gap: 14px;
 }
 
 .home-hero {
   text-align: center;
-  padding: 12px 0 4px;
+  padding: 4px 0 0;
 }
 
 .home-hero h2 {
   margin: 0;
-  font-size: 28px;
+  font-size: 24px;
   font-weight: 650;
   letter-spacing: -0.02em;
-}
-
-.home-hero p {
-  margin: 8px 0 0;
-  font-size: 14.5px;
-  color: var(--text-muted);
 }
 
 .composer-card {
   background: var(--surface);
   border: 1px solid var(--border-strong);
   border-radius: var(--radius-xl);
-  padding: 20px;
+  padding: 16px 18px;
   box-shadow: var(--shadow-sm);
   display: flex;
   flex-direction: column;
-  gap: 16px;
+  gap: 12px;
 }
 
 .composer-textarea {
@@ -903,10 +897,109 @@ pre,
   background: transparent;
   border: none;
   resize: vertical;
-  min-height: 98px;
-  font-size: 15.5px;
-  line-height: 1.65;
+  min-height: 76px;
+  font-size: 15px;
+  line-height: 1.6;
   padding: 2px;
+}
+
+.mode-pills-row {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.mode-pill-btn {
+  text-align: left;
+  padding: 9px 11px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  font-size: 13px;
+  font-weight: 600;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  transition: border-color 0.14s, background 0.14s, color 0.14s;
+}
+
+.mode-pill-btn:hover {
+  background: var(--surface-2);
+  border-color: var(--border-strong);
+}
+
+.mode-pill-btn.active {
+  background: var(--primary-soft);
+  border-color: var(--primary);
+  color: var(--primary);
+}
+
+.mode-pill-btn.mode-review.active {
+  background: var(--purple-soft);
+  border-color: var(--purple);
+  color: var(--purple);
+}
+
+/* Clean dropdown menu for secondary recovery actions */
+.more-dropdown {
+  position: relative;
+  display: inline-block;
+}
+
+.more-dropdown > summary {
+  list-style: none;
+  cursor: pointer;
+}
+
+.more-dropdown > summary::-webkit-details-marker {
+  display: none;
+}
+
+.more-menu-panel {
+  position: absolute;
+  left: 0;
+  top: calc(100% + 6px);
+  z-index: 35;
+  min-width: 210px;
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-md);
+  padding: 5px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.more-menu-item {
+  width: 100%;
+  text-align: left;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: 7px;
+  font-size: 13px;
+  color: var(--text);
+}
+
+.more-menu-item:hover {
+  background: var(--surface-2);
+}
+
+.more-menu-item.danger {
+  color: var(--error);
+}
+
+.finalization-card {
+  border: 1px solid rgba(59, 130, 246, 0.35);
+  background: var(--surface);
+  border-radius: var(--radius-lg);
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
 }
 
 .composer-textarea:focus {
@@ -1764,7 +1857,8 @@ pre,
   .kpi-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
-  .mode-grid {
+  .mode-grid,
+  .mode-pills-row {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
   .error-facts {
@@ -1824,6 +1918,7 @@ pre,
 
 @media (max-width: 640px) {
   .mode-grid,
+  .mode-pills-row,
   .advanced-grid,
   .kpi-grid,
   .agent-meta-grid {

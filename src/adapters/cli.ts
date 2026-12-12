@@ -191,9 +191,11 @@ async function runDshCli(
   const model = agent.config.cliModel?.trim() || detected.defaultModel || 'deepseek-flash';
   const reasoningEffort = agent.config.dshReasoningEffort?.trim() || 'high';
   const sessionId =
-    agent.config.cliReuseSession && ctx.sessionId?.trim()
-      ? ctx.sessionId.trim()
-      : agent.config.cliSessionId?.trim();
+    ctx.freshSession === true
+      ? undefined
+      : agent.config.cliReuseSession && ctx.sessionId?.trim()
+        ? ctx.sessionId.trim()
+        : agent.config.cliSessionId?.trim();
 
   const tmpPatch = path.join(
     os.tmpdir(),
@@ -359,12 +361,12 @@ async function runCodexCli(
     ctx.stepType === 'audit';
   const sandbox: CodexSandboxMode = forceReadOnly
     ? 'read-only'
-    : agent.config.codexSandbox === 'danger-full-access'
-      ? 'danger-full-access'
-      : 'workspace-write';
+    : ctx.temporaryWriteAccess === true
+      ? 'workspace-write'
+      : agent.config.codexSandbox || 'workspace-write';
   const model = agent.config.cliModel?.trim() || detected.defaultModel || '';
   const sessionId =
-    !forceReadOnly
+    ctx.freshSession === true || ctx.temporaryWriteAccess === true
       ? undefined
       : agent.config.cliReuseSession && ctx.sessionId?.trim()
         ? ctx.sessionId.trim()

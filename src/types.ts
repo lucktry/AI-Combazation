@@ -92,6 +92,36 @@ export type AgentConnectionState =
   | 'running'
   | 'offline_or_error';
 
+export type ReadOnlyCapability = 'sandbox' | 'no_fs_access' | 'unsupported';
+
+export interface FileChangeSummary {
+  added: string[];
+  modified: string[];
+  deleted: string[];
+  preExisting: string[];
+  preExistingModified: string[];
+  totalProjectFiles: number;
+  isGitRepo: boolean;
+}
+
+export interface FinalizationRoundRecord {
+  fixRound: number;
+  maxFixRounds: number;
+  fixerAgentId: string;
+  fixerAgentName: string;
+  fixSummary: string;
+  reviewerAgentId: string;
+  reviewerAgentName: string;
+  reviewVerdict?: AuditVerdict;
+  reviewSummary: string;
+  testCommand?: string;
+  testExitCode?: number;
+  changedFiles: string[];
+  gatePassed: boolean;
+  gateReason?: string;
+  timestamp: string;
+}
+
 export interface AgentAdapterConfig {
   // API adapter
   apiFormat?: 'openai' | 'gemini';
@@ -219,6 +249,7 @@ export interface RoundSnapshot {
   stepId: string;
   agentId: string;
   changedFiles: string[];
+  fileChanges?: FileChangeSummary;
   gitDiff: string;
   testCommand?: string;
   testExitCode?: number;
@@ -251,9 +282,13 @@ export interface DeliveryProvenance {
 export interface DeliverySummary {
   status: RunStatus;
   finalVerdict?: AuditVerdict;
+  approvalMode?: 'auto_approved' | 'force_approved' | 'unapproved';
+  testStatus?: 'passed' | 'failed' | 'not_configured';
   finalImplementation: string;
   finalAudit: string;
+  remainingIssues?: string;
   changedFiles: string[];
+  fileChanges?: FileChangeSummary;
   latestTestResult?: {
     command: string;
     exitCode: number;
@@ -267,6 +302,7 @@ export interface DeliverySummary {
     changedFiles: string[];
     testExitCode?: number;
   }>;
+  finalizationHistory?: FinalizationRoundRecord[];
   provenance: DeliveryProvenance[];
   reviewIssues?: CodeReviewIssue[];
 }
@@ -282,6 +318,11 @@ export interface RunRecord {
   roleAssignments?: Record<string, string>;
   sourceRunId?: string;
   finalFixByAuditor?: boolean;
+  finalFixRound?: number;
+  finalFixMaxRounds?: number;
+  finalReviewerAgentId?: string;
+  finalizationHistory?: FinalizationRoundRecord[];
+  fileChanges?: FileChangeSummary;
   forceApproved?: boolean;
   forceApproveNote?: string;
   errorInfo?: ClassifiedError;
@@ -319,6 +360,8 @@ export interface AppSettings {
   lastCollabMode?: CollabMode;
   lastRoleAssignments?: Record<string, string>;
   autoFinalFixByAuditor?: boolean;
+  defaultMaxFinalFixRounds?: number;
+  defaultFinalReviewerId?: string;
 }
 
 export interface AppConfig {
@@ -348,6 +391,8 @@ export interface AgentRuntimeStatus {
   activeRunId?: string;
   activeTaskTitle?: string;
   lastError?: string;
+  readOnlyCapability?: ReadOnlyCapability;
+  readOnlyLabel?: string;
 }
 
 export type DetectedClientId = 'deepseek-harness' | 'codex' | 'antigravity';

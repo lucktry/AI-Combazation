@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { dispatchToAgent } from './adapters';
 import {
+  evaluateAgentReadOnlyCapability,
   generateConciseTitle,
   inferCollabMode,
   parseCodeReviewIssues,
@@ -15,6 +16,8 @@ import type {
   CollabMode,
   DeliveryProvenance,
   DeliverySummary,
+  FileChangeSummary,
+  FinalizationRoundRecord,
   MessageRecord,
   PipelineConfig,
   PipelineStep,
@@ -22,6 +25,19 @@ import type {
   RoundSnapshot,
   RunRecord,
 } from './types';
+import {
+  captureWorkspaceSnapshot,
+  diffWorkspaceSnapshots,
+  type WorkspaceSnapshot,
+} from './workspace-snapshot';
+
+export class ValidationError extends Error {
+  readonly statusCode = 400;
+  constructor(message: string) {
+    super(message);
+    this.name = 'ValidationError';
+  }
+}
 
 export interface StartPipelineParams {
   pipelineId: string;
@@ -41,6 +57,8 @@ export interface StartPipelineParams {
   customTitle?: string;
   sourceRunId?: string;
   finalFixByAuditor?: boolean;
+  maxFinalFixRoundsOverride?: number;
+  finalReviewerAgentId?: string;
   initialStepIndex?: number;
   extraContextNote?: string;
 }
@@ -150,66 +168,80 @@ async function execTestCommand(
   });
 }
 
+export interface CollectedEvidence {
+  changedFiles: string[];
+  fileChanges: FileChangeSummary;
+  gitDiff: string;
+  testResult?: { command: string; exitCode: number; output: string };
+  snapshot: WorkspaceSnapshot;
+}
+
 export async function collectRoundEvidence(params: {
   workspaceDir?: string;
+  baselineSnapshot?: WorkspaceSnapshot;
   includeGitDiff?: boolean;
   testCommand?: string;
   signal: AbortSignal;
-}): Promise<{
-  changedFiles: string[];
-  gitDiff: string;
-  testResult?: { command: string; exitCode: number; output: string };
-}> {
+}): Promise<CollectedEvidence> {
   const dir = params.workspaceDir?.trim() ? path.resolve(params.workspaceDir.trim()) : '';
+  const currentSnapshot = await captureWorkspaceSnapshot(dir);
+  const effectiveBaseline: WorkspaceSnapshot =
+    params.baselineSnapshot ?? {
+      rootDir: dir,
+      files: {},
+      isGitRepo: currentSnapshot.isGitRepo,
+      gitDirtyPaths: [],
+      capturedAt: currentSnapshot.capturedAt,
+    };
+
   let changedFiles: string[] = [];
   let gitDiff = '';
+  let fileChanges: FileChangeSummary = {
+    added: [],
+    modified: [],
+    deleted: [],
+    preExisting: [],
+    preExistingModified: [],
+    totalProjectFiles: Object.keys(currentSnapshot.files).length,
+    isGitRepo: currentSnapshot.isGitRepo,
+  };
 
   if (dir && fs.existsSync(dir)) {
-    const statusRes = await execGitCommand(dir, ['status', '--short']);
-    if (statusRes.code === 0 && statusRes.stdout.trim()) {
-      const lines = statusRes.stdout
-        .split(/\r?\n/)
-        .map((l) => l.trimEnd())
-        .filter(Boolean);
-      changedFiles = lines.map((l) => l.slice(3).trim()).filter(Boolean);
-
-      if (params.includeGitDiff !== false) {
-        const diffTracked = await execGitCommand(dir, ['diff', 'HEAD']);
-        const diffUnstaged =
-          diffTracked.code === 0 && diffTracked.stdout.trim()
-            ? diffTracked.stdout
-            : (await execGitCommand(dir, ['diff'])).stdout;
-
-        const parts: string[] = [];
-        if (diffUnstaged.trim()) {
-          parts.push(diffUnstaged.trim());
+    if (params.baselineSnapshot) {
+      const diffRes = await diffWorkspaceSnapshots(
+        effectiveBaseline,
+        currentSnapshot,
+        params.includeGitDiff !== false
+      );
+      changedFiles = diffRes.changedFiles;
+      fileChanges = diffRes.fileChanges;
+      gitDiff = diffRes.diffText;
+    } else if (currentSnapshot.isGitRepo) {
+      const statusRes = await execGitCommand(dir, ['status', '--short']);
+      if (statusRes.code === 0 && statusRes.stdout.trim()) {
+        const lines = statusRes.stdout
+          .split(/\r?\n/)
+          .map((l) => l.trimEnd())
+          .filter(Boolean);
+        changedFiles = lines.map((l) => l.slice(3).trim().replace(/\\/g, '/')).filter(Boolean);
+        fileChanges.modified = changedFiles;
+        if (params.includeGitDiff !== false) {
+          const diffTracked = await execGitCommand(dir, ['diff', 'HEAD']);
+          gitDiff =
+            diffTracked.code === 0 && diffTracked.stdout.trim()
+              ? diffTracked.stdout.trim()
+              : (await execGitCommand(dir, ['diff'])).stdout.trim();
         }
-
-        // Also capture untracked file snapshots so newly created files are visible to read-only auditors
-        const untrackedLines = lines.filter((l) => l.startsWith('?? '));
-        let untrackedBytes = 0;
-        for (const uLine of untrackedLines) {
-          const rel = uLine.slice(3).trim();
-          if (!rel || /^(node_modules|\.git|dist)[\\/]/.test(rel)) continue;
-          const full = path.resolve(dir, rel);
-          try {
-            const st = fs.statSync(full);
-            if (!st.isFile() || st.size > 32 * 1024) continue;
-            const txt = fs.readFileSync(full, 'utf8');
-            if (untrackedBytes + txt.length > 40_000) break;
-            untrackedBytes += txt.length;
-            parts.push(`--- /dev/null\n+++ b/${rel}\n${txt}`);
-          } catch {
-            // Ignore unreadable untracked file
-          }
-        }
-
-        const combinedDiff = parts.join('\n\n');
-        gitDiff =
-          combinedDiff.length > 60_000
-            ? `${combinedDiff.slice(0, 60_000)}\n... [git diff truncated]`
-            : combinedDiff;
       }
+    } else {
+      const diffRes = await diffWorkspaceSnapshots(
+        effectiveBaseline,
+        currentSnapshot,
+        params.includeGitDiff !== false
+      );
+      changedFiles = diffRes.changedFiles;
+      fileChanges = diffRes.fileChanges;
+      gitDiff = diffRes.diffText;
     }
   }
 
@@ -218,7 +250,53 @@ export async function collectRoundEvidence(params: {
     testResult = await execTestCommand(dir, params.testCommand.trim(), params.signal);
   }
 
-  return { changedFiles, gitDiff, testResult };
+  return { changedFiles, fileChanges, gitDiff, testResult, snapshot: currentSnapshot };
+}
+
+function evaluateCompletionGate(params: {
+  run: RunRecord;
+  verdict?: AuditVerdict;
+  evidence: CollectedEvidence;
+  requiresAuditVerdict: boolean;
+  requiresDeliverableFiles: boolean;
+  blockingError?: string;
+}): { passed: boolean; reason?: string } {
+  if (params.blockingError) {
+    return { passed: false, reason: params.blockingError };
+  }
+  if (params.requiresAuditVerdict && params.verdict !== 'APPROVE') {
+    return {
+      passed: false,
+      reason:
+        params.verdict === 'REJECT'
+          ? '最终审计结论为未通过 (REJECT)'
+          : '未收到合法明确的审计通过结论 ([VERDICT: APPROVE])',
+    };
+  }
+  if (params.run.testCommand?.trim()) {
+    if (!params.evidence.testResult) {
+      return {
+        passed: false,
+        reason: `已配置测试命令「${params.run.testCommand}」但未获取到测试执行结果，禁止自动放行`,
+      };
+    }
+    if (params.evidence.testResult.exitCode !== 0) {
+      return {
+        passed: false,
+        reason: `自动化测试未通过（命令: ${params.evidence.testResult.command}，退出码: ${params.evidence.testResult.exitCode}），禁止自动放行`,
+      };
+    }
+  }
+  if (params.requiresDeliverableFiles) {
+    const dir = params.run.workspaceDir?.trim();
+    if (!dir || !fs.existsSync(dir) || params.evidence.fileChanges.totalProjectFiles === 0) {
+      return {
+        passed: false,
+        reason: '工作目录中未检测到真实存在的交付文件，禁止空目录自动放行',
+      };
+    }
+  }
+  return { passed: true };
 }
 
 export async function loadWorkspaceContext(params: {
@@ -547,19 +625,42 @@ function buildDeliverySummary(hub: Hub, run: RunRecord): DeliverySummary {
     });
 
   const latestSnap = run.roundSnapshots[run.roundSnapshots.length - 1];
+  const latestFileSnap = [...run.roundSnapshots]
+    .reverse()
+    .find((s) => s.fileChanges || (s.changedFiles && s.changedFiles.length > 0));
   const latestTestSnap = [...run.roundSnapshots]
     .reverse()
     .find((s) => s.testCommand !== undefined && s.testExitCode !== undefined);
 
   const isCodeReview = run.collabMode === 'code_review' || run.pipelineId === 'code-review-only';
   const reviewText = lastWork?.content || lastAudit?.content || run.finalOutput || '';
+  const testStatus: DeliverySummary['testStatus'] = latestTestSnap
+    ? latestTestSnap.testExitCode === 0
+      ? 'passed'
+      : 'failed'
+    : 'not_configured';
+  const approvalMode: DeliverySummary['approvalMode'] = run.forceApproved
+    ? 'force_approved'
+    : run.status === 'completed'
+      ? 'auto_approved'
+      : 'unapproved';
 
   return {
     status: run.status,
     finalVerdict: lastAudit?.verdict,
+    approvalMode,
+    testStatus,
     finalImplementation: lastWork?.content || '',
     finalAudit: lastAudit?.content || '',
-    changedFiles: latestSnap?.changedFiles || [],
+    remainingIssues:
+      run.status === 'review_failed' ? lastAudit?.content || run.error || '' : undefined,
+    changedFiles:
+      latestFileSnap?.changedFiles ||
+      latestSnap?.changedFiles ||
+      (run.fileChanges
+        ? [...run.fileChanges.added, ...run.fileChanges.modified, ...run.fileChanges.deleted]
+        : []),
+    fileChanges: latestFileSnap?.fileChanges || run.fileChanges,
     latestTestResult: latestTestSnap
       ? {
           command: latestTestSnap.testCommand!,
@@ -568,6 +669,10 @@ function buildDeliverySummary(hub: Hub, run: RunRecord): DeliverySummary {
         }
       : undefined,
     roundHistory,
+    finalizationHistory:
+      Array.isArray(run.finalizationHistory) && run.finalizationHistory.length > 0
+        ? structuredClone(run.finalizationHistory)
+        : undefined,
     provenance: Array.from(provenanceMap.values()),
     reviewIssues: isCodeReview ? parseCodeReviewIssues(reviewText) : undefined,
   };
@@ -609,8 +714,27 @@ export function startPipelineRun(
   }
 
   const settings = hub.store.getSettings();
+  const isCodeReview =
+    pipeline.id === 'code-review-only' || params.collabMode === 'code_review';
+
+  // Enforce honest read-only capability validation for pure read-only code review
+  if (isCodeReview) {
+    const reviewStep = pipeline.steps[0];
+    const reviewerId = resolveStepAgentId(pipeline, reviewStep, params);
+    const reviewer = hub.store.getAgent(reviewerId);
+    if (!reviewer) {
+      throw new ValidationError(`未找到指定的审查成员 "${reviewerId}"`);
+    }
+    const roCap = evaluateAgentReadOnlyCapability(reviewer);
+    if (!roCap.canEnforceReadOnly) {
+      throw new ValidationError(
+        `成员「${reviewer.name}」当前通道（${roCap.label}）不支持强制只读保护，无法保证只读代码审查期间不修改项目文件。请改选支持只读沙箱的成员（如 Codex）或纯文本通道成员。`
+      );
+    }
+  }
+
   const auditMax = pipeline.steps.find((s) => typeof s.maxRounds === 'number' && s.maxRounds > 0)?.maxRounds;
-  const maxRounds = Math.max(1, params.maxRoundsOverride ?? auditMax ?? (pipeline.id === 'code-review-only' ? 1 : 3));
+  const maxRounds = Math.max(1, params.maxRoundsOverride ?? auditMax ?? (isCodeReview ? 1 : 3));
   const initiatorAgentId = params.initiatorAgentId?.trim() || 'human';
   const runId = `run_${crypto.randomBytes(6).toString('hex')}`;
   let workspaceDir =
@@ -631,6 +755,20 @@ export function startPipelineRun(
     pipeline.steps.length - 1
   );
 
+  const supportsAutoFinalFix =
+    !isCodeReview && pipeline.id === 'dev-audit-loop';
+  const finalFixByAuditor = supportsAutoFinalFix
+    ? (params.finalFixByAuditor ?? settings.autoFinalFixByAuditor ?? true)
+    : false;
+  const finalFixMaxRounds = finalFixByAuditor
+    ? Math.max(0, params.maxFinalFixRoundsOverride ?? settings.defaultMaxFinalFixRounds ?? 2)
+    : 0;
+  const finalReviewerAgentId =
+    params.finalReviewerAgentId?.trim() ||
+    params.roleAssignments?.finalReviewer?.trim() ||
+    settings.defaultFinalReviewerId?.trim() ||
+    undefined;
+
   const run: RunRecord = {
     id: runId,
     title: params.customTitle?.trim() || generateConciseTitle(params.input, pipeline.name),
@@ -639,7 +777,11 @@ export function startPipelineRun(
     reviewTargetFiles: params.reviewTargetFiles,
     roleAssignments: params.roleAssignments,
     sourceRunId: params.sourceRunId,
-    finalFixByAuditor: Boolean(params.finalFixByAuditor),
+    finalFixByAuditor,
+    finalFixRound: 0,
+    finalFixMaxRounds,
+    finalReviewerAgentId,
+    finalizationHistory: [],
     pipelineId: pipeline.id,
     pipelineName: pipeline.name,
     initiatorAgentId,
@@ -716,6 +858,9 @@ async function executePipeline(
   let reviewScopeLabel = '';
 
   try {
+    await hub.acquireWorkspaceSlot(run.id, run.workspaceDir, abortController.signal);
+    const baselineSnapshot = await captureWorkspaceSnapshot(run.workspaceDir);
+
     if (run.messages.length === 0) {
       const baseContext = await loadWorkspaceContext({
         workspaceDir: run.workspaceDir,
@@ -740,12 +885,14 @@ async function executePipeline(
     let prevSenderId = run.initiatorAgentId;
     let latestEvidence = await collectRoundEvidence({
       workspaceDir: run.workspaceDir,
+      baselineSnapshot,
       includeGitDiff: params.includeGitDiff !== false,
       testCommand: undefined,
       signal: abortController.signal,
     });
 
-    if (pipeline.id === 'code-review-only' || run.collabMode === 'code_review') {
+    const isCodeReview = pipeline.id === 'code-review-only' || run.collabMode === 'code_review';
+    if (isCodeReview) {
       const reviewScope: ReviewScope = params.reviewScope || run.reviewScope || 'project';
       hub.appendRunLog(run.id, {
         stepId: pipeline.steps[0]?.id || 'readonly-review',
@@ -762,6 +909,7 @@ async function executePipeline(
       });
       reviewScopeLabel = ro.scopeLabel;
       latestEvidence = {
+        ...latestEvidence,
         changedFiles: ro.changedFiles,
         gitDiff: ro.gitDiff,
         testResult: undefined,
@@ -789,21 +937,23 @@ async function executePipeline(
         throw new Error(`Agent "${effectiveAgentId}" in step "${step.name}" not found`);
       }
 
-      // Before audit steps, re-collect live workspace changes, git diff, and run testCommand
+      // Before audit steps, re-collect live workspace changes (Git + non-Git snapshot) and run testCommand
       if (step.stepType === 'audit' && (run.workspaceDir || run.testCommand)) {
         hub.appendRunLog(run.id, {
           stepId: step.id,
           round: run.round,
           agentId: 'hub',
           stream: 'info',
-          text: `[证据采集] 正在收集最新 Git Diff${run.testCommand ? ` 并运行测试: ${run.testCommand}` : ''}...`,
+          text: `[证据采集] 正在对比文件快照变更${run.testCommand ? ` 并运行测试: ${run.testCommand}` : '（未配置自动化测试命令）'}...`,
         });
         latestEvidence = await collectRoundEvidence({
           workspaceDir: run.workspaceDir,
+          baselineSnapshot,
           includeGitDiff: params.includeGitDiff !== false,
           testCommand: run.testCommand,
           signal: abortController.signal,
         });
+        run.fileChanges = latestEvidence.fileChanges;
         if (latestEvidence.testResult) {
           hub.appendRunLog(run.id, {
             stepId: step.id,
@@ -975,14 +1125,27 @@ async function executePipeline(
         }
       }
 
+      // Verify read-only review did not modify any file on disk
+      if (isCodeReview && run.workspaceDir) {
+        const postReviewSnap = await captureWorkspaceSnapshot(run.workspaceDir);
+        const roDiff = await diffWorkspaceSnapshots(baselineSnapshot, postReviewSnap, false);
+        if (roDiff.changedFiles.length > 0) {
+          throw new Error(
+            `只读代码审查异常检测到项目文件被修改（${roDiff.changedFiles.join(', ')}），已中止交付`
+          );
+        }
+      }
+
       // Refresh workspace evidence snapshot after work steps too
-      if (step.stepType === 'work' && run.workspaceDir) {
+      if (!isCodeReview && step.stepType === 'work' && run.workspaceDir) {
         latestEvidence = await collectRoundEvidence({
           workspaceDir: run.workspaceDir,
+          baselineSnapshot,
           includeGitDiff: params.includeGitDiff !== false,
           testCommand: undefined,
           signal: abortController.signal,
         });
+        run.fileChanges = latestEvidence.fileChanges;
       }
 
       appendMessage(hub, run, {
@@ -1003,6 +1166,7 @@ async function executePipeline(
         stepId: step.id,
         agentId: agent.id,
         changedFiles: latestEvidence.changedFiles,
+        fileChanges: latestEvidence.fileChanges,
         gitDiff: latestEvidence.gitDiff,
         testCommand: latestEvidence.testResult?.command,
         testExitCode: latestEvidence.testResult?.exitCode,
@@ -1032,10 +1196,43 @@ async function executePipeline(
           run.finalOutput = result.content;
           run.delivery = buildDeliverySummary(hub, run);
           syncAndSaveRun(hub, run);
+          hub.emit('run:attention', { runId: run.id, title: run.title, status: run.status, error: run.error });
           return structuredClone(run);
         }
 
-        if (verdict === 'REJECT') {
+        const requiresDeliverableFiles =
+          pipeline.id === 'dev-audit-loop' && agent.adapter !== 'folder_bridge';
+        const gate = evaluateCompletionGate({
+          run,
+          verdict,
+          evidence: latestEvidence,
+          requiresAuditVerdict: true,
+          requiresDeliverableFiles,
+        });
+
+        if (verdict === 'APPROVE' && !gate.passed) {
+          hub.appendRunLog(run.id, {
+            stepId: step.id,
+            round: run.round,
+            agentId: 'hub',
+            stream: 'stderr',
+            text: `[门禁拦截] 审计输出 APPROVE 但未满足自动放行条件：${gate.reason}`,
+          });
+          appendMessage(hub, run, {
+            runId: run.id,
+            stepId: step.id,
+            round: run.round,
+            fromAgentId: 'hub',
+            toAgentId: agent.id,
+            role: 'audit',
+            verdict: 'REJECT',
+            content: `[VERDICT: REJECT]\n【自动放行门禁拦截】${gate.reason}\n\n请先修复上述阻断性问题并确认所有必要测试通过、交付文件真实存在。`,
+            metadata: { kind: 'gate_block', gateReason: gate.reason },
+          });
+          lastAudit = `${result.content}\n\n【自动放行门禁拦截】${gate.reason}`;
+        }
+
+        if (!gate.passed) {
           if (run.round < run.maxRounds && step.loopTargetStepId) {
             const targetIdx = stepIndexById.get(step.loopTargetStepId);
             if (targetIdx !== undefined) {
@@ -1044,23 +1241,32 @@ async function executePipeline(
               continue;
             }
           }
-          if (params.finalFixByAuditor || run.finalFixByAuditor) {
-            return await runAuditorFinalFixStep(
+          const maxFixRounds = run.finalFixMaxRounds ?? 2;
+          if (
+            run.finalFixByAuditor &&
+            maxFixRounds > 0 &&
+            pipeline.id === 'dev-audit-loop'
+          ) {
+            return await runFinalizationLoop({
               hub,
               run,
-              agent,
-              result.content,
-              undefined,
+              pipeline,
+              auditorAgent: agent,
+              initialAuditReport: lastAudit,
+              userNote: undefined,
+              baselineSnapshot,
+              maxFixRounds,
               abortController,
               timeoutMs,
-              timeoutOverrideMs
-            );
+              timeoutOverrideMs,
+            });
           }
           run.status = 'review_failed';
-          run.error = `经过 ${run.round}/${run.maxRounds} 轮开发与审计仍未通过（最后结论为 REJECT），等待人工接管处理。`;
-          run.finalOutput = result.content;
+          run.error = `经过 ${run.round}/${run.maxRounds} 轮开发与审计仍未通过（${gate.reason}），等待人工接管处理。`;
+          run.finalOutput = lastAudit;
           run.delivery = buildDeliverySummary(hub, run);
           syncAndSaveRun(hub, run);
+          hub.emit('run:attention', { runId: run.id, title: run.title, status: run.status, error: run.error });
           return structuredClone(run);
         }
       }
@@ -1092,157 +1298,460 @@ async function executePipeline(
   }
 }
 
-async function runAuditorFinalFixStep(
-  hub: Hub,
-  run: RunRecord,
-  auditorAgent: AgentConfig,
-  lastAuditContent: string,
-  userNote: string | undefined,
-  abortController: AbortController,
-  timeoutMs: number,
-  timeoutOverrideMs?: number
-): Promise<RunRecord> {
+async function runFinalizationLoop(params: {
+  hub: Hub;
+  run: RunRecord;
+  pipeline: PipelineConfig;
+  auditorAgent: AgentConfig;
+  initialAuditReport: string;
+  userNote?: string;
+  baselineSnapshot: WorkspaceSnapshot;
+  maxFixRounds: number;
+  abortController: AbortController;
+  timeoutMs: number;
+  timeoutOverrideMs?: number;
+}): Promise<RunRecord> {
+  const {
+    hub,
+    run,
+    pipeline,
+    auditorAgent,
+    baselineSnapshot,
+    abortController,
+    timeoutMs,
+    timeoutOverrideMs,
+  } = params;
+  const maxFixRounds = Math.max(1, params.maxFixRounds);
+  const auditStep =
+    pipeline.steps.find((s) => s.stepType === 'audit') || {
+      id: 'final-audit',
+      name: '独立最终复审',
+      agentId: auditorAgent.id,
+      stepType: 'audit' as const,
+      promptTemplate: '',
+      auditFormatRetryLimit: 2,
+    };
+
   if (!run.workspaceDir || !run.workspaceDir.trim()) {
     const fallbackDir = path.join(hub.store.dataDir, 'workspaces', run.id);
     fs.mkdirSync(fallbackDir, { recursive: true });
     run.workspaceDir = fallbackDir;
   }
 
-  run.currentStepId = 'auditor-fix';
-  run.status = 'running';
-  run.error = undefined;
-  syncAndSaveRun(hub, run);
+  run.finalFixMaxRounds = maxFixRounds;
+  run.finalizationHistory = Array.isArray(run.finalizationHistory) ? run.finalizationHistory : [];
 
-  hub.appendRunLog(run.id, {
-    stepId: 'auditor-fix',
-    round: run.round,
-    agentId: 'hub',
-    stream: 'info',
-    text: `[审计官收尾] 第 ${run.round}/${run.maxRounds} 轮审计未通过，切换由 ${auditorAgent.name} 直接在工作目录中修改收尾...`,
-  });
+  const reviewerAgentId = run.finalReviewerAgentId?.trim() || auditorAgent.id;
+  const configuredReviewer = hub.store.getAgent(reviewerAgentId) || auditorAgent;
+  const reviewerRoCap = evaluateAgentReadOnlyCapability(configuredReviewer);
+  const effectiveReviewer =
+    reviewerRoCap.canEnforceReadOnly || !evaluateAgentReadOnlyCapability(auditorAgent).canEnforceReadOnly
+      ? configuredReviewer
+      : auditorAgent;
 
-  const fixerAgent: AgentConfig = {
-    ...structuredClone(auditorAgent),
-    systemPrompt: `你是主任工程师兼最终收尾负责人 ${auditorAgent.name}。此前自动开发已达最大返工轮次仍未通过审计，现在由你亲自在当前工作目录（${run.workspaceDir}）中动手修改代码，逐条修复最新审计报告中的所有阻断性与重要缺陷，运行项目测试确认全部通过，并输出清晰的最终修改与验证总结（请直接动手修改并总结结果，不要输出 [VERDICT: REJECT]）。`,
-  };
+  let currentAuditReport = params.initialAuditReport || '（请检查当前工作目录中的代码并完成修复）';
+  let lastGateReason = '审计未通过';
 
-  const fixPrompt = [
-    `【审计官亲自修改收尾（第 ${run.round}/${run.maxRounds} 轮后接管）】`,
-    '',
-    '## 原始任务需求',
-    run.input,
-    '',
-    '## 工作目录',
-    run.workspaceDir,
-    '',
-    '## 最新一轮审计报告（请逐条直接动手修复）',
-    lastAuditContent || '（请直接检查当前工作目录中的代码并修复所有未通过项）',
-    ...(userNote?.trim() ? ['', '## 用户补充要求', userNote.trim()] : []),
-    '',
-    '请直接在工作目录中编辑相关文件完成修复，运行已有测试并补充必要的回归测试确认全部通过，最后给出清晰简洁的中文交付总结。',
-  ].join('\n');
+  for (let fixRound = 1; fixRound <= maxFixRounds; fixRound += 1) {
+    if (abortController.signal.aborted) {
+      throw new Error('Run aborted');
+    }
+    await hub.waitIfPaused(run.id);
+    if (abortController.signal.aborted) {
+      throw new Error('Run aborted');
+    }
 
-  appendMessage(hub, run, {
-    runId: run.id,
-    stepId: 'auditor-fix',
-    round: run.round,
-    fromAgentId: 'hub',
-    toAgentId: auditorAgent.id,
-    role: 'system',
-    content: fixPrompt,
-    metadata: {
-      kind: 'dispatch',
-      stepName: '审计官亲自修改收尾',
-      adapter: auditorAgent.adapter,
-      forceReadOnly: false,
-    },
-  });
+    // 1. Auditor takeover fix (temporary workspace write grant only for this call)
+    run.finalFixRound = fixRound;
+    run.currentStepId = 'auditor-fix';
+    run.status = 'running';
+    run.error = undefined;
+    syncAndSaveRun(hub, run);
 
-  const t0 = Date.now();
-  let result: { content: string; metadata?: Record<string, unknown> };
-  hub.markAgentRunning(auditorAgent.id, run.id, `${run.title || run.pipelineName}（审计官收尾修复）`);
-  try {
-    result = await dispatchToAgent(hub, fixerAgent, fixPrompt, {
+    hub.appendRunLog(run.id, {
+      stepId: 'auditor-fix',
+      round: run.round,
+      agentId: 'hub',
+      stream: 'info',
+      text: `[审计官收尾] 进入自动收尾第 ${fixRound}/${maxFixRounds} 轮：临时授予 ${auditorAgent.name} 工作区读写权限进行修复（不修改其默认只读配置）...`,
+    });
+
+    const fixerAgent: AgentConfig = {
+      ...structuredClone(auditorAgent),
+      systemPrompt: `你是主任工程师兼自动收尾修复负责人 ${auditorAgent.name}。当前进入自动收尾第 ${fixRound}/${maxFixRounds} 轮：本次任务临时授予你工作目录（${run.workspaceDir}）的读写权限。请直接动手修改代码，逐条修复最新审计/测试报告中的阻断性问题，确保必要交付文件真实存在并运行项目自检，随后输出清晰的修复说明。修复完成后将由独立只读会话进行最终复审。`,
+    };
+
+    const fixPrompt = [
+      `【审计官接管修复（收尾第 ${fixRound}/${maxFixRounds} 轮）】`,
+      '',
+      '## 原始任务需求',
+      run.input,
+      '',
+      '## 工作目录',
+      run.workspaceDir,
+      '',
+      '## 最新未通过的审计/门禁报告（请逐条修复）',
+      currentAuditReport,
+      ...(params.userNote?.trim() ? ['', '## 用户补充要求', params.userNote.trim()] : []),
+      '',
+      '请在工作目录中直接修复代码，不要遗留未完成项，并汇总修改的文件与验证结果。',
+    ].join('\n');
+
+    appendMessage(hub, run, {
       runId: run.id,
       stepId: 'auditor-fix',
+      round: run.round,
       fromAgentId: 'hub',
-      timeoutMs,
-      timeoutOverrideMs,
-      signal: abortController.signal,
-      workspaceDir: run.workspaceDir,
-      stepType: 'work',
-      forceReadOnly: false,
-      onLog: (stream, text) => {
-        hub.appendRunLog(run.id, {
-          stepId: 'auditor-fix',
-          round: run.round,
-          agentId: auditorAgent.id,
-          stream,
-          text,
-        });
+      toAgentId: auditorAgent.id,
+      role: 'system',
+      content: fixPrompt,
+      metadata: {
+        kind: 'dispatch',
+        stepName: `审计官接管修复（收尾 ${fixRound}/${maxFixRounds}）`,
+        adapter: auditorAgent.adapter,
+        temporaryWriteAccess: true,
+        finalFixRound: fixRound,
       },
     });
-    hub.markAgentVerified(auditorAgent.id, '审计官收尾修复完成');
-  } catch (err) {
-    if (!abortController.signal.aborted) {
-      hub.markAgentError(
-        auditorAgent.id,
-        err instanceof Error ? err.message : String(err)
-      );
+
+    const fixStart = Date.now();
+    let fixResult: { content: string; metadata?: Record<string, unknown> };
+    hub.markAgentRunning(
+      auditorAgent.id,
+      run.id,
+      `${run.title || run.pipelineName}（收尾修复 ${fixRound}/${maxFixRounds}）`
+    );
+    try {
+      fixResult = await dispatchToAgent(hub, fixerAgent, fixPrompt, {
+        runId: run.id,
+        stepId: 'auditor-fix',
+        fromAgentId: 'hub',
+        timeoutMs,
+        timeoutOverrideMs,
+        signal: abortController.signal,
+        workspaceDir: run.workspaceDir,
+        stepType: 'work',
+        forceReadOnly: false,
+        temporaryWriteAccess: true,
+        freshSession: true,
+        onLog: (stream, text) => {
+          hub.appendRunLog(run.id, {
+            stepId: 'auditor-fix',
+            round: run.round,
+            agentId: auditorAgent.id,
+            stream,
+            text,
+          });
+        },
+      });
+      hub.markAgentVerified(auditorAgent.id, '收尾修复调用完成');
+    } catch (err) {
+      if (!abortController.signal.aborted) {
+        hub.markAgentError(auditorAgent.id, err instanceof Error ? err.message : String(err));
+      }
+      throw err;
+    } finally {
+      hub.markAgentIdle(auditorAgent.id, run.id);
     }
-    throw err;
-  } finally {
-    hub.markAgentIdle(auditorAgent.id, run.id);
+    const fixDurationMs = Date.now() - fixStart;
+
+    // Never unconditionally mark APPROVE on the fix step!
+    appendMessage(hub, run, {
+      runId: run.id,
+      stepId: 'auditor-fix',
+      round: run.round,
+      fromAgentId: auditorAgent.id,
+      toAgentId: effectiveReviewer.id,
+      role: 'assistant',
+      content: fixResult.content,
+      durationMs: fixDurationMs,
+      metadata: {
+        ...(fixResult.metadata || {}),
+        kind: 'auditor_final_fix',
+        finalFixRound: fixRound,
+        temporaryWriteAccess: true,
+      },
+    });
+
+    // 2. Re-collect file snapshot changes & re-run configured tests
+    hub.appendRunLog(run.id, {
+      stepId: 'final-audit',
+      round: run.round,
+      agentId: 'hub',
+      stream: 'info',
+      text: `[证据采集] 收尾修复完成，正在采集最新文件变更快照${run.testCommand ? `并重新运行测试: ${run.testCommand}` : '（未配置自动化测试命令）'}...`,
+    });
+    const evidence = await collectRoundEvidence({
+      workspaceDir: run.workspaceDir,
+      baselineSnapshot,
+      includeGitDiff: true,
+      testCommand: run.testCommand,
+      signal: abortController.signal,
+    });
+    run.fileChanges = evidence.fileChanges;
+
+    if (evidence.testResult) {
+      hub.appendRunLog(run.id, {
+        stepId: 'final-audit',
+        round: run.round,
+        agentId: 'hub',
+        stream: evidence.testResult.exitCode === 0 ? 'info' : 'stderr',
+        text: `[测试结果] 收尾第 ${fixRound} 轮测试 exit=${evidence.testResult.exitCode}\n${evidence.testResult.output.slice(0, 600)}`,
+      });
+    }
+
+    // 3. Independent read-only final re-audit in a brand-new session
+    run.currentStepId = 'final-audit';
+    syncAndSaveRun(hub, run);
+
+    hub.appendRunLog(run.id, {
+      stepId: 'final-audit',
+      round: run.round,
+      agentId: 'hub',
+      stream: 'info',
+      text: `[收尾复审] 启动独立只读会话，由 ${effectiveReviewer.name} 对收尾第 ${fixRound}/${maxFixRounds} 轮改动进行最终复审...`,
+    });
+
+    const preAuditSnapshot = await captureWorkspaceSnapshot(run.workspaceDir);
+    const testBlock = evidence.testResult
+      ? `命令: ${evidence.testResult.command}\n退出码: ${evidence.testResult.exitCode}\n输出:\n${evidence.testResult.output}`
+      : '未配置自动化测试命令（未执行自动化测试）';
+
+    const finalAuditPrompt = [
+      `【独立只读最终复审（收尾第 ${fixRound}/${maxFixRounds} 轮）】`,
+      '注意：你正在全新的独立只读会话中执行最终复审，严禁修改任何项目文件。',
+      '',
+      '## 原始任务需求',
+      run.input,
+      '',
+      `## 收尾修复说明（来自 ${auditorAgent.name}）`,
+      fixResult.content,
+      '',
+      '## 最新变更文件清单',
+      evidence.changedFiles.length > 0 ? evidence.changedFiles.join('\n') : '（未检测到相对任务基线的文件变更）',
+      '',
+      ...(evidence.gitDiff ? ['## 最新代码变更 Diff', evidence.gitDiff, ''] : []),
+      '## 最新测试执行状态',
+      testBlock,
+      '',
+      '请严格核验所有先前阻断性缺陷是否已彻底修复、测试是否全部通过、必要交付文件是否存在。',
+      '【重要格式要求】：第一行必须严格单独输出 `[VERDICT: APPROVE]` 或 `[VERDICT: REJECT]`（不要加 markdown 加粗或反引号），随后列出复审结论。',
+    ].join('\n');
+
+    appendMessage(hub, run, {
+      runId: run.id,
+      stepId: 'final-audit',
+      round: run.round,
+      fromAgentId: auditorAgent.id,
+      toAgentId: effectiveReviewer.id,
+      role: 'system',
+      content: finalAuditPrompt,
+      metadata: {
+        kind: 'dispatch',
+        stepName: `独立最终复审（收尾 ${fixRound}/${maxFixRounds}）`,
+        adapter: effectiveReviewer.adapter,
+        forceReadOnly: true,
+        freshSession: true,
+        finalFixRound: fixRound,
+      },
+    });
+
+    const auditStart = Date.now();
+    let auditRes: { content: string; metadata?: Record<string, unknown> };
+    hub.markAgentRunning(
+      effectiveReviewer.id,
+      run.id,
+      `${run.title || run.pipelineName}（独立最终复审 ${fixRound}/${maxFixRounds}）`
+    );
+    try {
+      auditRes = await dispatchToAgent(hub, effectiveReviewer, finalAuditPrompt, {
+        runId: run.id,
+        stepId: 'final-audit',
+        fromAgentId: auditorAgent.id,
+        timeoutMs,
+        timeoutOverrideMs,
+        signal: abortController.signal,
+        workspaceDir: run.workspaceDir,
+        stepType: 'audit',
+        forceReadOnly: true,
+        freshSession: true,
+        onLog: (stream, text) => {
+          hub.appendRunLog(run.id, {
+            stepId: 'final-audit',
+            round: run.round,
+            agentId: effectiveReviewer.id,
+            stream,
+            text,
+          });
+        },
+      });
+      hub.markAgentVerified(effectiveReviewer.id, '独立最终复审调用完成');
+    } catch (err) {
+      if (!abortController.signal.aborted) {
+        hub.markAgentError(effectiveReviewer.id, err instanceof Error ? err.message : String(err));
+      }
+      throw err;
+    } finally {
+      hub.markAgentIdle(effectiveReviewer.id, run.id);
+    }
+    let auditDurationMs = Date.now() - auditStart;
+
+    let finalVerdict = evaluateVerdict(auditStep, auditRes.content);
+    if (!finalVerdict) {
+      const retryLimit = Math.max(0, auditStep.auditFormatRetryLimit ?? 2);
+      for (let attempt = 1; attempt <= retryLimit && !finalVerdict; attempt += 1) {
+        if (abortController.signal.aborted) throw new Error('Run aborted');
+        const retryPrompt = [
+          '你上一条最终复审回复未识别到明确结论标签。',
+          '第一行必须严格单独输出 `[VERDICT: APPROVE]` 或 `[VERDICT: REJECT]`，随后列出理由。',
+          '',
+          auditRes.content.slice(0, 1200),
+        ].join('\n');
+        const rStart = Date.now();
+        hub.markAgentRunning(effectiveReviewer.id, run.id, `${run.title || run.pipelineName}（复审格式重试）`);
+        try {
+          auditRes = await dispatchToAgent(hub, effectiveReviewer, retryPrompt, {
+            runId: run.id,
+            stepId: 'final-audit',
+            fromAgentId: 'hub',
+            timeoutMs,
+            timeoutOverrideMs,
+            signal: abortController.signal,
+            workspaceDir: run.workspaceDir,
+            stepType: 'audit',
+            forceReadOnly: true,
+            freshSession: true,
+            onLog: (stream, text) => {
+              hub.appendRunLog(run.id, {
+                stepId: 'final-audit',
+                round: run.round,
+                agentId: effectiveReviewer.id,
+                stream,
+                text,
+              });
+            },
+          });
+        } finally {
+          hub.markAgentIdle(effectiveReviewer.id, run.id);
+        }
+        auditDurationMs = Date.now() - rStart;
+        finalVerdict = evaluateVerdict(auditStep, auditRes.content);
+      }
+    }
+
+    // Verify independent read-only review did not modify any workspace file
+    const postAuditSnapshot = await captureWorkspaceSnapshot(run.workspaceDir);
+    const auditMutationDiff = await diffWorkspaceSnapshots(preAuditSnapshot, postAuditSnapshot, false);
+    const blockingError =
+      auditMutationDiff.changedFiles.length > 0
+        ? `独立最终复审期间检测到工作区文件被意外修改（${auditMutationDiff.changedFiles.join(', ')}）`
+        : undefined;
+
+    const gate = evaluateCompletionGate({
+      run,
+      verdict: finalVerdict,
+      evidence,
+      requiresAuditVerdict: true,
+      requiresDeliverableFiles: true,
+      blockingError,
+    });
+
+    appendMessage(hub, run, {
+      runId: run.id,
+      stepId: 'final-audit',
+      round: run.round,
+      fromAgentId: effectiveReviewer.id,
+      toAgentId: auditorAgent.id,
+      role: 'audit',
+      content: auditRes.content,
+      verdict: finalVerdict,
+      durationMs: auditDurationMs,
+      metadata: {
+        ...(auditRes.metadata || {}),
+        kind: 'final_independent_audit',
+        finalFixRound: fixRound,
+        gatePassed: gate.passed,
+        gateReason: gate.reason,
+      },
+    });
+
+    if (finalVerdict === 'APPROVE' && !gate.passed) {
+      hub.appendRunLog(run.id, {
+        stepId: 'final-audit',
+        round: run.round,
+        agentId: 'hub',
+        stream: 'stderr',
+        text: `[门禁拦截] 独立复审输出 APPROVE，但未满足放行门禁：${gate.reason}`,
+      });
+    }
+
+    run.roundSnapshots.push({
+      round: run.round,
+      stepId: 'final-audit',
+      agentId: effectiveReviewer.id,
+      changedFiles: evidence.changedFiles,
+      fileChanges: evidence.fileChanges,
+      gitDiff: evidence.gitDiff,
+      testCommand: evidence.testResult?.command,
+      testExitCode: evidence.testResult?.exitCode,
+      testOutput: evidence.testResult?.output,
+      verdict: gate.passed ? 'APPROVE' : finalVerdict,
+      model: typeof auditRes.metadata?.model === 'string' ? auditRes.metadata.model : undefined,
+      authSource:
+        typeof auditRes.metadata?.authSource === 'string' ? auditRes.metadata.authSource : undefined,
+      billingSource:
+        typeof auditRes.metadata?.billingSource === 'string'
+          ? auditRes.metadata.billingSource
+          : undefined,
+      durationMs: auditDurationMs,
+      timestamp: new Date().toISOString(),
+    });
+
+    const record: FinalizationRoundRecord = {
+      fixRound,
+      maxFixRounds,
+      fixerAgentId: auditorAgent.id,
+      fixerAgentName: auditorAgent.name,
+      fixSummary: fixResult.content.slice(0, 600),
+      reviewerAgentId: effectiveReviewer.id,
+      reviewerAgentName: effectiveReviewer.name,
+      reviewVerdict: finalVerdict,
+      reviewSummary: auditRes.content.slice(0, 600),
+      testCommand: evidence.testResult?.command,
+      testExitCode: evidence.testResult?.exitCode,
+      changedFiles: evidence.changedFiles,
+      gatePassed: gate.passed,
+      gateReason: gate.reason,
+      timestamp: new Date().toISOString(),
+    };
+    run.finalizationHistory.push(record);
+
+    if (gate.passed) {
+      run.status = 'completed';
+      run.error = undefined;
+      run.finalOutput = auditRes.content;
+      run.delivery = buildDeliverySummary(hub, run);
+      syncAndSaveRun(hub, run);
+      return structuredClone(run);
+    }
+
+    lastGateReason = gate.reason || '最终复审未通过';
+    currentAuditReport = `${auditRes.content}\n\n【收尾第 ${fixRound} 轮未通过原因】${lastGateReason}`;
+    syncAndSaveRun(hub, run);
   }
-  const durationMs = Date.now() - t0;
 
-  const evidence = await collectRoundEvidence({
-    workspaceDir: run.workspaceDir,
-    includeGitDiff: true,
-    testCommand: run.testCommand,
-    signal: abortController.signal,
-  });
-
-  appendMessage(hub, run, {
-    runId: run.id,
-    stepId: 'auditor-fix',
-    round: run.round,
-    fromAgentId: auditorAgent.id,
-    toAgentId: 'human',
-    role: 'assistant',
-    content: result.content,
-    verdict: 'APPROVE',
-    durationMs,
-    metadata: {
-      ...(result.metadata || {}),
-      kind: 'auditor_final_fix',
-    },
-  });
-
-  run.roundSnapshots.push({
-    round: run.round,
-    stepId: 'auditor-fix',
-    agentId: auditorAgent.id,
-    changedFiles: evidence.changedFiles,
-    gitDiff: evidence.gitDiff,
-    testCommand: evidence.testResult?.command,
-    testExitCode: evidence.testResult?.exitCode,
-    testOutput: evidence.testResult?.output,
-    verdict: 'APPROVE',
-    model: typeof result.metadata?.model === 'string' ? result.metadata.model : undefined,
-    authSource:
-      typeof result.metadata?.authSource === 'string' ? result.metadata.authSource : undefined,
-    billingSource:
-      typeof result.metadata?.billingSource === 'string' ? result.metadata.billingSource : undefined,
-    durationMs,
-    timestamp: new Date().toISOString(),
-  });
-
-  run.status = 'completed';
-  run.error = undefined;
-  run.finalOutput = result.content;
+  // Exhausted all finalization rounds: preserve all artifacts, history, tests, remaining issues, and release resources
+  run.status = 'review_failed';
+  run.error = `经过常规 ${run.maxRounds} 轮开发及 ${maxFixRounds} 轮审计官自动收尾修复后仍未通过验收（${lastGateReason}），已保留全部文件、修改记录与测试结果，等待人工处理。`;
+  run.finalOutput = currentAuditReport;
   run.delivery = buildDeliverySummary(hub, run);
   syncAndSaveRun(hub, run);
+  hub.emit('run:attention', {
+    runId: run.id,
+    title: run.title || run.pipelineName,
+    status: 'review_failed',
+    error: run.error,
+  });
   return structuredClone(run);
 }
 
@@ -1257,13 +1766,23 @@ export function takeoverRun(
     throw new Error(`Run "${runId}" is in status "${run.status}" and does not require takeover`);
   }
 
+  const isCodeReview = run.pipelineId === 'code-review-only' || run.collabMode === 'code_review';
+  if (isCodeReview && options.action !== 'approve') {
+    throw new ValidationError(
+      '纯只读代码审查模式禁止直接接管修改项目文件；如需修复，请发起独立的开发修复任务。'
+    );
+  }
+
   if (options.action === 'auditor_fix') {
     const pipeline = hub.store.getPipeline(run.pipelineId);
+    if (!pipeline) {
+      throw new Error(`Pipeline "${run.pipelineId}" not found`);
+    }
     const lastAuditMsg = [...(run.messages || [])].reverse().find((m) => m.role === 'audit');
     const auditorAgentId =
       lastAuditMsg?.fromAgentId ||
       run.roleAssignments?.auditor ||
-      pipeline?.steps.find((s) => s.stepType === 'audit')?.agentId ||
+      pipeline.steps.find((s) => s.stepType === 'audit')?.agentId ||
       'gpt-astra';
     const auditorAgent = hub.store.getAgent(auditorAgentId);
     if (!auditorAgent) {
@@ -1278,29 +1797,40 @@ export function takeoverRun(
         fromAgentId: 'human',
         toAgentId: auditorAgent.id,
         role: 'user',
-        content: `[交由审计官亲自修改收尾] ${options.note.trim()}`,
+        content: `[交由审计官接管修复收尾] ${options.note.trim()}`,
       });
     }
 
     const abortController = new AbortController();
     const timeoutMs = Math.max(10, hub.store.getSettings().defaultTimeoutSec) * 1000;
     const lastAuditContent = lastAuditMsg?.content || run.finalOutput || '';
+    const maxFixRounds = Math.max(
+      1,
+      run.finalFixMaxRounds || hub.store.getSettings().defaultMaxFinalFixRounds || 2
+    );
 
     run.currentStepId = 'auditor-fix';
     run.status = 'running';
     run.error = undefined;
     syncAndSaveRun(hub, run);
 
-    const completion = runAuditorFinalFixStep(
-      hub,
-      run,
-      auditorAgent,
-      lastAuditContent,
-      options.note,
-      abortController,
-      timeoutMs,
-      undefined
-    )
+    const completion = (async () => {
+      await hub.acquireWorkspaceSlot(run.id, run.workspaceDir, abortController.signal);
+      const baselineSnapshot = await captureWorkspaceSnapshot(run.workspaceDir);
+      return await runFinalizationLoop({
+        hub,
+        run,
+        pipeline,
+        auditorAgent,
+        initialAuditReport: lastAuditContent,
+        userNote: options.note,
+        baselineSnapshot,
+        maxFixRounds,
+        abortController,
+        timeoutMs,
+        timeoutOverrideMs: undefined,
+      });
+    })()
       .catch((err) => {
         const message = err instanceof Error ? err.message : String(err);
         const latest = hub.store.getRun(run.id);
@@ -1694,7 +2224,20 @@ export function formatRunAsMarkdown(hub: Hub, run: RunRecord): string {
     lines.push('');
   }
 
-  if (run.delivery?.changedFiles?.length) {
+  if (run.delivery?.fileChanges) {
+    const fc = run.delivery.fileChanges;
+    lines.push('## 文件变更清单');
+    if (fc.added.length) lines.push('### 本次新增', ...fc.added.map((f) => `- \`+ ${f}\``));
+    if (fc.modified.length) lines.push('### 本次修改', ...fc.modified.map((f) => `- \`M ${f}\``));
+    if (fc.deleted.length) lines.push('### 本次删除', ...fc.deleted.map((f) => `- \`- ${f}\``));
+    if (fc.preExisting.length) {
+      lines.push('### 任务执行前已有变更（未在本任务中改动）', ...fc.preExisting.map((f) => `- \`${f}\``));
+    }
+    if (!fc.added.length && !fc.modified.length && !fc.deleted.length) {
+      lines.push('- 本次任务未检测到文件变更');
+    }
+    lines.push('');
+  } else if (run.delivery?.changedFiles?.length) {
     lines.push('## 变更文件清单', ...run.delivery.changedFiles.map((f) => `- \`${f}\``), '');
   }
 
@@ -1707,6 +2250,18 @@ export function formatRunAsMarkdown(hub: Hub, run: RunRecord): string {
       '```',
       ''
     );
+  } else {
+    lines.push('## 自动化测试状态', '- 未执行自动化测试（未配置测试命令）', '');
+  }
+
+  if (run.delivery?.finalizationHistory?.length) {
+    lines.push('## 自动收尾接管记录');
+    for (const fh of run.delivery.finalizationHistory) {
+      lines.push(
+        `- **收尾第 ${fh.fixRound}/${fh.maxFixRounds} 轮**：修复成员 ${fh.fixerAgentName} → 独立复审 ${fh.reviewerAgentName}（结论：${fh.reviewVerdict || '未识别'}，门禁：${fh.gatePassed ? '通过' : `未通过：${fh.gateReason || ''}`}）`
+      );
+    }
+    lines.push('');
   }
 
   lines.push('## 协作记录与修改历史');

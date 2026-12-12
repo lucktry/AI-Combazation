@@ -1,8 +1,10 @@
 import crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
+import path from 'node:path';
 import type { WebSocket } from 'ws';
 import { ClipboardWatcher, hashText } from './clipboard';
 import { detectAllClients } from './detector';
+import { evaluateAgentReadOnlyCapability } from './diagnostics';
 import { Store } from './store';
 import type {
   AdapterType,
@@ -49,6 +51,11 @@ export class Hub extends EventEmitter {
   private agentLastErrors: Map<string, { at: string; message: string }> = new Map();
   private activeAgentRuns: Map<string, { runId: string; taskTitle: string; startedAt: string }> =
     new Map();
+  private workspaceLocks: Map<
+    string,
+    { activeRunId: string; waiters: Array<{ runId: string; resolve: () => void; reject: (err: Error) => void }> }
+  > = new Map();
+  private runWorkspaceKeys: Map<string, string> = new Map();
   private latestClipboardCandidate: {
     taskId: string;
     agentId: string;
@@ -515,6 +522,8 @@ export class Hub extends EventEmitter {
         detail = `最近连接/执行异常：${lastErr.message.slice(0, 120)}`;
       }
 
+      const roCap = evaluateAgentReadOnlyCapability(agent);
+
       return {
         agentId: agent.id,
         online,
@@ -534,6 +543,8 @@ export class Hub extends EventEmitter {
         activeRunId: activeRun?.runId,
         activeTaskTitle: activeRun?.taskTitle,
         lastError: lastErr?.message,
+        readOnlyCapability: roCap.capability,
+        readOnlyLabel: roCap.label,
       };
     });
   }
@@ -667,8 +678,81 @@ export class Hub extends EventEmitter {
     return this.runControls.get(runId);
   }
 
+  async acquireWorkspaceSlot(
+    runId: string,
+    workspaceDir: string | undefined,
+    signal: AbortSignal
+  ): Promise<void> {
+    if (!workspaceDir || !workspaceDir.trim()) return;
+    const key = path.resolve(workspaceDir.trim()).toLowerCase();
+    const existing = this.workspaceLocks.get(key);
+    if (!existing) {
+      this.workspaceLocks.set(key, { activeRunId: runId, waiters: [] });
+      this.runWorkspaceKeys.set(runId, key);
+      return;
+    }
+    if (existing.activeRunId === runId) {
+      return;
+    }
+    if (signal.aborted) {
+      throw new Error('Run aborted');
+    }
+    await new Promise<void>((resolve, reject) => {
+      const waiter = {
+        runId,
+        resolve: () => {
+          signal.removeEventListener('abort', onAbort);
+          resolve();
+        },
+        reject: (err: Error) => {
+          signal.removeEventListener('abort', onAbort);
+          reject(err);
+        },
+      };
+      const onAbort = () => {
+        const idx = existing.waiters.indexOf(waiter);
+        if (idx >= 0) existing.waiters.splice(idx, 1);
+        reject(new Error('Run aborted'));
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+      existing.waiters.push(waiter);
+    });
+    this.runWorkspaceKeys.set(runId, key);
+  }
+
+  releaseWorkspaceSlot(runId: string): void {
+    const key = this.runWorkspaceKeys.get(runId);
+    if (!key) return;
+    this.runWorkspaceKeys.delete(runId);
+    const lock = this.workspaceLocks.get(key);
+    if (!lock) return;
+    if (lock.activeRunId !== runId) {
+      const idx = lock.waiters.findIndex((w) => w.runId === runId);
+      if (idx >= 0) lock.waiters.splice(idx, 1);
+      return;
+    }
+    const next = lock.waiters.shift();
+    if (next) {
+      lock.activeRunId = next.runId;
+      next.resolve();
+    } else {
+      this.workspaceLocks.delete(key);
+    }
+  }
+
   cleanupRunControl(runId: string): void {
     this.runControls.delete(runId);
+    this.releaseWorkspaceSlot(runId);
+    let releasedAgent = false;
+    for (const [agentId, active] of Array.from(this.activeAgentRuns.entries())) {
+      if (active.runId === runId) {
+        this.activeAgentRuns.delete(agentId);
+        releasedAgent = true;
+      }
+    }
+    if (releasedAgent) {
+      this.emit('agents:status', this.getAgentStatuses());
+    }
   }
 
   pauseRun(runId: string): boolean {

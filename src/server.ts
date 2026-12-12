@@ -24,6 +24,7 @@ import {
   sendDirectMessage,
   startPipelineRun,
   takeoverRun,
+  ValidationError,
 } from './orchestrator';
 import type {
   AgentConfig,
@@ -293,6 +294,7 @@ export async function startServer(
   const onAgentsStatus = (statuses: unknown) => broadcastUi('agents:status', statuses);
   const onClientsDetected = (clients: unknown) => broadcastUi('clients:detected', clients);
   const onClipboardCaptured = (data: unknown) => broadcastUi('clipboard:captured', data);
+  const onRunAttention = (data: unknown) => broadcastUi('run:attention', data);
 
   hub.on('run:updated', onRunUpdated);
   hub.on('run:log', onRunLog);
@@ -303,6 +305,7 @@ export async function startServer(
   hub.on('agents:status', onAgentsStatus);
   hub.on('clients:detected', onClientsDetected);
   hub.on('clipboard:captured', onClipboardCaptured);
+  hub.on('run:attention', onRunAttention);
 
   const buildStateSnapshot = (reqHost?: string) => {
     const actualAddress = httpServer.address();
@@ -926,6 +929,8 @@ export async function startServer(
           sourceRunId?: string;
           autoCreateWorkspace?: boolean;
           finalFixByAuditor?: boolean;
+          maxFinalFixRoundsOverride?: number;
+          finalReviewerAgentId?: string;
         }>(req);
 
         if (!body.pipelineId || !body.input?.trim()) {
@@ -961,6 +966,8 @@ export async function startServer(
           customTitle: body.customTitle,
           sourceRunId: body.sourceRunId,
           finalFixByAuditor: body.finalFixByAuditor,
+          maxFinalFixRoundsOverride: body.maxFinalFixRoundsOverride,
+          finalReviewerAgentId: body.finalReviewerAgentId,
         });
 
         return sendJson(res, 201, { run });
@@ -1016,6 +1023,7 @@ export async function startServer(
         const exists = Boolean(dir && fs.existsSync(dir));
         let files: Array<{ path: string; size: number; isDir: boolean }> = [];
         let changedFiles: string[] = run.delivery?.changedFiles || [];
+        let fileChanges = run.delivery?.fileChanges || run.fileChanges || null;
         let gitDiff =
           [...(run.roundSnapshots || [])].reverse().find((s) => s.gitDiff)?.gitDiff || '';
         let previewEntry: string | undefined;
@@ -1030,8 +1038,13 @@ export async function startServer(
               includeGitDiff: true,
               signal: ac.signal,
             });
-            if (liveEv.changedFiles.length > 0) changedFiles = liveEv.changedFiles;
-            if (liveEv.gitDiff) gitDiff = liveEv.gitDiff;
+            if (changedFiles.length === 0 && liveEv.changedFiles.length > 0) {
+              changedFiles = liveEv.changedFiles;
+            }
+            if (!fileChanges && liveEv.fileChanges) {
+              fileChanges = liveEv.fileChanges;
+            }
+            if (!gitDiff && liveEv.gitDiff) gitDiff = liveEv.gitDiff;
           } catch {
             // Keep snapshot fallback
           }
@@ -1042,6 +1055,7 @@ export async function startServer(
           exists,
           files,
           changedFiles,
+          fileChanges,
           gitDiff,
           previewEntry: previewEntry || null,
           previewUrl: previewEntry
@@ -1251,7 +1265,8 @@ export async function startServer(
       sendJson(res, 404, { error: `Not found: ${method} ${pathname}` });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      sendJson(res, 500, { error: msg });
+      const statusCode = err instanceof ValidationError ? err.statusCode : 500;
+      sendJson(res, statusCode, { error: msg });
     }
   });
 
@@ -1297,6 +1312,7 @@ export async function startServer(
       hub.off('agents:status', onAgentsStatus);
       hub.off('clients:detected', onClientsDetected);
       hub.off('clipboard:captured', onClipboardCaptured);
+      hub.off('run:attention', onRunAttention);
       for (const ws of uiClients) ws.close();
       await new Promise<void>((resolve) => {
         httpServer.close(() => resolve());

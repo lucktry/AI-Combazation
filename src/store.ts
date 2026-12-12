@@ -295,6 +295,8 @@ export function createDefaultSettings(): AppSettings {
     leftSidebarCollapsed: false,
     lastCollabMode: 'auto_dev_audit',
     autoFinalFixByAuditor: true,
+    defaultMaxFinalFixRounds: 2,
+    defaultFinalReviewerId: '',
   };
 }
 

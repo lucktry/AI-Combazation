@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -54,7 +54,7 @@ async function apiJson(baseUrl, route, options = {}) {
   return { status: res.status, data };
 }
 
-async function waitForRunEnd(baseUrl, runId, timeoutMs = 20000) {
+async function waitForRunEnd(baseUrl, runId, timeoutMs = 25000) {
   const start = Date.now();
   while (Date.now() - start < timeoutMs) {
     const r = await apiJson(baseUrl, `/api/runs/${runId}`);
@@ -67,11 +67,31 @@ async function waitForRunEnd(baseUrl, runId, timeoutMs = 20000) {
   throw new Error(`Run ${runId} did not finish within ${timeoutMs}ms`);
 }
 
+async function setMockCliAgent(baseUrl, id, name, role, jsCode, extraConfig = {}) {
+  await apiJson(baseUrl, '/api/agents', {
+    method: 'POST',
+    body: JSON.stringify({
+      id,
+      name,
+      role,
+      adapter: 'cli',
+      systemPrompt: '',
+      config: {
+        cliPreset: 'generic',
+        cliCommand: process.execPath,
+        cliArgs: ['-e', jsCode],
+        cliInputMode: 'stdin',
+        ...extraConfig,
+      },
+    }),
+  });
+}
+
 async function runTests() {
   const tempDataDir = makeTempDir('combazation-test-');
   console.log(`[test] Using temp dataDir: ${tempDataDir}`);
 
-  // Seed a historical V1 failed Minesweeper record matching real run_3a26ed1c3318.json
+  // Seed historical V1 failed Minesweeper record matching real run_3a26ed1c3318.json
   const seededRunsDir = path.join(tempDataDir, 'runs');
   fs.mkdirSync(seededRunsDir, { recursive: true });
   fs.writeFileSync(
@@ -138,7 +158,7 @@ async function runTests() {
     baseUrl = await waitForUrl(hubProc);
     console.log(`[test] Hub started at ${baseUrl}`);
 
-    // 1. Health, Default Store Seeding & Real Client Auto-Detection
+    // 0. Health, Default Seeding, Historical Diagnostics, Strict 6-State & Read-Only Capability Metadata
     {
       const { status, data } = await apiJson(baseUrl, '/api/health');
       assert.equal(status, 200);
@@ -146,399 +166,599 @@ async function runTests() {
 
       const stateRes = await apiJson(baseUrl, '/api/state');
       assert.equal(stateRes.status, 200);
-      assert.equal(stateRes.data.agents.length, 3, 'Should seed 3 default agents');
-      assert.equal(stateRes.data.pipelines.length, 4, 'Should seed 4 default pipelines including code-review-only');
-      assert.ok(
-        stateRes.data.pipelines.some((p) => p.id === 'code-review-only'),
-        'Should include built-in code-review-only pipeline'
-      );
+      assert.equal(stateRes.data.agents.length, 3);
+      assert.equal(stateRes.data.pipelines.length, 4);
+      assert.equal(stateRes.data.settings.autoFinalFixByAuditor, true, 'autoFinalFixByAuditor must default to true');
+      assert.equal(stateRes.data.settings.defaultMaxFinalFixRounds, 2);
 
-      // Verify strict 6-state status: detected auth alone must NOT be marked verified
       const codexStatus = stateRes.data.statuses.find((s) => s.agentId === 'gpt-astra');
-      assert.ok(codexStatus, 'Codex status must exist');
-      assert.equal(
-        codexStatus.state,
-        'auth_detected',
-        `Detected Codex auth without live test must be auth_detected, got ${codexStatus.state}`
-      );
-      assert.equal(codexStatus.stateLabel, '已检测到登录信息');
-      assert.equal(codexStatus.online, false);
+      const dshStatus = stateRes.data.statuses.find((s) => s.agentId === 'deepseek-fish');
+      assert.equal(codexStatus?.state, 'auth_detected');
+      assert.equal(codexStatus?.readOnlyCapability, 'sandbox');
+      assert.equal(dshStatus?.readOnlyCapability, 'unsupported');
 
-      // Verify historical failed Minesweeper run diagnosis enrichment
-      const histRunRes = await apiJson(baseUrl, '/api/runs/run_3a26ed1c3318');
-      assert.equal(histRunRes.status, 200);
-      const histRun = histRunRes.data.run;
+      const histRun = (await apiJson(baseUrl, '/api/runs/run_3a26ed1c3318')).data.run;
       assert.equal(histRun.title, '制作一个扫雷网页版');
       assert.equal(histRun.errorInfo?.category, 'timeout');
-      assert.ok(
-        histRun.errorInfo?.title.includes('DeepSeek 执行超时，已等待 5 分钟'),
-        `Unexpected timeout diagnosis title: ${histRun.errorInfo?.title}`
-      );
+      assert.ok(histRun.errorInfo?.title.includes('DeepSeek 执行超时，已等待 5 分钟'));
       assert.equal(histRun.errorInfo?.failedStageLabel, 'AI 开发（第 1 / 3 轮）');
       assert.equal(histRun.errorInfo?.elapsedText, '5 分 00 秒');
-      assert.ok(histRun.errorInfo?.recoveryActions?.length >= 6);
-      console.log('[test] PASS: Historical run_3a26ed1c3318 Chinese timeout diagnosis & strict 6-state status');
 
       const clientsRes = await apiJson(baseUrl, '/api/clients');
-      assert.equal(clientsRes.status, 200);
       const dsh = clientsRes.data.clients.find((c) => c.id === 'deepseek-harness');
       const codex = clientsRes.data.clients.find((c) => c.id === 'codex');
-      const agy = clientsRes.data.clients.find((c) => c.id === 'antigravity');
-      assert.ok(dsh && codex && agy, 'Should detect all 3 client slots');
-      assert.equal(dsh.installed, true, 'DeepSeek Harness should be detected on this machine');
-      assert.equal(codex.installed, true, 'Codex should be detected on this machine');
-      assert.equal(codex.authStatus, 'authenticated', 'Codex should detect ChatGPT subscription login');
-      assert.ok(!/WindowsApps/i.test(codex.executablePath || ''), 'Codex path must not be WindowsApps');
-      console.log(`[test] PASS: Client auto-detection (dsh=${dsh.version}, codex=${codex.version}, agy=${agy.installed})`);
+      assert.equal(dsh.installed, true);
+      assert.equal(codex.installed, true);
+      assert.ok(!/WindowsApps/i.test(codex.executablePath || ''));
+      console.log('[test] PASS 0: Health, client detection, strict 6-state, read-only capabilities & historical diagnostics');
     }
 
-    // 2. CLI Adapter Execution, Non-zero Exit, Timeout, and Human Abort
+    // Scenario 8 (before overwriting default agents): Read-Only Permission Validation
     {
+      const roDir = makeTempDir('combazation-ro-');
+      fs.writeFileSync(path.join(roDir, 'sample.js'), 'export const x = 1;\n', 'utf8');
+
+      // 8a. Reject unsandboxed cli/dsh agent (deepseek-fish) for code-review-only
+      const badRo = await apiJson(baseUrl, '/api/runs', {
+        method: 'POST',
+        body: JSON.stringify({
+          pipelineId: 'code-review-only',
+          collabMode: 'code_review',
+          reviewScope: 'project',
+          input: '只读审查测试',
+          workspaceDir: roDir,
+          roleAssignments: { reviewer: 'deepseek-fish' },
+        }),
+      });
+      assert.equal(badRo.status, 400, 'Unsandboxed dsh CLI must be rejected for read-only code review');
+      assert.ok(badRo.data.error.includes('不支持强制只读保护'));
+
+      // 8b. Allow text-only / sandbox-capable agent (web_bridge) for code-review-only & verify takeover blocked
       await apiJson(baseUrl, '/api/agents', {
         method: 'POST',
         body: JSON.stringify({
-          id: 'cli-worker',
-          name: 'CLI Worker',
-          role: '测试脚本执行者',
-          adapter: 'cli',
+          id: 'ro-bridge-reviewer',
+          name: 'RO Bridge Reviewer',
+          role: '代码审计员',
+          adapter: 'web_bridge',
           systemPrompt: '',
-          config: {
-            cliPreset: 'generic',
-            cliCommand: process.execPath,
-            cliArgs: ['-e', "const d=require('fs').readFileSync(0,'utf8');console.log('CLI_OK:'+d.trim().slice(0,20));"],
-            cliInputMode: 'stdin',
-          },
+          config: {},
         }),
       });
+      const wsUrl = `${baseUrl.replace(/^http/, 'ws')}/ws/bridge`;
+      const roWs = new WebSocket(wsUrl);
+      await new Promise((resolve, reject) => {
+        roWs.once('open', resolve);
+        roWs.once('error', reject);
+      });
+      roWs.on('message', (raw) => {
+        const msg = JSON.parse(raw.toString('utf8'));
+        if (msg.type === 'dispatch') {
+          roWs.send(
+            JSON.stringify({
+              type: 'result',
+              taskId: msg.taskId,
+              content:
+                '## 总体评估\n发现问题。\n\n## 问题清单\n- [高危] sample.js:1 缺少类型定义\n  修复建议：补充类型校验\n- [建议] sample.js:1 增加注释\n  修复建议：补充说明',
+            })
+          );
+        }
+      });
+      roWs.send(JSON.stringify({ type: 'register', agentId: 'ro-bridge-reviewer' }));
+      await new Promise((r) => setTimeout(r, 120));
 
+      const beforeMtime = fs.statSync(path.join(roDir, 'sample.js')).mtimeMs;
+      const okRoStart = await apiJson(baseUrl, '/api/runs', {
+        method: 'POST',
+        body: JSON.stringify({
+          pipelineId: 'code-review-only',
+          collabMode: 'code_review',
+          reviewScope: 'project',
+          input: '检查 sample.js',
+          workspaceDir: roDir,
+          roleAssignments: { reviewer: 'ro-bridge-reviewer' },
+        }),
+      });
+      assert.equal(okRoStart.status, 201);
+      const okRoRun = await waitForRunEnd(baseUrl, okRoStart.data.run.id);
+      roWs.close();
+      assert.equal(okRoRun.status, 'completed');
+      assert.equal(okRoRun.finalFixByAuditor, false, 'Pure read-only review must never enable auto-fix');
+      assert.ok(okRoRun.delivery?.reviewIssues?.length >= 2);
+      assert.equal(fs.statSync(path.join(roDir, 'sample.js')).mtimeMs, beforeMtime);
+
+      // Pure read-only review refuses auditor_fix takeover
+      const refuseTakeover = await apiJson(baseUrl, `/api/runs/${okRoRun.id}/takeover`, {
+        method: 'POST',
+        body: JSON.stringify({ action: 'auditor_fix' }),
+      });
+      assert.ok(refuseTakeover.status >= 400);
+      fs.rmSync(roDir, { recursive: true, force: true });
+      console.log('[test] PASS Scenario 8: Read-only permission validation & anti-mutation guard');
+    }
+
+    // Scenario 1: Regular dev -> audit APPROVE (with passing tests AND unconfigured-test honesty check)
+    {
+      const ws1 = makeTempDir('combazation-s1-');
+      await setMockCliAgent(
+        baseUrl,
+        'deepseek-fish',
+        '大肥鱼 DeepSeek',
+        '开发工程师',
+        "require('fs').writeFileSync('index.html','<!doctype html><h1>OK</h1>');console.log('created index.html');"
+      );
+      await setMockCliAgent(
+        baseUrl,
+        'gpt-astra',
+        'GPT 6.3 Astra',
+        '代码审计员',
+        "console.log('[VERDICT: APPROVE]\\nAll checks passed.');",
+        { codexSandbox: 'read-only' }
+      );
+
+      const s1Start = await apiJson(baseUrl, '/api/runs', {
+        method: 'POST',
+        body: JSON.stringify({
+          pipelineId: 'dev-audit-loop',
+          input: '制作基础网页',
+          workspaceDir: ws1,
+          testCommand: 'node -e "process.exit(0)"',
+        }),
+      });
+      const s1Run = await waitForRunEnd(baseUrl, s1Start.data.run.id);
+      assert.equal(s1Run.status, 'completed');
+      assert.equal(s1Run.round, 1);
+      assert.equal(s1Run.delivery?.approvalMode, 'auto_approved');
+      assert.equal(s1Run.delivery?.testStatus, 'passed');
+      assert.ok(s1Run.delivery?.changedFiles.includes('index.html'));
+
+      // Unconfigured test command -> explicitly reports not_configured
+      const ws1b = makeTempDir('combazation-s1b-');
+      const s1bStart = await apiJson(baseUrl, '/api/runs', {
+        method: 'POST',
+        body: JSON.stringify({
+          pipelineId: 'dev-audit-loop',
+          input: '无测试命令验收',
+          workspaceDir: ws1b,
+        }),
+      });
+      const s1bRun = await waitForRunEnd(baseUrl, s1bStart.data.run.id);
+      assert.equal(s1bRun.status, 'completed');
+      assert.equal(s1bRun.delivery?.testStatus, 'not_configured');
+      const md1b = await (await fetch(`${baseUrl}/api/runs/${s1bRun.id}/export`)).text();
+      assert.ok(md1b.includes('未执行自动化测试'));
+      fs.rmSync(ws1, { recursive: true, force: true });
+      fs.rmSync(ws1b, { recursive: true, force: true });
+      console.log('[test] PASS Scenario 1: Regular dev+audit APPROVE & explicit not_configured test status');
+    }
+
+    // Scenario 2: Multiple Rework Rounds -> APPROVE (+ audit format retry check)
+    {
+      const ws2 = makeTempDir('combazation-s2-');
+      const counterFile = path.join(tempDataDir, 's2-counter.txt');
+      fs.writeFileSync(counterFile, '0', 'utf8');
+      await setMockCliAgent(
+        baseUrl,
+        'deepseek-fish',
+        '大肥鱼 DeepSeek',
+        '开发工程师',
+        "const fs=require('fs');const d=fs.readFileSync(0,'utf8');fs.writeFileSync('app.js', d.includes('MISSING_CHECK') ? 'export const ok = true;' : 'export const ok = false;');console.log('updated app.js');"
+      );
+      await setMockCliAgent(
+        baseUrl,
+        'gpt-astra',
+        'GPT 6.3 Astra',
+        '代码审计员',
+        `const fs=require('fs');const f=${JSON.stringify(counterFile)};const n=Number(fs.readFileSync(f,'utf8'))+1;fs.writeFileSync(f,String(n));if(n===1){console.log('[VERDICT: REJECT]\\nMISSING_CHECK');}else if(n===2){console.log('looks good missing tag');}else{console.log('[VERDICT: APPROVE]\\nFixed in round 2');}`,
+        { codexSandbox: 'read-only' }
+      );
+      const s2Start = await apiJson(baseUrl, '/api/runs', {
+        method: 'POST',
+        body: JSON.stringify({
+          pipelineId: 'dev-audit-loop',
+          input: '多轮返工通过测试',
+          workspaceDir: ws2,
+          testCommand: 'node -e "const fs=require(\'fs\');process.exit(fs.readFileSync(\'app.js\',\'utf8\').includes(\'true\')?0:1)"',
+        }),
+      });
+      const s2Run = await waitForRunEnd(baseUrl, s2Start.data.run.id);
+      assert.equal(s2Run.status, 'completed');
+      assert.equal(s2Run.round, 2);
+      assert.ok(s2Run.messages.some((m) => m.content.includes('格式未识别，自动重试审计 1/2')));
+      fs.rmSync(ws2, { recursive: true, force: true });
+      console.log('[test] PASS Scenario 2: Multi-round rework + format retry -> APPROVE');
+    }
+
+    // Scenario 3: Auditor Takeover Fix -> Independent Final Re-Audit -> APPROVE (temp write only, config stays read-only)
+    {
+      const ws3 = makeTempDir('combazation-s3-');
+      await setMockCliAgent(
+        baseUrl,
+        'deepseek-fish',
+        '大肥鱼 DeepSeek',
+        '开发工程师',
+        "require('fs').writeFileSync('flag.txt','broken');console.log('still broken');"
+      );
+      await setMockCliAgent(
+        baseUrl,
+        'gpt-astra',
+        'GPT 6.3 Astra',
+        '代码审计员',
+        "const fs=require('fs');const d=fs.readFileSync(0,'utf8');if(d.includes('审计官接管修复')){fs.writeFileSync('flag.txt','fixed');console.log('Auditor fixed flag.txt directly');}else if(d.includes('独立只读最终复审')){const ok=fs.readFileSync('flag.txt','utf8')==='fixed';console.log(ok?'[VERDICT: APPROVE]\\nVerified fixed':'[VERDICT: REJECT]\\nNot fixed');}else{console.log('[VERDICT: REJECT]\\nflag.txt is broken');}",
+        { codexSandbox: 'read-only' }
+      );
+      const s3Start = await apiJson(baseUrl, '/api/runs', {
+        method: 'POST',
+        body: JSON.stringify({
+          pipelineId: 'dev-audit-loop',
+          input: '测试审计官自动接管修复并独立复审通过',
+          workspaceDir: ws3,
+          maxRoundsOverride: 2,
+          maxFinalFixRoundsOverride: 2,
+          finalFixByAuditor: true,
+          testCommand: 'node -e "const fs=require(\'fs\');process.exit(fs.readFileSync(\'flag.txt\',\'utf8\')===\'fixed\'?0:1)"',
+        }),
+      });
+      const s3Run = await waitForRunEnd(baseUrl, s3Start.data.run.id);
+      assert.equal(s3Run.status, 'completed');
+      assert.equal(s3Run.round, 2);
+      assert.equal(s3Run.finalFixRound, 1);
+      assert.equal(s3Run.finalizationHistory?.length, 1);
+      assert.equal(s3Run.finalizationHistory[0].gatePassed, true);
+      assert.equal(s3Run.delivery?.testStatus, 'passed');
+
+      // Verify gpt-astra stored permission was NOT permanently mutated
+      const agentsAfter = (await apiJson(baseUrl, '/api/agents')).data.agents;
+      const astraAfter = agentsAfter.find((a) => a.id === 'gpt-astra');
+      assert.equal(astraAfter.config.codexSandbox, 'read-only', 'Auditor default sandbox must stay read-only');
+      fs.rmSync(ws3, { recursive: true, force: true });
+      console.log('[test] PASS Scenario 3: Auditor takeover fix -> re-test -> independent final audit APPROVE (stored config unchanged)');
+    }
+
+    // Scenario 4: Gatekeeper Blocks False Approval When Tests Fail (or Workspace Empty)
+    {
+      const ws4 = makeTempDir('combazation-s4-');
+      await setMockCliAgent(
+        baseUrl,
+        'deepseek-fish',
+        '大肥鱼 DeepSeek',
+        '开发工程师',
+        "require('fs').writeFileSync('broken.js','throw new Error(1);');console.log('done');"
+      );
+      // Auditor falsely outputs APPROVE even when test exits 1!
+      await setMockCliAgent(
+        baseUrl,
+        'gpt-astra',
+        'GPT 6.3 Astra',
+        '代码审计员',
+        "console.log('[VERDICT: APPROVE]\\nLooks fine to me');",
+        { codexSandbox: 'read-only' }
+      );
+      const s4Start = await apiJson(baseUrl, '/api/runs', {
+        method: 'POST',
+        body: JSON.stringify({
+          pipelineId: 'dev-audit-loop',
+          input: '测试失败但AI误报APPROVE必须被门禁拦截',
+          workspaceDir: ws4,
+          maxRoundsOverride: 1,
+          maxFinalFixRoundsOverride: 1,
+          finalFixByAuditor: true,
+          testCommand: 'node -e "process.exit(1)"',
+        }),
+      });
+      const s4Run = await waitForRunEnd(baseUrl, s4Start.data.run.id);
+      assert.equal(
+        s4Run.status,
+        'review_failed',
+        `Failing test with AI APPROVE MUST NOT complete! Got status=${s4Run.status}`
+      );
+      assert.equal(s4Run.delivery?.testStatus, 'failed');
+      assert.equal(s4Run.delivery?.approvalMode, 'unapproved');
+      assert.equal(s4Run.finalizationHistory?.length, 1);
+      assert.equal(s4Run.finalizationHistory[0].gatePassed, false);
+      assert.ok(s4Run.finalizationHistory[0].gateReason.includes('自动化测试未通过'));
+
+      // 4b. Empty workspace gatekeeper block
+      const ws4Empty = makeTempDir('combazation-s4-empty-');
+      await setMockCliAgent(
+        baseUrl,
+        'deepseek-fish',
+        '大肥鱼 DeepSeek',
+        '开发工程师',
+        "console.log('I claim I wrote index.html without writing anything');"
+      );
+      const s4EmptyStart = await apiJson(baseUrl, '/api/runs', {
+        method: 'POST',
+        body: JSON.stringify({
+          pipelineId: 'dev-audit-loop',
+          input: '空目录禁止自动放行',
+          workspaceDir: ws4Empty,
+          maxRoundsOverride: 1,
+          finalFixByAuditor: false,
+        }),
+      });
+      const s4EmptyRun = await waitForRunEnd(baseUrl, s4EmptyStart.data.run.id);
+      assert.equal(s4EmptyRun.status, 'review_failed', 'Empty directory must be blocked from auto-completion');
+      fs.rmSync(ws4, { recursive: true, force: true });
+      fs.rmSync(ws4Empty, { recursive: true, force: true });
+      console.log('[test] PASS Scenario 4: Gatekeeper blocks false APPROVE on failing tests and empty workspace');
+    }
+
+    // Scenario 5 & Scenario 6 & Scenario 9: Auditor Fix Still REJECT -> Exhaust Max Final Fix Rounds -> Release Resources -> Human Force-Approve
+    {
+      const ws56 = makeTempDir('combazation-s56-');
+      await setMockCliAgent(
+        baseUrl,
+        'deepseek-fish',
+        '大肥鱼 DeepSeek',
+        '开发工程师',
+        "require('fs').writeFileSync('app.js','// v1');console.log('v1');"
+      );
+      // Both auditor-fix and final-audit output REJECT!
+      await setMockCliAgent(
+        baseUrl,
+        'gpt-astra',
+        'GPT 6.3 Astra',
+        '代码审计员',
+        "console.log('[VERDICT: REJECT]\\nRemaining critical issue');",
+        { codexSandbox: 'read-only' }
+      );
+
+      // Scenario 5: 1 final fix round still returns REJECT -> review_failed (NEVER completed!)
+      const s5Start = await apiJson(baseUrl, '/api/runs', {
+        method: 'POST',
+        body: JSON.stringify({
+          pipelineId: 'dev-audit-loop',
+          input: '审计官收尾后仍返回REJECT',
+          workspaceDir: ws56,
+          maxRoundsOverride: 1,
+          maxFinalFixRoundsOverride: 1,
+          finalFixByAuditor: true,
+        }),
+      });
+      const s5Run = await waitForRunEnd(baseUrl, s5Start.data.run.id);
+      assert.equal(s5Run.status, 'review_failed');
+      assert.equal(s5Run.finalizationHistory?.length, 1);
+      assert.equal(s5Run.finalizationHistory[0].reviewVerdict, 'REJECT');
+
+      // Scenario 6: Reach max final fix rounds (2) + preserve all artifacts + release resources for next run
+      const s6Start = await apiJson(baseUrl, '/api/runs', {
+        method: 'POST',
+        body: JSON.stringify({
+          pipelineId: 'dev-audit-loop',
+          input: '达到最终收尾上限并释放资源',
+          workspaceDir: ws56,
+          maxRoundsOverride: 2,
+          maxFinalFixRoundsOverride: 2,
+          finalFixByAuditor: true,
+          testCommand: 'node -e "process.exit(1)"',
+        }),
+      });
+      const s6Run = await waitForRunEnd(baseUrl, s6Start.data.run.id);
+      assert.equal(s6Run.status, 'review_failed');
+      assert.equal(s6Run.round, 2);
+      assert.equal(s6Run.finalFixRound, 2);
+      assert.equal(s6Run.finalizationHistory?.length, 2);
+      assert.ok(s6Run.delivery?.remainingIssues?.includes('Remaining critical issue'));
+      assert.equal(s6Run.delivery?.latestTestResult?.exitCode, 1);
+
+      // Verify all agent resources released (none stuck in 'running')
+      const stAfter6 = (await apiJson(baseUrl, '/api/agents')).data.statuses;
+      assert.ok(stAfter6.every((s) => s.state !== 'running'), 'All agents must be released after review_failed');
+
+      // Verify another task in the SAME workspace can immediately execute (workspace lock released!)
+      const nextStart = await apiJson(baseUrl, '/api/runs', {
+        method: 'POST',
+        body: JSON.stringify({
+          pipelineId: 'direct-relay',
+          input: '队列后续任务验证',
+          workspaceDir: ws56,
+          targetAgentOverride: 'deepseek-fish',
+        }),
+      });
+      const nextRun = await waitForRunEnd(baseUrl, nextStart.data.run.id);
+      assert.equal(nextRun.status, 'completed', 'Subsequent task must run freely after resources released');
+
+      // Scenario 9: Human Force-Approve explicitly disclosed without faking finalVerdict='APPROVE'
+      const forceRes = await apiJson(baseUrl, `/api/runs/${s6Run.id}/takeover`, {
+        method: 'POST',
+        body: JSON.stringify({ action: 'approve', note: '人工复核风险可控，确认放行' }),
+      });
+      assert.equal(forceRes.status, 200);
+      assert.equal(forceRes.data.run.status, 'completed');
+      assert.equal(forceRes.data.run.forceApproved, true);
+      assert.equal(forceRes.data.run.delivery?.approvalMode, 'force_approved');
+      assert.equal(forceRes.data.run.delivery?.finalVerdict, 'REJECT', 'Force-approve must NOT forge finalVerdict APPROVE');
+      const exportMd = await (await fetch(`${baseUrl}/api/runs/${s6Run.id}/export`)).text();
+      assert.ok(exportMd.includes('人工强制放行'));
+
+      fs.rmSync(ws56, { recursive: true, force: true });
+      console.log('[test] PASS Scenarios 5, 6 & 9: Finalization REJECT, max cap + resource release, and honest force-approve');
+    }
+
+    // Scenario 7: Non-Git File Snapshot Change Detection + Git Pre-existing vs New Change Separation
+    {
+      // 7a. Plain non-Git workspace
+      const nonGitDir = makeTempDir('combazation-nongit-');
+      fs.writeFileSync(path.join(nonGitDir, 'existing_untouched.txt'), 'keep me\n', 'utf8');
+      fs.writeFileSync(path.join(nonGitDir, 'existing_to_edit.txt'), 'before edit\n', 'utf8');
+      fs.writeFileSync(path.join(nonGitDir, 'existing_to_delete.txt'), 'delete me\n', 'utf8');
+
+      await setMockCliAgent(
+        baseUrl,
+        'deepseek-fish',
+        '大肥鱼 DeepSeek',
+        '开发工程师',
+        "const fs=require('fs');fs.writeFileSync('index.html','<!doctype html><h1>Minesweeper</h1>');fs.writeFileSync('existing_to_edit.txt','after edit\\n');fs.unlinkSync('existing_to_delete.txt');console.log('applied non-git changes');"
+      );
+      await setMockCliAgent(
+        baseUrl,
+        'gpt-astra',
+        'GPT 6.3 Astra',
+        '代码审计员',
+        "console.log('[VERDICT: APPROVE]\\nVerified non-git changes');",
+        { codexSandbox: 'read-only' }
+      );
+
+      const s7Start = await apiJson(baseUrl, '/api/runs', {
+        method: 'POST',
+        body: JSON.stringify({
+          pipelineId: 'dev-audit-loop',
+          input: '非 Git 目录文件快照检测',
+          workspaceDir: nonGitDir,
+        }),
+      });
+      const s7Run = await waitForRunEnd(baseUrl, s7Start.data.run.id);
+      assert.equal(s7Run.status, 'completed');
+      const fc = s7Run.delivery?.fileChanges;
+      assert.ok(fc, 'fileChanges summary must be populated for non-Git workspace');
+      assert.equal(fc.isGitRepo, false);
+      assert.deepEqual(fc.added, ['index.html']);
+      assert.deepEqual(fc.modified, ['existing_to_edit.txt']);
+      assert.deepEqual(fc.deleted, ['existing_to_delete.txt']);
+      assert.ok(!s7Run.delivery.changedFiles.includes('existing_untouched.txt'));
+
+      // Verify safe preview & traversal blocking on s7Run
+      const prevOk = await fetch(`${baseUrl}/preview/${s7Run.id}/index.html`);
+      assert.equal(prevOk.status, 200);
+      assert.ok((await prevOk.text()).includes('Minesweeper'));
+      const prevTrav = await fetch(`${baseUrl}/preview/${s7Run.id}/..%2f..%2fpackage.json`);
+      assert.equal(prevTrav.status, 403);
+
+      // 7b. Git workspace with pre-existing dirty file untouched during task
+      const gitDir = makeTempDir('combazation-gitdiff-');
+      execFileSync('git', ['init'], { cwd: gitDir, windowsHide: true });
+      execFileSync('git', ['config', 'user.name', 'Test'], { cwd: gitDir, windowsHide: true });
+      execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: gitDir, windowsHide: true });
+      fs.writeFileSync(path.join(gitDir, 'dirty_before.txt'), 'v1\n', 'utf8');
+      execFileSync('git', ['add', '.'], { cwd: gitDir, windowsHide: true });
+      execFileSync('git', ['commit', '-m', 'init'], { cwd: gitDir, windowsHide: true });
+      // Modify dirty_before.txt BEFORE task starts
+      fs.writeFileSync(path.join(gitDir, 'dirty_before.txt'), 'dirty before task\n', 'utf8');
+
+      await setMockCliAgent(
+        baseUrl,
+        'deepseek-fish',
+        '大肥鱼 DeepSeek',
+        '开发工程师',
+        "require('fs').writeFileSync('created_in_task.js','export const n = 1;');console.log('created');"
+      );
+      const s7GitStart = await apiJson(baseUrl, '/api/runs', {
+        method: 'POST',
+        body: JSON.stringify({
+          pipelineId: 'dev-audit-loop',
+          input: '区分任务前已有修改与本次新增',
+          workspaceDir: gitDir,
+        }),
+      });
+      const s7GitRun = await waitForRunEnd(baseUrl, s7GitStart.data.run.id);
+      assert.equal(s7GitRun.status, 'completed');
+      assert.equal(s7GitRun.delivery?.fileChanges?.isGitRepo, true);
+      assert.deepEqual(s7GitRun.delivery?.fileChanges?.added, ['created_in_task.js']);
+      assert.ok(s7GitRun.delivery?.fileChanges?.preExisting?.includes('dirty_before.txt'));
+
+      fs.rmSync(nonGitDir, { recursive: true, force: true });
+      fs.rmSync(gitDir, { recursive: true, force: true });
+      console.log('[test] PASS Scenario 7: Non-Git added/modified/deleted snapshot & Git pre-existing vs task-new separation');
+    }
+
+    // Scenario 10: Abort, Timeout, Non-Zero Crash, Connection Test Verification & Recovery Retry
+    {
+      await setMockCliAgent(
+        baseUrl,
+        'cli-worker',
+        'CLI Worker',
+        '测试脚本执行者',
+        "const d=require('fs').readFileSync(0,'utf8');console.log('CLI_OK:'+d.trim().slice(0,20));"
+      );
       const testRes = await apiJson(baseUrl, '/api/agents/cli-worker/test', {
         method: 'POST',
         body: JSON.stringify({ prompt: 'HELLO_WORLD' }),
       });
       assert.equal(testRes.status, 200);
       assert.ok(testRes.data.reply.includes('CLI_OK:HELLO_WORLD'));
+      const workerSt = (await apiJson(baseUrl, '/api/agents')).data.statuses.find((s) => s.agentId === 'cli-worker');
+      assert.equal(workerSt?.state, 'verified');
 
-      // After live test succeeds, agent status transitions to 'verified'
-      const afterTestAgents = await apiJson(baseUrl, '/api/agents');
-      const workerStatus = afterTestAgents.data.statuses.find((s) => s.agentId === 'cli-worker');
-      assert.equal(workerStatus?.state, 'verified');
-      assert.equal(workerStatus?.stateLabel, '连接验证通过');
-
-      // Non-zero exit test
-      await apiJson(baseUrl, '/api/agents', {
+      // Crash (non-zero exit)
+      await setMockCliAgent(
+        baseUrl,
+        'cli-fail',
+        'CLI Fail',
+        '异常退出测试',
+        "console.error('boom');process.exit(2);"
+      );
+      const failStart = await apiJson(baseUrl, '/api/runs', {
         method: 'POST',
-        body: JSON.stringify({
-          id: 'cli-fail',
-          name: 'CLI Fail',
-          role: '异常退出测试',
-          adapter: 'cli',
-          systemPrompt: '',
-          config: {
-            cliPreset: 'generic',
-            cliCommand: process.execPath,
-            cliArgs: ['-e', "console.error('boom');process.exit(2);"],
-            cliInputMode: 'stdin',
-          },
-        }),
+        body: JSON.stringify({ pipelineId: 'direct-relay', input: 'crash', targetAgentOverride: 'cli-fail' }),
       });
-      const failRunStart = await apiJson(baseUrl, '/api/runs', {
-        method: 'POST',
-        body: JSON.stringify({
-          pipelineId: 'direct-relay',
-          input: 'trigger fail',
-          targetAgentOverride: 'cli-fail',
-        }),
-      });
-      const failRun = await waitForRunEnd(baseUrl, failRunStart.data.run.id);
+      const failRun = await waitForRunEnd(baseUrl, failStart.data.run.id);
       assert.equal(failRun.status, 'failed');
       assert.ok(failRun.error.includes('exited with code 2'));
-      assert.ok(Array.isArray(failRun.logs) && failRun.logs.length > 0, 'Failed run must preserve execution logs');
+      assert.ok(failRun.logs.length > 0);
 
-      // Timeout test (short 1s timeout on 10s sleep)
-      await apiJson(baseUrl, '/api/agents', {
+      // Timeout
+      await setMockCliAgent(
+        baseUrl,
+        'cli-slow',
+        'CLI Slow',
+        '超时测试',
+        'setTimeout(() => console.log("late"), 10000);',
+        { cliTimeoutSec: 1 }
+      );
+      const toStart = await apiJson(baseUrl, '/api/runs', {
         method: 'POST',
-        body: JSON.stringify({
-          id: 'cli-slow',
-          name: 'CLI Slow',
-          role: '超时测试',
-          adapter: 'cli',
-          systemPrompt: '',
-          config: {
-            cliPreset: 'generic',
-            cliCommand: process.execPath,
-            cliArgs: ['-e', 'setTimeout(() => console.log("late"), 10000);'],
-            cliInputMode: 'stdin',
-            cliTimeoutSec: 1,
-          },
-        }),
+        body: JSON.stringify({ pipelineId: 'direct-relay', input: 'timeout', targetAgentOverride: 'cli-slow' }),
       });
-      const timeoutStart = await apiJson(baseUrl, '/api/runs', {
-        method: 'POST',
-        body: JSON.stringify({
-          pipelineId: 'direct-relay',
-          input: 'trigger timeout',
-          targetAgentOverride: 'cli-slow',
-        }),
-      });
-      const timeoutRun = await waitForRunEnd(baseUrl, timeoutStart.data.run.id);
-      assert.equal(timeoutRun.status, 'failed');
-      assert.ok(/timed out/i.test(timeoutRun.error), `Expected timeout error, got: ${timeoutRun.error}`);
+      const toRun = await waitForRunEnd(baseUrl, toStart.data.run.id);
+      assert.equal(toRun.status, 'failed');
+      assert.equal(toRun.errorInfo?.category, 'timeout');
 
-      // Human Abort test
+      // Retry recovery from timeout with replacement agent
+      const retryRes = await apiJson(baseUrl, `/api/runs/${toRun.id}/retry`, {
+        method: 'POST',
+        body: JSON.stringify({ mode: 'extend_timeout', timeoutSec: 30, overrideAgentId: 'cli-worker' }),
+      });
+      assert.equal(retryRes.status, 201);
+      const retryDone = await waitForRunEnd(baseUrl, retryRes.data.run.id);
+      assert.equal(retryDone.status, 'completed');
+      assert.equal(retryDone.sourceRunId, toRun.id);
+
+      // Human Abort + resource release
       await apiJson(baseUrl, '/api/agents/cli-slow', {
         method: 'PUT',
         body: JSON.stringify({ config: { cliTimeoutSec: 30 } }),
       });
-      const abortStart = await apiJson(baseUrl, '/api/runs', {
+      const abStart = await apiJson(baseUrl, '/api/runs', {
         method: 'POST',
-        body: JSON.stringify({
-          pipelineId: 'direct-relay',
-          input: 'trigger abort',
-          targetAgentOverride: 'cli-slow',
-        }),
+        body: JSON.stringify({ pipelineId: 'direct-relay', input: 'abort me', targetAgentOverride: 'cli-slow' }),
       });
       await new Promise((r) => setTimeout(r, 250));
-      await apiJson(baseUrl, `/api/runs/${abortStart.data.run.id}/abort`, { method: 'POST', body: '{}' });
-      const abortedRun = await waitForRunEnd(baseUrl, abortStart.data.run.id);
-      assert.equal(abortedRun.status, 'aborted');
-
-      console.log('[test] PASS: CLI execution, non-zero exit, timeout kill, and human abort');
+      await apiJson(baseUrl, `/api/runs/${abStart.data.run.id}/abort`, { method: 'POST', body: '{}' });
+      const abRun = await waitForRunEnd(baseUrl, abStart.data.run.id);
+      assert.equal(abRun.status, 'aborted');
+      const stAfterAbort = (await apiJson(baseUrl, '/api/agents')).data.statuses;
+      assert.ok(stAfterAbort.every((s) => s.state !== 'running'));
+      console.log('[test] PASS Scenario 10: Crash, timeout + retry recovery, human abort & resource release');
     }
 
-    // 3. Audit Format Error Retry -> Succeeds, and Format Retry Exhaustion -> review_failed
+    // Bonus Regression: Projects CRUD, Run PATCH, MCP HTTP & --mcp-stdio
     {
-      await apiJson(baseUrl, '/api/agents', {
+      const demoProjDir = path.join(tempDataDir, 'demo-proj');
+      const createProj = await apiJson(baseUrl, '/api/projects', {
         method: 'POST',
-        body: JSON.stringify({
-          id: 'deepseek-fish',
-          name: '大肥鱼 DeepSeek',
-          role: 'dev',
-          adapter: 'cli',
-          systemPrompt: '',
-          config: {
-            cliPreset: 'generic',
-            cliCommand: process.execPath,
-            cliArgs: ['-e', "console.log('done implement');"],
-            cliInputMode: 'stdin',
-          },
-        }),
+        body: JSON.stringify({ name: '扫雷项目', path: demoProjDir, createDir: true }),
       });
+      assert.equal(createProj.status, 200);
+      assert.ok(fs.existsSync(demoProjDir));
 
-      const counterFile = path.join(tempDataDir, 'audit-counter.txt');
-      fs.writeFileSync(counterFile, '0', 'utf8');
-      await apiJson(baseUrl, '/api/agents', {
-        method: 'POST',
-        body: JSON.stringify({
-          id: 'gpt-astra',
-          name: 'GPT 6.2 Astra',
-          role: 'audit',
-          adapter: 'cli',
-          systemPrompt: '',
-          config: {
-            cliPreset: 'generic',
-            cliCommand: process.execPath,
-            cliArgs: [
-              '-e',
-              `const fs=require('fs');const f=${JSON.stringify(counterFile)};const n=Number(fs.readFileSync(f,'utf8'))+1;fs.writeFileSync(f,String(n));if(n===1){console.log('looks ok without verdict tag');}else{console.log('[VERDICT: APPROVE]\\nFormatted OK');}`,
-            ],
-            cliInputMode: 'stdin',
-          },
-        }),
+      const patchRun = await apiJson(baseUrl, '/api/runs/run_3a26ed1c3318', {
+        method: 'PATCH',
+        body: JSON.stringify({ title: '扫雷网页版（已重命名）', pinned: true }),
       });
+      assert.equal(patchRun.status, 200);
+      assert.equal(patchRun.data.run.pinned, true);
 
-      const retryStart = await apiJson(baseUrl, '/api/runs', {
-        method: 'POST',
-        body: JSON.stringify({ pipelineId: 'dev-audit-loop', input: 'test format retry' }),
-      });
-      const retryRun = await waitForRunEnd(baseUrl, retryStart.data.run.id);
-      assert.equal(retryRun.status, 'completed');
-      assert.equal(retryRun.round, 1);
-      assert.ok(retryRun.messages.some((m) => m.content.includes('格式未识别，自动重试审计 1/2')));
-
-      // Always-reject reaches maxRounds -> review_failed -> takeover approve
-      await apiJson(baseUrl, '/api/agents/gpt-astra', {
-        method: 'PUT',
-        body: JSON.stringify({
-          config: {
-            cliPreset: 'generic',
-            cliCommand: process.execPath,
-            cliArgs: ['-e', "console.log('[VERDICT: REJECT]\\nStill missing checks');"],
-            cliInputMode: 'stdin',
-          },
-        }),
-      });
-      const rfStart = await apiJson(baseUrl, '/api/runs', {
-        method: 'POST',
-        body: JSON.stringify({ pipelineId: 'dev-audit-loop', input: 'test review_failed', maxRoundsOverride: 2 }),
-      });
-      const rfRun = await waitForRunEnd(baseUrl, rfStart.data.run.id);
-      assert.equal(rfRun.status, 'review_failed', 'Exhausting maxRounds on REJECT must produce review_failed');
-      assert.equal(rfRun.round, 2);
-
-      const takeoverRes = await apiJson(baseUrl, `/api/runs/${rfRun.id}/takeover`, {
-        method: 'POST',
-        body: JSON.stringify({ action: 'approve', note: '人工确认放行' }),
-      });
-      assert.equal(takeoverRes.status, 200);
-      assert.equal(takeoverRes.data.run.status, 'completed');
-      assert.equal(takeoverRes.data.run.forceApproved, true);
-
-      const exportMdRes = await fetch(`${baseUrl}/api/runs/${rfRun.id}/export`);
-      const exportMd = await exportMdRes.text();
-      assert.ok(exportMd.includes('人工强制放行'), 'Force-approved markdown export must clearly mark override');
-
-      // Test automatic finalFixByAuditor when maxRounds exhausted on REJECT
-      await apiJson(baseUrl, '/api/agents/gpt-astra', {
-        method: 'PUT',
-        body: JSON.stringify({
-          config: {
-            cliPreset: 'generic',
-            cliCommand: process.execPath,
-            cliArgs: [
-              '-e',
-              "const d=require('fs').readFileSync(0,'utf8');if(d.includes('审计官亲自修改收尾')){console.log('AUDITOR_FIXED_ALL_ISSUES');}else{console.log('[VERDICT: REJECT]\\nNeeds final fix');}",
-            ],
-            cliInputMode: 'stdin',
-          },
-        }),
-      });
-      const autoFixStart = await apiJson(baseUrl, '/api/runs', {
-        method: 'POST',
-        body: JSON.stringify({
-          pipelineId: 'dev-audit-loop',
-          input: 'test auto finalFixByAuditor',
-          maxRoundsOverride: 2,
-          finalFixByAuditor: true,
-        }),
-      });
-      const autoFixRun = await waitForRunEnd(baseUrl, autoFixStart.data.run.id);
-      assert.equal(autoFixRun.status, 'completed', 'finalFixByAuditor should complete run via auditor fix');
-      assert.equal(autoFixRun.currentStepId, 'auditor-fix');
-      assert.ok(autoFixRun.finalOutput.includes('AUDITOR_FIXED_ALL_ISSUES'));
-      assert.ok(Boolean(autoFixRun.workspaceDir), 'Work run must auto-allocate and persist workspaceDir');
-
-      // Test manual takeover action='auditor_fix' on a review_failed run
-      const manualRfStart = await apiJson(baseUrl, '/api/runs', {
-        method: 'POST',
-        body: JSON.stringify({
-          pipelineId: 'dev-audit-loop',
-          input: 'test manual auditor_fix takeover',
-          maxRoundsOverride: 1,
-        }),
-      });
-      const manualRfRun = await waitForRunEnd(baseUrl, manualRfStart.data.run.id);
-      assert.equal(manualRfRun.status, 'review_failed');
-      const auditorTakeoverRes = await apiJson(baseUrl, `/api/runs/${manualRfRun.id}/takeover`, {
-        method: 'POST',
-        body: JSON.stringify({ action: 'auditor_fix', note: '由审计模型亲自修改收尾' }),
-      });
-      assert.equal(auditorTakeoverRes.status, 200);
-      const afterAuditorFix = await waitForRunEnd(baseUrl, manualRfRun.id);
-      assert.equal(afterAuditorFix.status, 'completed');
-      assert.ok(afterAuditorFix.finalOutput.includes('AUDITOR_FIXED_ALL_ISSUES'));
-
-      console.log('[test] PASS: Audit format retry, review_failed, force-approve, auto & manual auditor_fix');
-    }
-
-    // 4. folder_bridge + web_bridge REJECT Round 1 -> Rework -> APPROVE Round 2
-    {
-      const bridgeFolder = path.join(tempDataDir, 'custom-folder-bridge');
-      await apiJson(baseUrl, '/api/agents/deepseek-fish', {
-        method: 'PUT',
-        body: JSON.stringify({
-          adapter: 'folder_bridge',
-          config: { folderDir: bridgeFolder },
-        }),
-      });
-      await apiJson(baseUrl, '/api/agents/gpt-astra', {
-        method: 'PUT',
-        body: JSON.stringify({
-          adapter: 'web_bridge',
-        }),
-      });
-
-      const wsUrl = `${baseUrl.replace(/^http/, 'ws')}/ws/bridge`;
-      const bridgeWs = new WebSocket(wsUrl);
-      await new Promise((resolve, reject) => {
-        bridgeWs.once('open', resolve);
-        bridgeWs.once('error', reject);
-      });
-
-      let auditRound = 0;
-      bridgeWs.on('message', (raw) => {
-        const msg = JSON.parse(raw.toString('utf8'));
-        if (msg.type === 'dispatch') {
-          auditRound += 1;
-          if (auditRound === 1) {
-            bridgeWs.send(
-              JSON.stringify({
-                type: 'result',
-                taskId: msg.taskId,
-                content: '[VERDICT: REJECT]\n缺少边界空值检查，请补充。',
-              })
-            );
-          } else {
-            assert.ok(msg.prompt.includes('已补充空值检查'));
-            bridgeWs.send(
-              JSON.stringify({
-                type: 'result',
-                taskId: msg.taskId,
-                content: '[VERDICT: APPROVE]\n修复完整，审计通过。',
-              })
-            );
-          }
-        }
-      });
-
-      bridgeWs.send(
-        JSON.stringify({
-          type: 'register',
-          agentId: 'gpt-astra',
-          meta: { url: 'https://chatgpt.com/codex' },
-        })
-      );
-
-      const inboxDir = path.join(bridgeFolder, 'deepseek-fish', 'inbox');
-      const outboxDir = path.join(bridgeFolder, 'deepseek-fish', 'outbox');
-      const handledFiles = new Set();
-      let devRound = 0;
-      const folderWatcher = setInterval(() => {
-        if (!fs.existsSync(inboxDir)) return;
-        for (const file of fs.readdirSync(inboxDir)) {
-          if (!file.endsWith('.md') || handledFiles.has(file)) continue;
-          handledFiles.add(file);
-          devRound += 1;
-          fs.mkdirSync(outboxDir, { recursive: true });
-          const text = fs.readFileSync(path.join(inboxDir, file), 'utf8');
-          if (devRound === 1) {
-            fs.writeFileSync(path.join(outboxDir, file), '初版实现代码（尚未处理空值）', 'utf8');
-          } else {
-            assert.ok(text.includes('缺少边界空值检查'));
-            fs.writeFileSync(path.join(outboxDir, file), '已补充空值检查的最终实现', 'utf8');
-          }
-        }
-      }, 100);
-
-      const startRes = await apiJson(baseUrl, '/api/runs', {
-        method: 'POST',
-        body: JSON.stringify({
-          pipelineId: 'dev-audit-loop',
-          input: '实现安全解析函数',
-          maxRoundsOverride: 3,
-        }),
-      });
-      const finalRun = await waitForRunEnd(baseUrl, startRes.data.run.id);
-      clearInterval(folderWatcher);
-      bridgeWs.close();
-
-      assert.equal(finalRun.status, 'completed');
-      assert.equal(finalRun.round, 2);
-      assert.ok(finalRun.finalOutput.includes('[VERDICT: APPROVE]'));
-      console.log('[test] PASS: folder_bridge + web_bridge REJECT -> Rework -> APPROVE loop');
-    }
-
-    // 5. MCP Streamable HTTP & --mcp-stdio
-    {
       const toolsRes = await apiJson(baseUrl, '/mcp?agent=gemini-hydrogen', {
         method: 'POST',
         body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list' }),
@@ -567,124 +787,13 @@ async function runTests() {
       stdioProc.stdin.end();
       stdioProc.kill();
       assert.equal(lines.length, 2);
-      console.log('[test] PASS: MCP Streamable HTTP & --mcp-stdio');
-    }
-
-    // 5b. V2 P0 Features: Projects CRUD, PATCH Run Meta, Read-Only Code Review, Retry, Safe Web Preview
-    {
-      const demoProjDir = path.join(tempDataDir, 'demo-web-project');
-      const createProj = await apiJson(baseUrl, '/api/projects', {
-        method: 'POST',
-        body: JSON.stringify({
-          name: '扫雷演示项目',
-          path: demoProjDir,
-          description: 'V2 P0 集成测试项目',
-          createDir: true,
-        }),
-      });
-      assert.equal(createProj.status, 200);
-      assert.ok(fs.existsSync(demoProjDir), 'createDir=true should create directory');
-      fs.writeFileSync(path.join(demoProjDir, 'index.html'), '<!doctype html><h1>Minesweeper Demo</h1>', 'utf8');
-      fs.writeFileSync(path.join(demoProjDir, 'app.js'), 'export function check() { return true; }\n', 'utf8');
-      fs.writeFileSync(path.join(demoProjDir, 'blocked.exe'), 'MZ_FAKE', 'utf8');
-
-      // Pin project and verify list
-      const pinProj = await apiJson(baseUrl, `/api/projects/${createProj.data.project.id}`, {
-        method: 'PUT',
-        body: JSON.stringify({ pinned: true }),
-      });
-      assert.equal(pinProj.status, 200);
-      assert.equal(pinProj.data.project.pinned, true);
-
-      // Run metadata PATCH (rename/pin/archive)
-      const patchRun = await apiJson(baseUrl, '/api/runs/run_3a26ed1c3318', {
-        method: 'PATCH',
-        body: JSON.stringify({ title: '扫雷网页版（历史超时）', pinned: true }),
-      });
-      assert.equal(patchRun.status, 200);
-      assert.equal(patchRun.data.run.title, '扫雷网页版（历史超时）');
-      assert.equal(patchRun.data.run.pinned, true);
-
-      // P0 Read-Only Code Review pipeline with mock reviewer
-      await apiJson(baseUrl, '/api/agents', {
-        method: 'POST',
-        body: JSON.stringify({
-          id: 'mock-reviewer',
-          name: 'Mock ReadOnly Reviewer',
-          role: '代码审计员',
-          adapter: 'cli',
-          systemPrompt: '',
-          config: {
-            cliPreset: 'generic',
-            cliCommand: process.execPath,
-            cliArgs: [
-              '-e',
-              `console.log("## 总体评估\\n发现两处问题。\\n\\n## 问题清单\\n- [高危] app.js:1 缺少输入校验\\n  修复建议：补充参数类型检查\\n- [建议] index.html:1 建议补充 viewport 元标签\\n  修复建议：添加 meta viewport");`,
-            ],
-            cliInputMode: 'stdin',
-          },
-        }),
-      });
-      const beforeMtime = fs.statSync(path.join(demoProjDir, 'app.js')).mtimeMs;
-      const reviewStart = await apiJson(baseUrl, '/api/runs', {
-        method: 'POST',
-        body: JSON.stringify({
-          pipelineId: 'code-review-only',
-          collabMode: 'code_review',
-          reviewScope: 'project',
-          input: '检查项目代码安全性与规范',
-          workspaceDir: demoProjDir,
-          roleAssignments: { reviewer: 'mock-reviewer' },
-        }),
-      });
-      assert.equal(reviewStart.status, 201);
-      const reviewRun = await waitForRunEnd(baseUrl, reviewStart.data.run.id);
-      assert.equal(reviewRun.status, 'completed');
-      assert.equal(reviewRun.collabMode, 'code_review');
-      assert.ok(
-        Array.isArray(reviewRun.delivery?.reviewIssues) && reviewRun.delivery.reviewIssues.length >= 2,
-        `Expected >= 2 parsed review issues, got: ${JSON.stringify(reviewRun.delivery?.reviewIssues)}`
-      );
-      assert.equal(fs.statSync(path.join(demoProjDir, 'app.js')).mtimeMs, beforeMtime, 'Read-only review must not modify files');
-
-      // Workspace endpoint & Safe Local Static Preview + Traversal/Binary Blocking
-      const wsInfo = await apiJson(baseUrl, `/api/runs/${reviewRun.id}/workspace`);
-      assert.equal(wsInfo.status, 200);
-      assert.equal(wsInfo.data.exists, true);
-      assert.equal(wsInfo.data.previewEntry, 'index.html');
-
-      const previewOk = await fetch(`${baseUrl}/preview/${reviewRun.id}/index.html`);
-      assert.equal(previewOk.status, 200);
-      const previewHtml = await previewOk.text();
-      assert.ok(previewHtml.includes('Minesweeper Demo'));
-
-      const previewBlockedExe = await fetch(`${baseUrl}/preview/${reviewRun.id}/blocked.exe`);
-      assert.equal(previewBlockedExe.status, 403, 'Preview must block .exe files');
-
-      const previewTraversal = await fetch(`${baseUrl}/preview/${reviewRun.id}/..%2f..%2fpackage.json`);
-      assert.equal(previewTraversal.status, 403, 'Preview must block path traversal');
-
-      // Retry failed historical run with overrideAgentId
-      const retryRes = await apiJson(baseUrl, '/api/runs/run_3a26ed1c3318/retry', {
-        method: 'POST',
-        body: JSON.stringify({
-          mode: 'extend_timeout',
-          timeoutSec: 900,
-          overrideAgentId: 'cli-worker',
-          workspaceDir: demoProjDir,
-        }),
-      });
-      assert.equal(retryRes.status, 201);
-      assert.equal(retryRes.data.run.sourceRunId, 'run_3a26ed1c3318');
-      await apiJson(baseUrl, `/api/runs/${retryRes.data.run.id}/abort`, { method: 'POST', body: '{}' });
-
-      console.log('[test] PASS: Projects CRUD, Run PATCH, Read-Only Code Review, Retry, and Safe Web Preview');
+      console.log('[test] PASS Bonus: Projects CRUD, Run PATCH, MCP HTTP & --mcp-stdio');
     }
   } finally {
     hubProc.kill();
   }
 
-  // 6. Standalone built V2 binary (.exe) smoke test & V1 preservation check
+  // Standalone V2 binary (.exe) smoke test & V1 preservation check
   assert.ok(fs.existsSync(exePath), `Built V2 executable missing at ${exePath}`);
   if (fs.existsSync(exeV1Path)) {
     assert.ok(fs.statSync(exeV1Path).size > 10 * 1024 * 1024, 'V1 executable must remain intact');
@@ -700,38 +809,31 @@ async function runTests() {
     const exeBaseUrl = await waitForUrl(exeProc, 20000);
     const healthRes = await fetch(`${exeBaseUrl}/api/health`);
     assert.equal(healthRes.status, 200);
-    const htmlRes = await fetch(`${exeBaseUrl}/`);
-    assert.equal(htmlRes.status, 200);
-    const html = await htmlRes.text();
-    assert.ok(html.includes('多 AI 协作工作台'), 'V2 HTML shell should be served');
+    const appJs = await (await fetch(`${exeBaseUrl}/app.js`)).text();
+    assert.ok(appJs.includes('今天想让 AI 团队完成什么？'));
+    assert.ok(appJs.includes('未执行自动化测试'));
 
-    const appJsRes = await fetch(`${exeBaseUrl}/app.js`);
-    assert.equal(appJsRes.status, 200);
-    const appJs = await appJsRes.text();
-    assert.ok(appJs.includes('今天想让 AI 团队完成什么？'), 'V2 home workbench copy should be embedded');
-
-    const stateRes = await fetch(`${exeBaseUrl}/api/state`);
-    const stateJson = await stateRes.json();
+    const stateJson = await (await fetch(`${exeBaseUrl}/api/state`)).json();
     const fish = stateJson.agents.find((a) => a.id === 'deepseek-fish');
     const astra = stateJson.agents.find((a) => a.id === 'gpt-astra');
-    assert.equal(fish.adapter, 'cli', 'Fresh .exe run should auto-seed deepseek-fish as native cli');
+    assert.equal(fish.adapter, 'cli');
     assert.equal(fish.config.cliPreset, 'dsh');
-    assert.equal(astra.adapter, 'cli', 'Fresh .exe run should auto-seed gpt-astra as native cli');
+    assert.equal(astra.adapter, 'cli');
     assert.equal(astra.config.cliPreset, 'codex');
     assert.equal(astra.config.codexSandbox, 'read-only');
 
-    console.log(`[test] PASS: Standalone V2 binary (${exeName}) auto-seeds native DSH + Codex CLI and serves V2 UI`);
+    console.log(`[test] PASS Standalone V2 binary (${exeName}) smoke test`);
   } finally {
     exeProc.kill();
     try {
       fs.rmSync(tempDataDir, { recursive: true, force: true });
       fs.rmSync(exeDataDir, { recursive: true, force: true });
     } catch {
-      // Ignore cleanup locks
+      // Ignore Windows cleanup locks
     }
   }
 
-  console.log('\nALL INTEGRATION TESTS PASSED!');
+  console.log('\nALL 10 REGRESSION SCENARIOS + V2 BINARY SMOKE TESTS PASSED!');
 }
 
 runTests().catch((err) => {

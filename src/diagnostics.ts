@@ -4,10 +4,41 @@ import type {
   CodeReviewIssue,
   CollabMode,
   ErrorCategory,
+  ReadOnlyCapability,
   RecoveryActionId,
   RunLogEntry,
   RunRecord,
 } from './types';
+
+export function evaluateAgentReadOnlyCapability(agent: AgentConfig): {
+  capability: ReadOnlyCapability;
+  label: string;
+  canEnforceReadOnly: boolean;
+} {
+  if (agent.adapter === 'cli' && agent.config.cliPreset === 'codex') {
+    return {
+      capability: 'sandbox',
+      label: '强制只读沙箱保护',
+      canEnforceReadOnly: true,
+    };
+  }
+  if (
+    agent.adapter === 'api' ||
+    agent.adapter === 'web_bridge' ||
+    agent.adapter === 'clipboard_relay'
+  ) {
+    return {
+      capability: 'no_fs_access',
+      label: '纯文本通道（无本地文件写入权限）',
+      canEnforceReadOnly: true,
+    };
+  }
+  return {
+    capability: 'unsupported',
+    label: '无强制只读沙箱（具备本地写入风险）',
+    canEnforceReadOnly: false,
+  };
+}
 
 export function generateConciseTitle(input: string, fallback = '未命名协作任务'): string {
   const cleaned = (input || '')
@@ -68,7 +99,9 @@ export function getStageBaseNameChinese(stepId: string): string {
     case 'audit':
       return 'AI 审计';
     case 'auditor-fix':
-      return '审计官收尾修复';
+      return '审计官接管修复';
+    case 'final-audit':
+      return '独立最终复审';
     case 'readonly-review':
       return '只读代码审查';
     case 'turn-a':
@@ -85,6 +118,11 @@ export function getStageBaseNameChinese(stepId: string): string {
 
 export function getStageLabelChinese(run: RunRecord): string {
   const base = getStageBaseNameChinese(run.currentStepId);
+  if (run.currentStepId === 'auditor-fix' || run.currentStepId === 'final-audit') {
+    const fRound = run.finalFixRound || 1;
+    const fMax = run.finalFixMaxRounds || 2;
+    return `${base}（收尾第 ${fRound} / ${fMax} 轮）`;
+  }
   const isLoopPipeline =
     run.maxRounds > 1 ||
     run.pipelineId === 'dev-audit-loop' ||
@@ -527,6 +565,10 @@ export function extractVerifiableActivities(
       friendly = raw.replace(/^\[格式重试\]\s*/, '');
     } else if (/^\[审计官收尾\]/.test(raw)) {
       friendly = raw.replace(/^\[审计官收尾\]\s*/, '');
+    } else if (/^\[收尾复审\]/.test(raw)) {
+      friendly = raw.replace(/^\[收尾复审\]\s*/, '');
+    } else if (/^\[门禁拦截\]/.test(raw)) {
+      friendly = raw.replace(/^\[门禁拦截\]\s*/, '');
     }
 
     if (friendly) {

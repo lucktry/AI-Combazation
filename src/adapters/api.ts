@@ -10,6 +10,8 @@ export interface AdapterContext {
   workspaceDir?: string;
   stepType?: 'work' | 'audit' | 'notify';
   forceReadOnly?: boolean;
+  temporaryWriteAccess?: boolean;
+  freshSession?: boolean;
   sessionId?: string;
   onLog?: (stream: 'stdout' | 'stderr' | 'event' | 'info', text: string) => void;
 }

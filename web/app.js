@@ -125,6 +125,12 @@
     lastRoles: 'combazation.lastRoles',
     lastRoute: 'combazation.lastRoute',
     finalFixByAuditor: 'combazation.finalFixByAuditor',
+    finalFixMaxRounds: 'combazation.finalFixMaxRounds',
+    finalReviewerId: 'combazation.finalReviewerId',
+    draftPrompt: 'combazation.draft.prompt',
+    draftTestCmd: 'combazation.draft.testCommand',
+    draftReviewScope: 'combazation.draft.reviewScope',
+    draftReviewFiles: 'combazation.draft.reviewFiles',
   };
 
   function readStorage(key, fallback) {
@@ -183,23 +189,25 @@
     testingAgents: new Set(),
     workspaceCache: new Map(), // runId -> workspace API response
 
-    // Home Composer Drafts (never clobbered by background WS events)
+    // Home Composer Drafts (auto-saved to localStorage, never clobbered by background WS events)
     draft: {
-      prompt: '',
+      prompt: readStorage('combazation.draft.prompt', ''),
       workspaceMode: readStorage(LS.activeProjectPath, '') ? 'selected' : 'auto',
       workspacePath: readStorage(LS.activeProjectPath, ''),
       projectName: readStorage(LS.activeProjectName, '自动独立工作区'),
       collabMode: readStorage(LS.lastCollabMode, 'auto_dev_audit'),
-      reviewScope: 'project',
-      reviewFilesText: '',
+      reviewScope: readStorage('combazation.draft.reviewScope', 'project'),
+      reviewFilesText: readStorage('combazation.draft.reviewFiles', ''),
       contextFiles: [],
       showFilesInput: false,
       showAdvanced: false,
-      testCommand: '',
+      testCommand: readStorage('combazation.draft.testCommand', ''),
       maxRounds: 3,
       timeoutMin: 15,
       includeGitDiff: true,
       finalFixByAuditor: readStorage('combazation.finalFixByAuditor', 'true') !== 'false',
+      finalFixMaxRounds: Math.min(5, Math.max(1, Number(readStorage('combazation.finalFixMaxRounds', '2')) || 2)),
+      finalReviewerId: readStorage('combazation.finalReviewerId', ''),
       roles: (() => {
         try {
           return JSON.parse(readStorage(LS.lastRoles, '{}')) || {};
@@ -366,6 +374,14 @@
           renderRightInspector();
         }
       }
+      return;
+    }
+    if (event === 'run:attention' && payload && payload.runId) {
+      showToast(
+        `任务「${payload.title || '协作任务'}」需要人工处理：${(payload.error || '自动收尾仍未通过').slice(0, 70)}`,
+        'error'
+      );
+      renderResumeBanner();
       return;
     }
     if (event === 'task:created' || event === 'task:updated' || event === 'task:resolved') {
@@ -550,16 +566,19 @@
       el.classList.add('hidden');
       return;
     }
+    const viewedRunId =
+      state.route.page === 'run' || state.route.page === 'delivery' ? state.route.id : null;
     const candidate = state.runs.find(
       (r) =>
         !r.archived &&
+        r.id !== viewedRunId &&
         (r.status === 'running' ||
           r.status === 'paused' ||
           r.status === 'waiting_input' ||
           r.status === 'review_failed' ||
           r.status === 'failed')
     );
-    if (!candidate || state.route.page === 'run') {
+    if (!candidate) {
       el.classList.add('hidden');
       return;
     }
@@ -821,47 +840,46 @@
       .join('');
   }
 
+  function getAgentReadOnlyInfo(agentId) {
+    const st = getAgentStatus(agentId);
+    if (st && st.readOnlyCapability) {
+      return {
+        capability: st.readOnlyCapability,
+        label: st.readOnlyLabel || '',
+        canEnforce: st.readOnlyCapability !== 'unsupported',
+      };
+    }
+    const ag = getAgent(agentId);
+    if (!ag) return { capability: 'unsupported', label: '未识别成员', canEnforce: false };
+    if (ag.adapter === 'cli' && ag.config?.cliPreset === 'codex') {
+      return { capability: 'sandbox', label: '强制只读沙箱保护', canEnforce: true };
+    }
+    if (ag.adapter === 'api' || ag.adapter === 'web_bridge' || ag.adapter === 'clipboard_relay') {
+      return { capability: 'no_fs_access', label: '纯文本通道（无本地文件写入权限）', canEnforce: true };
+    }
+    return { capability: 'unsupported', label: '无强制只读沙箱（具备本地写入风险）', canEnforce: false };
+  }
+
   function renderHomeView() {
     const d = state.draft;
+    const isPro = state.uiMode === 'pro';
     const isReview = d.collabMode === 'code_review';
     const saveLocationText =
       d.workspaceMode === 'auto'
-        ? `${state.serverInfo?.dataDir ? `${state.serverInfo.dataDir}\\workspaces\\task-...` : '~/.ai-combazation/workspaces/task-...'}（自动创建独立目录）`
+        ? isPro && state.serverInfo?.dataDir
+          ? `${state.serverInfo.dataDir}\\workspaces\\task-...（自动创建）`
+          : '自动创建独立工作目录'
         : d.workspacePath || '尚未选择目录';
 
     const modes = [
-      {
-        id: 'auto_dev_audit',
-        name: '自动开发与审计',
-        tag: '默认',
-        desc: 'AI 自动编码、运行测试、只读审计并按意见返工。',
-      },
-      {
-        id: 'code_review',
-        name: '只读代码审查',
-        tag: '只读',
-        cls: 'mode-review',
-        desc: '严格只读检查项目或 Git 变更，按严重度输出报告。',
-      },
-      {
-        id: 'roundtable',
-        name: '多 AI 圆桌讨论',
-        tag: '可用',
-        desc: '多位 AI 围绕方案或架构交替互评、补充并形成结论。',
-      },
-      {
-        id: 'single_ai',
-        name: '单 AI 执行',
-        tag: '可用',
-        desc: '指定单个 AI 成员直接完成任务并返回结果。',
-      },
-      {
-        id: 'custom_workflow',
-        name: '自定义工作流',
-        tag: 'P2 节点编排',
-        desc: '可视化节点图将在 P2 上线；当前可前往「工作流」管理模板。',
-      },
+      { id: 'auto_dev_audit', name: '自动开发与审计', desc: '自动编写代码、执行测试、只读审计并在达到上限时自动接管收尾。' },
+      { id: 'code_review', name: '只读代码审查', cls: 'mode-review', desc: '仅检查已有代码并输出分级问题报告，不修改任何项目文件。' },
+      { id: 'roundtable', name: '多 AI 圆桌讨论', desc: '多位成员围绕方案交替讨论、互评并汇总结论。' },
+      { id: 'single_ai', name: '单 AI 执行', desc: '指定一位成员独立完成当前任务。' },
     ];
+    const activeModeObj = modes.find((m) => m.id === d.collabMode) || modes[0];
+    const reviewerRo = isReview ? getAgentReadOnlyInfo(d.roles.reviewer) : null;
+    const reviewBlocked = Boolean(isReview && reviewerRo && !reviewerRo.canEnforce);
 
     let roleBarHtml = '';
     if (d.collabMode === 'auto_dev_audit') {
@@ -879,8 +897,16 @@
     } else if (d.collabMode === 'code_review') {
       roleBarHtml = `
         <div class="role-assign-bar">
-          <label class="role-assign-item"><span class="muted">只读审查官：</span>
-            <select class="role-select" onchange="window.appUI.setRole('reviewer', this.value)">${renderAgentOptions(d.roles.reviewer)}</select>
+          <label class="role-assign-item"><span class="muted">审查成员：</span>
+            <select class="role-select" onchange="window.appUI.setRole('reviewer', this.value, true)">
+              ${state.agents
+                .map((a) => {
+                  const ro = getAgentReadOnlyInfo(a.id);
+                  const suffix = ro.canEnforce ? '' : '（无只读沙箱）';
+                  return `<option value="${escapeHtml(a.id)}" ${a.id === d.roles.reviewer ? 'selected' : ''}>${escapeHtml(a.name)}${suffix}</option>`;
+                })
+                .join('')}
+            </select>
           </label>
         </div>
       `;
@@ -921,20 +947,31 @@
           ? `proj:${state.projects.find((p) => p.path === d.workspacePath).id}`
           : 'custom_existing';
 
+    const readOnlyCapAgents = state.agents.filter((a) => getAgentReadOnlyInfo(a.id).canEnforce);
+
     return `
       <div class="home-wrap">
         <div class="home-hero">
           <h2>今天想让 AI 团队完成什么？</h2>
-          <p>选择项目并描述需求，开发、测试、只读审计与返工将在后台自动协作完成。</p>
         </div>
 
         <div class="composer-card">
           <textarea
             id="homePrompt"
+            rows="3"
             class="composer-textarea"
-            placeholder="${isReview ? '描述你想重点审查的方向，例如：检查鉴权逻辑安全性、边界条件及潜在内存泄漏。' : '用自然语言描述你想完成的任务，例如：制作一个扫雷网页版，支持初/中/高级难度、首次点击安全与核心单元测试。'}"
+            placeholder="${isReview ? '描述需要重点审查的范围或风险点，例如：检查安全边界、异常处理与并发逻辑。' : '用自然语言描述任务需求，例如：制作一个扫雷网页版，支持三档难度、首击安全与单元测试。'}"
             oninput="window.appUI.setDraft('prompt', this.value)"
           >${escapeHtml(d.prompt)}</textarea>
+
+          ${
+            d.prompt && d.prompt.trim()
+              ? `<div style="display:flex;align-items:center;justify-content:flex-end;gap:10px;font-size:11.5px;margin-top:-6px;" class="subtle">
+                  <span>草稿已自动保存</span>
+                  <button class="link-btn" style="font-size:11.5px;" onclick="window.appUI.clearHomeDraft()">清空</button>
+                </div>`
+              : ''
+          }
 
           <!-- File Context Chips -->
           ${
@@ -967,102 +1004,73 @@
           <div class="save-location-bar">
             <div class="save-location-info">
               <span style="color:var(--primary);display:flex;">${icon('folderOpen')}</span>
-              <span class="muted" style="flex-shrink:0;">${isReview ? '审查目标目录：' : '文件最终保存位置：'}</span>
+              <span class="muted" style="flex-shrink:0;">${isReview ? '审查目录：' : '保存位置：'}</span>
               <span class="save-location-path" title="${escapeHtml(saveLocationText)}">${escapeHtml(saveLocationText)}</span>
             </div>
-            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
-              <select class="select select-sm" onchange="window.appUI.handleWorkspaceModeSelect(this.value)" aria-label="选择项目目录">
-                ${recentProjectOptions}
-                ${currentSelectVal === 'custom_existing' ? `<option value="custom_existing" selected>已选目录：${escapeHtml(d.projectName)}</option>` : ''}
-                <option value="auto" ${currentSelectVal === 'auto' ? 'selected' : ''}>自动创建独立工作目录</option>
-                <option value="pick_existing">选择已有项目目录...</option>
-                <option value="create_new">新建项目目录...</option>
-              </select>
-            </div>
+            <select class="select select-sm" onchange="window.appUI.handleWorkspaceModeSelect(this.value)" aria-label="选择项目目录">
+              ${recentProjectOptions}
+              ${currentSelectVal === 'custom_existing' ? `<option value="custom_existing" selected>已选目录：${escapeHtml(d.projectName)}</option>` : ''}
+              <option value="auto" ${currentSelectVal === 'auto' ? 'selected' : ''}>自动创建独立工作目录</option>
+              <option value="pick_existing">选择已有项目目录...</option>
+              <option value="create_new">新建项目目录...</option>
+            </select>
           </div>
 
-          <!-- 5 Collaboration Modes -->
-          <div style="display:flex;flex-direction:column;gap:8px;">
-            <div style="display:flex;align-items:center;justify-content:space-between;font-size:12.5px;" class="muted">
-              <span style="font-weight:600;">协作模式</span>
-              <span>成员与角色解耦，可自由指派</span>
-            </div>
-            <div class="mode-grid">
+          <!-- Compact Single-Row Collaboration Mode Selector -->
+          <div style="display:flex;flex-direction:column;gap:6px;">
+            <div class="mode-pills-row">
               ${modes
                 .map(
                   (m) => `
-                <button class="mode-card ${m.cls || ''} ${d.collabMode === m.id ? 'active' : ''}" onclick="window.appUI.setCollabMode('${m.id}')">
-                  <div class="mode-card-top">
-                    <span>${m.name}</span>
-                    <span class="badge ${d.collabMode === m.id ? (m.id === 'code_review' ? 'badge-purple' : 'badge-primary') : 'badge-muted'}" style="font-size:11px;padding:1px 7px;">${m.tag}</span>
-                  </div>
-                  <div class="mode-card-desc">${m.desc}</div>
+                <button class="mode-pill-btn ${m.cls || ''} ${d.collabMode === m.id ? 'active' : ''}" onclick="window.appUI.setCollabMode('${m.id}')">
+                  <span class="truncate">${m.name}</span>
                 </button>
               `
                 )
                 .join('')}
             </div>
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:12px;" class="muted">
+              <span>${escapeHtml(activeModeObj.desc)}</span>
+              <button class="link-btn" style="flex-shrink:0;" onclick="window.appUI.navigate('workflows')">工作流模板</button>
+            </div>
           </div>
 
-          <!-- Auto Final Fix by Auditor toggle for auto_dev_audit -->
-          ${
-            d.collabMode === 'auto_dev_audit'
-              ? `
-            <div class="card-subtle" style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;font-size:12.5px;padding:9px 12px;">
-              <label style="display:inline-flex;align-items:center;gap:8px;cursor:pointer;">
-                <input type="checkbox" ${d.finalFixByAuditor ? 'checked' : ''} onchange="window.appUI.setFinalFixByAuditor(this.checked)" />
-                <span><strong>最后一轮若审计仍未通过，自动由审计模型亲自修改收尾</strong>（避免卡在最后一轮）</span>
-              </label>
-              <span class="subtle" style="font-size:11.5px;">默认开启</span>
-            </div>
-          `
-              : ''
-          }
-
-          <!-- Dynamic Read-Only Code Review Scope Box -->
+          <!-- Dynamic Read-Only Code Review Scope & Honest Capability Check -->
           ${
             isReview
               ? `
-            <div class="review-scope-box">
+            <div class="review-scope-box" style="${reviewBlocked ? 'border-color:rgba(239,68,68,0.5);background:var(--error-soft);' : ''}">
               <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;">
-                <span style="font-weight:650;color:var(--purple);display:inline-flex;align-items:center;gap:6px;">
-                  ${icon('shield', 'svg-icon-sm')}
-                  只读代码审查范围（严禁修改项目文件，需修复时可一键发起独立修复任务）
+                <span style="font-weight:650;color:${reviewBlocked ? 'var(--error)' : 'var(--purple)'};display:inline-flex;align-items:center;gap:6px;">
+                  ${icon(reviewBlocked ? 'alertTriangle' : 'shield', 'svg-icon-sm')}
+                  ${
+                    reviewBlocked
+                      ? '当前所选成员不具备强制只读沙箱保护，无法发起纯只读审查，请改选支持只读保护的成员'
+                      : reviewerRo?.capability === 'sandbox'
+                        ? `已启用强制只读沙箱保护，严禁修改项目文件${isPro ? ' (--sandbox read-only)' : ''}`
+                        : '纯文本通道审查（该成员无本地磁盘写入权限，不会修改项目文件）'
+                  }
                 </span>
-                <span class="mono muted" style="font-size:11.5px;">--sandbox read-only</span>
               </div>
               <div class="scope-pills">
                 <label class="scope-pill ${d.reviewScope === 'project' ? 'active' : ''}">
                   <input type="radio" name="reviewScope" value="project" ${d.reviewScope === 'project' ? 'checked' : ''} onchange="window.appUI.setDraft('reviewScope', 'project', true)" />
-                  <span>审查整个项目</span>
+                  <span>整个项目</span>
                 </label>
                 <label class="scope-pill ${d.reviewScope === 'files' ? 'active' : ''}">
                   <input type="radio" name="reviewScope" value="files" ${d.reviewScope === 'files' ? 'checked' : ''} onchange="window.appUI.setDraft('reviewScope', 'files', true)" />
-                  <span>审查指定文件</span>
+                  <span>指定文件</span>
                 </label>
                 <label class="scope-pill ${d.reviewScope === 'git' ? 'active' : ''}">
                   <input type="radio" name="reviewScope" value="git" ${d.reviewScope === 'git' ? 'checked' : ''} onchange="window.appUI.setDraft('reviewScope', 'git', true)" />
-                  <span>审查 Git 未提交变更</span>
+                  <span>未提交变更</span>
                 </label>
               </div>
               ${
                 d.reviewScope === 'files'
-                  ? `
-                <input type="text" class="input input-sm" placeholder="输入要审查的文件路径，多个路径用逗号分隔，例如：src/auth.ts, src/server.ts" value="${escapeHtml(d.reviewFilesText)}" oninput="window.appUI.setDraft('reviewFilesText', this.value)" />
-              `
+                  ? `<input type="text" class="input input-sm" placeholder="输入文件路径，逗号分隔，例如：src/auth.ts, src/server.ts" value="${escapeHtml(d.reviewFilesText)}" oninput="window.appUI.setDraft('reviewFilesText', this.value)" />`
                   : ''
               }
-            </div>
-          `
-              : ''
-          }
-
-          ${
-            d.collabMode === 'custom_workflow'
-              ? `
-            <div class="card-subtle" style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;font-size:13px;">
-              <span class="muted">可视化拖拽节点工作流编辑器计划在 P2 阶段推出。当前你可以在「工作流」页面查看和编辑现有流水线模板。</span>
-              <button class="btn btn-secondary btn-sm" onclick="window.appUI.navigate('workflows')">前往工作流管理</button>
             </div>
           `
               : ''
@@ -1083,7 +1091,7 @@
             <button
               id="startTaskBtn"
               class="btn btn-primary"
-              ${d.collabMode === 'custom_workflow' ? 'disabled title="请先选择可执行模式或前往工作流页面"' : ''}
+              ${reviewBlocked ? 'disabled title="请先选择支持只读保护的审查成员"' : ''}
               onclick="window.appUI.launchTask()"
             >
               ${icon('play', 'svg-icon-sm')}
@@ -1091,27 +1099,65 @@
             </button>
           </div>
 
-          <!-- Collapsible Advanced Parameters (Hidden by Default) -->
+          <!-- Collapsible Advanced Parameters (Auto Finalization & Technical Controls Live Here!) -->
           ${
             d.showAdvanced
               ? `
             <div class="advanced-grid">
               <div class="field-group">
-                <label class="field-label">自动测试命令（审计前自动运行）</label>
+                <label class="field-label">自动化测试命令（可选）</label>
                 <input type="text" class="input input-sm mono" value="${escapeHtml(d.testCommand)}" placeholder="例如：node --test 或 npm test" oninput="window.appUI.setDraft('testCommand', this.value)" />
               </div>
               <div class="field-group">
-                <label class="field-label">最大返工轮次</label>
+                <label class="field-label">最大开发返工轮次</label>
                 <input type="number" class="input input-sm" min="1" max="10" value="${d.maxRounds}" oninput="window.appUI.setDraft('maxRounds', Number(this.value) || 3)" />
               </div>
               <div class="field-group">
-                <label class="field-label">单步超时时间（分钟）</label>
+                <label class="field-label">单步超时（分钟）</label>
                 <input type="number" class="input input-sm" min="1" max="60" value="${d.timeoutMin}" oninput="window.appUI.setDraft('timeoutMin', Number(this.value) || 15)" />
               </div>
+
+              ${
+                d.collabMode === 'auto_dev_audit'
+                  ? `
+                <div style="grid-column: 1 / -1; padding-top:8px; border-top:1px solid var(--border); display:flex; flex-direction:column; gap:10px;">
+                  <label style="display:inline-flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;">
+                    <input type="checkbox" ${d.finalFixByAuditor ? 'checked' : ''} onchange="window.appUI.setFinalFixByAuditor(this.checked)" />
+                    <span><strong>自动接管收尾（默认开启）</strong>：开发返工达到轮次上限仍未通过时，自动由审计官临时接管修复并独立复审</span>
+                  </label>
+                  ${
+                    d.finalFixByAuditor
+                      ? `
+                    <div style="display:grid;grid-template-columns:1fr 2fr;gap:10px;">
+                      <div class="field-group">
+                        <label class="field-label">额外收尾轮次上限</label>
+                        <input type="number" class="input input-sm" min="1" max="5" value="${d.finalFixMaxRounds}" oninput="window.appUI.setFinalFixMaxRounds(this.value)" />
+                      </div>
+                      <div class="field-group">
+                        <label class="field-label">独立最终复审成员（默认使用原审计官的新独立只读会话）</label>
+                        <select class="select select-sm" onchange="window.appUI.setFinalReviewer(this.value)">
+                          <option value="" ${!d.finalReviewerId ? 'selected' : ''}>默认：原审计官（新建独立只读会话）</option>
+                          ${readOnlyCapAgents
+                            .map(
+                              (a) =>
+                                `<option value="${escapeHtml(a.id)}" ${d.finalReviewerId === a.id ? 'selected' : ''}>${escapeHtml(a.name)}</option>`
+                            )
+                            .join('')}
+                        </select>
+                      </div>
+                    </div>
+                  `
+                      : ''
+                  }
+                </div>
+              `
+                  : ''
+              }
+
               <div style="grid-column: 1 / -1; display:flex; align-items:center; gap:16px; font-size:12.5px;" class="muted">
                 <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;">
                   <input type="checkbox" ${d.includeGitDiff ? 'checked' : ''} onchange="window.appUI.setDraft('includeGitDiff', this.checked)" />
-                  <span>每轮审计前自动采集真实 Git Diff 与文件变更快照</span>
+                  <span>每轮审计前自动对比项目文件变更快照</span>
                 </label>
               </div>
             </div>
@@ -1120,11 +1166,11 @@
           }
         </div>
 
-        <!-- Quick Starter Examples -->
+        <!-- Compact Quick Starter Examples -->
         <div class="quick-prompts">
-          <button class="quick-prompt-chip" onclick="window.appUI.fillExample('制作一个扫雷网页版，支持初级/中级/高级难度、首次点击安全、右键插旗和核心逻辑单元测试。', 'auto_dev_audit')">示例：制作扫雷网页版（开发 + 审计）</button>
-          <button class="quick-prompt-chip" onclick="window.appUI.fillExample('对当前项目进行全面只读代码审查，重点排查安全漏洞、边界条件和错误处理缺失。', 'code_review')">示例：项目只读代码审查</button>
-          <button class="quick-prompt-chip" onclick="window.appUI.fillExample('讨论一个本地多 AI 协作应用如何设计任务锁与工作区隔离机制，权衡复杂度与可靠性。', 'roundtable')">示例：多 AI 圆桌方案讨论</button>
+          <button class="quick-prompt-chip" onclick="window.appUI.fillExample('制作一个扫雷网页版，支持初级/中级/高级难度、首次点击安全、右键插旗和核心逻辑单元测试。', 'auto_dev_audit')">扫雷网页版</button>
+          <button class="quick-prompt-chip" onclick="window.appUI.fillExample('对当前项目进行全面只读代码审查，重点排查安全漏洞、边界条件和错误处理缺失。', 'code_review')">项目只读审查</button>
+          <button class="quick-prompt-chip" onclick="window.appUI.fillExample('讨论一个本地多 AI 协作应用如何设计任务锁与工作区隔离机制，权衡复杂度与可靠性。', 'roundtable')">方案圆桌讨论</button>
         </div>
       </div>
     `;
@@ -1198,26 +1244,48 @@
       return stages;
     }
 
-    // Default: auto_dev_audit (需求接收 → AI 开发 → 自动测试 → AI 审计 → [审计官收尾修复] → 成果交付)
-    const hasAuditorFix =
-      step === 'auditor-fix' || (run.messages || []).some((m) => m.stepId === 'auditor-fix');
+    // Default: auto_dev_audit (需求接收 → AI 开发 → 自动测试 → AI 审计 → [审计官接管修复 → 独立最终复审] → 成果交付)
+    const hasFinalization =
+      step === 'auditor-fix' ||
+      step === 'final-audit' ||
+      (run.finalFixRound || 0) > 0 ||
+      (run.finalizationHistory && run.finalizationHistory.length > 0);
+    const fixRoundLabel = run.finalFixRound
+      ? `审计官接管修复（${run.finalFixRound}/${run.finalFixMaxRounds || 2}）`
+      : '审计官接管修复';
     const stages = [
       { id: 'init', label: '需求接收', status: 'done' },
       { id: 'implement', label: 'AI 开发', status: 'pending' },
-      { id: 'test', label: hasTests ? '自动测试' : '变更采集', status: 'pending' },
+      { id: 'test', label: hasTests ? '自动测试' : '变更对比', status: 'pending' },
       { id: 'audit', label: 'AI 审计', status: 'pending' },
-      ...(hasAuditorFix ? [{ id: 'auditor-fix', label: '审计官收尾修复', status: 'pending' }] : []),
+      ...(hasFinalization
+        ? [
+            { id: 'auditor-fix', label: fixRoundLabel, status: 'pending' },
+            { id: 'final-audit', label: '独立最终复审', status: 'pending' },
+          ]
+        : []),
       { id: 'done', label: '成果交付', status: 'pending' },
     ];
 
     if (st === 'completed') {
       stages.forEach((s) => (s.status = 'done'));
-    } else if (step === 'auditor-fix' && hasAuditorFix) {
+    } else if (step === 'auditor-fix' && hasFinalization) {
       stages[1].status = 'done';
       stages[2].status = 'done';
       stages[3].status = 'done';
       stages[4].status =
         st === 'failed' || st === 'aborted' ? 'failed' : st === 'paused' ? 'paused' : 'active';
+    } else if (step === 'final-audit' && hasFinalization) {
+      stages[1].status = 'done';
+      stages[2].status = 'done';
+      stages[3].status = 'done';
+      stages[4].status = 'done';
+      stages[5].status =
+        st === 'failed' || st === 'review_failed' || st === 'aborted'
+          ? 'failed'
+          : st === 'paused'
+            ? 'paused'
+            : 'active';
     } else if (step === 'implement') {
       stages[1].status = st === 'failed' || st === 'aborted' ? 'failed' : st === 'paused' ? 'paused' : 'active';
     } else if (step === 'audit') {
@@ -1236,34 +1304,41 @@
   }
 
   function extractFriendlyActivities(logs, roundFilter) {
+    const isPro = state.uiMode === 'pro';
     const out = [];
     for (const log of logs || []) {
       if (roundFilter !== 'all' && Number(log.round) !== Number(roundFilter)) continue;
       const raw = (log.text || '').trim();
       if (!raw) continue;
       let text = null;
-      if (/^\[dsh\]\s*启动:/.test(raw)) text = '已启动 DeepSeek 原生 CLI 执行任务';
+      if (/^\[dsh\]\s*启动:/.test(raw)) text = isPro ? '已启动 DeepSeek 原生 CLI 执行任务' : 'DeepSeek 已开始开发实现';
       else if (/^\[dsh\]\s*调用工具:\s*(.+)$/.test(raw)) {
         const tool = raw.replace(/^\[dsh\]\s*调用工具:\s*/, '').trim().toLowerCase();
         if (/write|edit|patch|create/.test(tool)) text = '正在编写或修改项目文件';
         else if (/read|glob|grep|find|ls|list/.test(tool)) text = '正在读取并分析项目文件';
-        else if (/pwsh|bash|shell|exec|terminal|run/.test(tool)) text = '正在工作区运行命令或测试';
-        else if (/todo/.test(tool)) text = '正在更新开发任务清单';
-        else text = `正在调用工具：${tool}`;
+        else if (/pwsh|bash|shell|exec|terminal|run/.test(tool)) text = '正在工作区运行检查命令';
+        else if (/todo/.test(tool)) text = '正在更新执行清单';
+        else text = isPro ? `正在调用工具：${tool}` : '正在处理项目文件';
       } else if (/^\[codex\]\s*启动:/.test(raw)) {
-        text = raw.includes('read-only') ? '已启动 Codex 只读沙箱检查代码变更' : '已启动 Codex 原生 CLI';
+        text = raw.includes('read-only') ? 'Codex 已在只读保护环境下开始检查代码' : 'Codex 已开始修复代码';
       } else if (/^\[codex\]\s*命令检查:\s*(.+)$/.test(raw)) {
-        text = `正在只读检查：${raw.replace(/^\[codex\]\s*命令检查:\s*/, '').slice(0, 72)}`;
+        text = isPro
+          ? `正在只读检查：${raw.replace(/^\[codex\]\s*命令检查:\s*/, '').slice(0, 72)}`
+          : '正在检查项目代码与测试情况';
       } else if (/^\[证据采集\]/.test(raw)) {
         text = raw.replace(/^\[证据采集\]\s*/, '');
       } else if (/^\[测试结果\]/.test(raw)) {
         const m = raw.match(/exit=(\d+)/);
         const code = m ? Number(m[1]) : 0;
-        text = code === 0 ? '自动化测试执行通过 (exit=0)' : `自动化测试未通过 (exit=${code})`;
+        text = code === 0 ? '自动化测试执行通过' : isPro ? `自动化测试未通过 (exit=${code})` : '自动化测试未通过';
       } else if (/^\[格式重试\]/.test(raw)) {
         text = raw.replace(/^\[格式重试\]\s*/, '');
       } else if (/^\[审计官收尾\]/.test(raw)) {
         text = raw.replace(/^\[审计官收尾\]\s*/, '');
+      } else if (/^\[收尾复审\]/.test(raw)) {
+        text = raw.replace(/^\[收尾复审\]\s*/, '');
+      } else if (/^\[门禁拦截\]/.test(raw)) {
+        text = raw.replace(/^\[门禁拦截\]\s*/, '');
       }
       if (text) {
         out.push({
@@ -1420,17 +1495,123 @@
           }
         </div>
 
-        <!-- ERROR DIAGNOSIS & RECOVERY PANEL -->
+        <!-- DEDICATED FINALIZATION PHASE RECORDS -->
+        ${
+          Array.isArray(run.finalizationHistory) && run.finalizationHistory.length > 0
+            ? `
+          <div class="finalization-card">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+              <strong style="font-size:14px;display:inline-flex;align-items:center;gap:6px;">
+                ${icon('wrench', 'svg-icon-sm')}
+                自动收尾接管记录（已完成 ${run.finalizationHistory.length} / ${run.finalFixMaxRounds || 2} 轮收尾）
+              </strong>
+              <span class="badge ${run.status === 'completed' && !run.forceApproved ? 'badge-success' : 'badge-warning'}">
+                ${run.status === 'completed' && !run.forceApproved ? '独立复审通过' : '等待进一步处理'}
+              </span>
+            </div>
+            <div style="display:flex;flex-direction:column;gap:8px;">
+              ${run.finalizationHistory
+                .map(
+                  (fh) => `
+                <div class="card-subtle" style="display:flex;flex-direction:column;gap:4px;font-size:13px;">
+                  <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+                    <strong>收尾第 ${fh.fixRound}/${fh.maxFixRounds} 轮：${escapeHtml(fh.fixerAgentName)} 修复 → ${escapeHtml(fh.reviewerAgentName)} 独立只读复审</strong>
+                    <div style="display:flex;gap:6px;align-items:center;">
+                      <span class="badge ${fh.testCommand ? (fh.testExitCode === 0 ? 'badge-success' : 'badge-error') : 'badge-muted'}">
+                        ${fh.testCommand ? (fh.testExitCode === 0 ? '测试通过' : '测试未通过') : '未执行自动化测试'}
+                      </span>
+                      <span class="badge ${fh.gatePassed ? 'badge-success' : 'badge-warning'}">
+                        ${fh.gatePassed ? '复审与门禁通过' : '未通过'}
+                      </span>
+                    </div>
+                  </div>
+                  ${fh.gateReason ? `<div class="muted" style="font-size:12.5px;">未通过原因：${escapeHtml(fh.gateReason)}</div>` : ''}
+                  <div class="subtle" style="font-size:12px;">本次收尾涉及变更文件：${fh.changedFiles?.length || 0} 个 · ${escapeHtml(formatRelativeTime(fh.timestamp))}</div>
+                </div>
+              `
+                )
+                .join('')}
+            </div>
+          </div>
+        `
+            : ''
+        }
+
+        <!-- ERROR DIAGNOSIS & RECOVERY PANEL (2 Primary Actions + More Operations Menu) -->
         ${
           isFailedState && errInfo
-            ? `
+            ? (() => {
+                const isPro = state.uiMode === 'pro';
+                const wsInfo = state.workspaceCache.get(run.id);
+                let primaryActionHtml = '';
+                if (run.status === 'review_failed') {
+                  const lastAuditAgentId =
+                    [...(run.messages || [])].reverse().find((m) => m.role === 'audit')?.fromAgentId ||
+                    run.roleAssignments?.auditor ||
+                    'gpt-astra';
+                  const auditorName = getAgent(lastAuditAgentId)?.name || '审计官';
+                  primaryActionHtml = `
+                    <div class="recovery-actions" style="align-items:center;">
+                      <button class="btn btn-primary btn-sm" onclick="window.appUI.takeoverAuditorFix(${jsArg(run.id)})">${icon('wrench', 'svg-icon-sm')}<span>审计官接管修复（${escapeHtml(auditorName)}）</span></button>
+                      <button class="btn btn-secondary btn-sm" onclick="window.appUI.takeoverExtraRound(${jsArg(run.id)})">${icon('refresh', 'svg-icon-sm')}<span>继续开发返工</span></button>
+                      <details class="more-dropdown">
+                        <summary class="btn btn-secondary btn-sm">更多操作 ▾</summary>
+                        <div class="more-menu-panel">
+                          ${wsInfo?.previewUrl ? `<a class="more-menu-item" href="${escapeHtml(wsInfo.previewUrl)}" target="_blank" rel="noopener">${icon('eye', 'svg-icon-sm')}<span>预览当前网页成果</span></a>` : ''}
+                          ${run.workspaceDir ? `<button class="more-menu-item" onclick="window.appUI.openLocalFolder(${jsArg(run.workspaceDir)})">${icon('folderOpen', 'svg-icon-sm')}<span>打开项目文件夹</span></button>` : ''}
+                          <button class="more-menu-item" onclick="window.appUI.handleRecoveryAction(${jsArg(run.id)}, 'edit_requirement')">${icon('edit', 'svg-icon-sm')}<span>编辑原始需求</span></button>
+                          <button class="more-menu-item" onclick="window.appUI.handleRecoveryAction(${jsArg(run.id)}, 'switch_agent')">${icon('users', 'svg-icon-sm')}<span>更换执行成员</span></button>
+                          <button class="more-menu-item" onclick="window.appUI.handleRecoveryAction(${jsArg(run.id)}, 'view_logs')">${icon('terminal', 'svg-icon-sm')}<span>查看执行日志</span></button>
+                          <button class="more-menu-item danger" onclick="window.appUI.openForceApproveModal(${jsArg(run.id)})">${icon('alertTriangle', 'svg-icon-sm')}<span>人工强制放行并交付</span></button>
+                        </div>
+                      </details>
+                    </div>
+                  `;
+                } else {
+                  const topTwo = errInfo.recoveryActions.slice(0, 2);
+                  const restActions = errInfo.recoveryActions.slice(2);
+                  primaryActionHtml = `
+                    <div class="recovery-actions" style="align-items:center;">
+                      ${topTwo
+                        .map(
+                          (act, i) => `
+                        <button
+                          class="btn ${i === 0 ? 'btn-primary' : 'btn-secondary'} btn-sm"
+                          onclick="window.appUI.handleRecoveryAction(${jsArg(run.id)}, ${jsArg(act.id)})"
+                        >${escapeHtml(act.label)}</button>
+                      `
+                        )
+                        .join('')}
+                      ${
+                        restActions.length > 0
+                          ? `
+                        <details class="more-dropdown">
+                          <summary class="btn btn-secondary btn-sm">更多操作 ▾</summary>
+                          <div class="more-menu-panel">
+                            ${restActions
+                              .map(
+                                (act) => `
+                              <button class="more-menu-item" onclick="window.appUI.handleRecoveryAction(${jsArg(run.id)}, ${jsArg(act.id)})">${escapeHtml(act.label)}</button>
+                            `
+                              )
+                              .join('')}
+                          </div>
+                        </details>
+                      `
+                          : ''
+                      }
+                    </div>
+                  `;
+                }
+
+                return `
           <div class="error-card">
             <div class="error-card-banner">
               <div class="error-card-icon">${icon('alertTriangle')}</div>
               <div style="min-width:0;flex:1;">
                 <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:4px;">
                   <span class="badge badge-error">${escapeHtml(errInfo.categoryLabel)}</span>
-                  <span class="muted mono" style="font-size:11.5px;">${escapeHtml(run.id)}</span>
+                  ${isPro ? `<span class="muted mono" style="font-size:11.5px;">${escapeHtml(run.id)}</span>` : ''}
                 </div>
                 <h3 class="error-card-title">${escapeHtml(errInfo.title)}</h3>
                 <p class="error-card-summary">${escapeHtml(errInfo.summary)}</p>
@@ -1440,7 +1621,7 @@
             <div class="error-card-body">
               <div class="error-facts">
                 <div class="fact-box">
-                  <div class="fact-label">失败阶段</div>
+                  <div class="fact-label">停止阶段</div>
                   <div class="fact-val">${escapeHtml(errInfo.failedStageLabel)}</div>
                 </div>
                 <div class="fact-box">
@@ -1455,67 +1636,24 @@
 
               <div class="muted" style="font-size:13.5px;">${escapeHtml(errInfo.detail)}</div>
 
-              ${
-                run.status === 'review_failed'
-                  ? (() => {
-                      const wsInfo = state.workspaceCache.get(run.id);
-                      const lastAuditAgentId =
-                        [...(run.messages || [])].reverse().find((m) => m.role === 'audit')?.fromAgentId ||
-                        run.roleAssignments?.auditor ||
-                        'gpt-astra';
-                      const auditorName = getAgent(lastAuditAgentId)?.name || '审计模型';
-                      return `
-                <div class="takeover-box" style="flex-direction:column;align-items:stretch;">
-                  <div style="font-size:13.5px;">
-                    <strong>审计未通过接管处理：</strong>可直接由发现问题的审计模型 <strong>${escapeHtml(auditorName)}</strong> 亲自修改收尾并验证通过，或让原开发 AI 继续返工；现有代码已保存在工作区中，也可以直接预览或人工放行。
-                  </div>
-                  <div style="display:flex;gap:8px;flex-wrap:wrap;">
-                    <button class="btn btn-primary btn-sm" onclick="window.appUI.takeoverAuditorFix(${jsArg(run.id)})">${icon('wrench', 'svg-icon-sm')}<span>由审计官（${escapeHtml(auditorName)}）亲自修改收尾（推荐）</span></button>
-                    <button class="btn btn-secondary btn-sm" onclick="window.appUI.takeoverExtraRound(${jsArg(run.id)})">${icon('refresh', 'svg-icon-sm')}<span>让原开发 AI 继续第 ${(run.round || 1) + 1} 轮返工</span></button>
-                    ${
-                      wsInfo?.previewUrl
-                        ? `<a class="btn btn-secondary btn-sm" href="${escapeHtml(wsInfo.previewUrl)}" target="_blank" rel="noopener">${icon('eye', 'svg-icon-sm')}<span>预览当前网页成果</span></a>`
-                        : ''
-                    }
-                    ${
-                      run.workspaceDir
-                        ? `<button class="btn btn-secondary btn-sm" onclick="window.appUI.openLocalFolder(${jsArg(run.workspaceDir)})">${icon('folderOpen', 'svg-icon-sm')}<span>打开项目文件夹</span></button>`
-                        : ''
-                    }
-                    <button class="btn btn-secondary btn-sm" onclick="window.appUI.openForceApproveModal(${jsArg(run.id)})">人工强制放行并交付</button>
-                  </div>
-                </div>
-              `;
-                    })()
-                  : `
-              <div class="recovery-actions">
-                ${errInfo.recoveryActions
-                  .map(
-                    (act) => `
-                  <button
-                    class="btn ${act.primary ? 'btn-primary' : 'btn-secondary'} btn-sm"
-                    onclick="window.appUI.handleRecoveryAction(${jsArg(run.id)}, ${jsArg(act.id)})"
-                  >${escapeHtml(act.label)}</button>
-                `
-                  )
-                  .join('')}
-              </div>
-              `
-              }
+              ${primaryActionHtml}
 
               ${
                 errInfo.rawError
-                  ? `
-                <details class="collapsible-tech" ${state.uiMode === 'pro' ? 'open' : ''}>
-                  <summary>查看原始技术报错信息</summary>
-                  <pre class="code-block">${escapeHtml(errInfo.rawError)}</pre>
-                </details>
-              `
+                  ? isPro
+                    ? `
+                      <details class="collapsible-tech" open>
+                        <summary>原始技术报错信息</summary>
+                        <pre class="code-block">${escapeHtml(errInfo.rawError)}</pre>
+                      </details>
+                    `
+                    : `<div style="font-size:12px;" class="subtle"><button class="link-btn" onclick="window.appUI.setUiMode('pro')">切换到专业模式查看底层报错详情</button></div>`
                   : ''
               }
             </div>
           </div>
-        `
+        `;
+              })()
             : ''
         }
 
@@ -1549,9 +1687,9 @@
           <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
             <span style="font-size:12.5px;font-weight:600;display:inline-flex;align-items:center;gap:6px;">
               ${icon('terminal', 'svg-icon-sm')}
-              实时可验证执行事件（来自真实 CLI 工具调用与系统事件）
+              ${state.uiMode === 'pro' ? '实时可验证执行事件（来自真实 CLI 工具调用与系统事件）' : '实时执行动态'}
             </span>
-            <button class="link-btn" onclick="window.appUI.openInspectorTab('terminal')">在详情栏查看完整日志</button>
+            <button class="link-btn" onclick="window.appUI.openInspectorTab(${state.uiMode === 'pro' ? "'terminal'" : "'progress'"})">${state.uiMode === 'pro' ? '查看完整日志' : '展开详情栏'}</button>
           </div>
           ${
             activities.length > 0
@@ -1572,8 +1710,8 @@
                   .join('')
               : `<div class="subtle" style="font-size:12.5px;">${
                   isActive
-                    ? '任务已启动，正在等待 AI 工具调用或输出事件...'
-                    : '该任务记录未包含细粒度 CLI 工具事件流（已保留真实任务状态、消息与报错）。'
+                    ? '任务已启动，正在等待 AI 执行动态...'
+                    : '该任务记录未包含细粒度执行事件（已完整保留协作消息与状态）。'
                 }</div>`
           }
         </div>
@@ -1583,9 +1721,10 @@
           ${visibleMessages
             .map((msg) => {
               if (msg.role === 'system' && msg.metadata?.kind === 'dispatch') {
+                if (state.uiMode !== 'pro') return '';
                 const target = getAgent(msg.toAgentId);
                 return `
-                  <details class="collapsible-tech" ${state.uiMode === 'pro' ? '' : ''}>
+                  <details class="collapsible-tech">
                     <summary>已向 ${escapeHtml(target?.name || msg.toAgentId)} 下发第 ${msg.round} 轮任务（${escapeHtml(msg.metadata?.stepName || msg.stepId)}） · 点击展开完整提示词</summary>
                     <pre class="code-block">${escapeHtml(msg.content)}</pre>
                   </details>
@@ -1594,10 +1733,18 @@
 
               const isUser = msg.role === 'user';
               const sender = isUser ? null : getAgent(msg.fromAgentId);
-              const senderName = isUser ? '你' : sender?.name || msg.fromAgentId;
-              const senderRole = isUser ? '任务发起者' : sender?.role || (msg.role === 'audit' ? '代码审计员' : 'AI 成员');
-              const avatarBg = isUser ? 'var(--primary)' : sender?.color || '#3b82f6';
-              const avatarText = isUser ? '我' : agentMonogram(sender);
+              const senderName = isUser ? '你' : msg.fromAgentId === 'hub' ? '质量门禁' : sender?.name || msg.fromAgentId;
+              const senderRole = isUser ? '任务发起者' : msg.fromAgentId === 'hub' ? '自动验收校验' : sender?.role || (msg.role === 'audit' ? '代码审计员' : 'AI 成员');
+              const avatarBg = isUser ? 'var(--primary)' : msg.fromAgentId === 'hub' ? 'var(--warning)' : sender?.color || '#3b82f6';
+              const avatarText = isUser ? '我' : msg.fromAgentId === 'hub' ? '门' : agentMonogram(sender);
+              const phaseTag =
+                msg.stepId === 'auditor-fix'
+                  ? `<span class="badge badge-primary" style="font-size:11px;">收尾修复 #${msg.metadata?.finalFixRound || 1}</span>`
+                  : msg.stepId === 'final-audit'
+                    ? `<span class="badge badge-purple" style="font-size:11px;">独立最终复审 #${msg.metadata?.finalFixRound || 1}</span>`
+                    : msg.round > 0
+                      ? `<span class="badge badge-muted" style="font-size:11px;">第 ${msg.round} 轮</span>`
+                      : '';
               const verdictBadge =
                 msg.verdict === 'APPROVE'
                   ? `<span class="badge badge-success">审计通过</span>`
@@ -1613,7 +1760,7 @@
                       <div class="chat-sender">
                         <span class="chat-sender-name">${escapeHtml(senderName)}</span>
                         <span class="chat-sender-role">${escapeHtml(senderRole)}</span>
-                        ${msg.round > 0 ? `<span class="badge badge-muted" style="font-size:11px;">第 ${msg.round} 轮</span>` : ''}
+                        ${phaseTag}
                         ${verdictBadge}
                       </div>
                       <span class="subtle" style="font-size:12px;">
@@ -1704,18 +1851,19 @@
     }
 
     const wsInfo = state.workspaceCache.get(run.id);
+    const isPro = state.uiMode === 'pro';
     const allTabs = [
       { id: 'progress', label: '执行进度', core: true },
       { id: 'files', label: '文件树', core: false },
       { id: 'changes', label: '文件变更', core: true },
-      { id: 'diff', label: 'Git Diff', core: true },
+      { id: 'diff', label: isPro ? 'Git Diff' : '代码对比', core: false },
       { id: 'tests', label: '测试结果', core: true },
       { id: 'audit', label: '审计意见', core: true },
-      { id: 'terminal', label: '实时终端', core: false },
-      { id: 'preview', label: '成果预览', core: false },
+      { id: 'terminal', label: isPro ? '实时终端' : '执行日志', core: false },
+      { id: 'preview', label: '成果预览', core: true },
       { id: 'usage', label: '模型与用量', core: false },
     ];
-    const tabs = state.uiMode === 'pro' ? allTabs : allTabs; // Keep all 9 accessible while defaulting to progress
+    const tabs = isPro ? allTabs : allTabs.filter((t) => t.core || t.id === state.inspectorTab);
 
     let bodyHtml = '';
     if (state.inspectorTab === 'progress') {
@@ -1777,18 +1925,39 @@
         `;
       }
     } else if (state.inspectorTab === 'changes') {
+      const fc = wsInfo?.fileChanges || run.delivery?.fileChanges || run.fileChanges;
       const files = wsInfo?.changedFiles?.length ? wsInfo.changedFiles : run.delivery?.changedFiles || [];
-      bodyHtml = `
-        <div style="display:flex;justify-content:space-between;align-items:center;">
-          <strong>变更文件（${files.length}）</strong>
-          ${run.workspaceDir ? `<button class="link-btn" onclick="window.appUI.openLocalFolder(${jsArg(run.workspaceDir)})">打开文件夹</button>` : ''}
-        </div>
-        ${
-          files.length > 0
-            ? files.map((f) => `<div class="card-subtle mono" style="padding:7px 10px;font-size:12px;">${escapeHtml(f)}</div>`).join('')
-            : `<div class="muted">暂未检测到 Git 变更文件记录。</div>`
-        }
-      `;
+      if (fc && (fc.added?.length || fc.modified?.length || fc.deleted?.length || fc.preExisting?.length)) {
+        const renderGroup = (title, list, badgeCls, prefix) =>
+          list?.length
+            ? `<div style="display:flex;flex-direction:column;gap:4px;">
+                <div style="font-size:12px;font-weight:600;" class="muted">${title}（${list.length}）</div>
+                ${list.map((f) => `<div class="card-subtle mono" style="padding:6px 9px;font-size:12px;"><span class="badge ${badgeCls}" style="margin-right:6px;padding:0 5px;">${prefix}</span>${escapeHtml(f)}</div>`).join('')}
+              </div>`
+            : '';
+        bodyHtml = `
+          <div style="display:flex;justify-content:space-between;align-items:center;">
+            <strong>本次变更（${(fc.added?.length || 0) + (fc.modified?.length || 0) + (fc.deleted?.length || 0)}）</strong>
+            ${run.workspaceDir ? `<button class="link-btn" onclick="window.appUI.openLocalFolder(${jsArg(run.workspaceDir)})">打开文件夹</button>` : ''}
+          </div>
+          ${renderGroup('新增文件', fc.added, 'badge-success', '+')}
+          ${renderGroup('修改文件', fc.modified, 'badge-primary', 'M')}
+          ${renderGroup('删除文件', fc.deleted, 'badge-error', '-')}
+          ${renderGroup('任务开始前已有变更', fc.preExisting, 'badge-muted', '已有')}
+        `;
+      } else {
+        bodyHtml = `
+          <div style="display:flex;justify-content:space-between;align-items:center;">
+            <strong>变更文件（${files.length}）</strong>
+            ${run.workspaceDir ? `<button class="link-btn" onclick="window.appUI.openLocalFolder(${jsArg(run.workspaceDir)})">打开文件夹</button>` : ''}
+          </div>
+          ${
+            files.length > 0
+              ? files.map((f) => `<div class="card-subtle mono" style="padding:7px 10px;font-size:12px;">${escapeHtml(f)}</div>`).join('')
+              : `<div class="muted">暂未检测到文件变更记录。</div>`
+          }
+        `;
+      }
     } else if (state.inspectorTab === 'diff') {
       const diffText =
         wsInfo?.gitDiff ||
@@ -1813,7 +1982,7 @@
     } else if (state.inspectorTab === 'tests') {
       const tr = run.delivery?.latestTestResult || [...(run.roundSnapshots || [])].reverse().find((s) => s.testCommand);
       if (!tr) {
-        bodyHtml = `<div class="muted">本任务未配置自动测试命令或尚未执行测试。</div>`;
+        bodyHtml = `<div class="card-subtle"><span class="badge badge-muted">未执行自动化测试</span><p class="muted" style="margin:8px 0 0;font-size:12.5px;">本任务未配置自动化测试命令，因此未运行测试（未伪造通过结果）。</p></div>`;
       } else {
         const code = tr.exitCode ?? tr.testExitCode ?? 0;
         const cmd = tr.command ?? tr.testCommand ?? '';
@@ -1821,7 +1990,7 @@
         bodyHtml = `
           <div style="display:flex;align-items:center;justify-content:space-between;">
             <span class="mono" style="font-size:12px;">${escapeHtml(cmd)}</span>
-            <span class="badge ${code === 0 ? 'badge-success' : 'badge-error'}">${code === 0 ? '通过 (0)' : `失败 (${code})`}</span>
+            <span class="badge ${code === 0 ? 'badge-success' : 'badge-error'}">${code === 0 ? (isPro ? '通过 (exit=0)' : '测试通过') : (isPro ? `失败 (exit=${code})` : '测试失败')}</span>
           </div>
           <pre class="code-block">${escapeHtml(out)}</pre>
         `;
@@ -2019,7 +2188,8 @@
             <div>
               <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
                 <span class="badge ${meta.badge}"><span class="dot ${meta.dot}"></span>${escapeHtml(meta.label)}</span>
-                ${run.delivery?.finalVerdict === 'APPROVE' ? `<span class="badge badge-success">Codex 审计通过</span>` : ''}
+                ${!run.forceApproved && run.delivery?.finalVerdict === 'APPROVE' ? `<span class="badge badge-success">最终审计通过</span>` : ''}
+                ${run.forceApproved ? `<span class="badge badge-warning">人工强制放行</span>` : ''}
               </div>
               <h2 class="page-h2" style="margin-top:8px;">${escapeHtml(run.title || run.pipelineName)}</h2>
               <p class="page-desc">保存位置：<span class="mono">${escapeHtml(run.workspaceDir || '未指定本地目录')}</span></p>
@@ -2045,8 +2215,8 @@
             <div class="kpi-card"><div class="kpi-label">变更文件</div><div class="kpi-val">${changedFiles.length} 个</div></div>
             <div class="kpi-card">
               <div class="kpi-label">测试结果</div>
-              <div class="kpi-val" style="color:${run.delivery?.latestTestResult ? (run.delivery.latestTestResult.exitCode === 0 ? 'var(--success)' : 'var(--error)') : 'var(--text-muted)'};">
-                ${run.delivery?.latestTestResult ? (run.delivery.latestTestResult.exitCode === 0 ? '通过' : `失败 (${run.delivery.latestTestResult.exitCode})`) : '未配置'}
+              <div class="kpi-val" style="font-size:15px;color:${run.delivery?.latestTestResult ? (run.delivery.latestTestResult.exitCode === 0 ? 'var(--success)' : 'var(--error)') : 'var(--text-muted)'};">
+                ${run.delivery?.latestTestResult ? (run.delivery.latestTestResult.exitCode === 0 ? '全部通过' : '测试失败') : '未执行自动化测试'}
               </div>
             </div>
           </div>
@@ -2340,21 +2510,22 @@
   }
 
   function renderWorkflowsView() {
+    const isPro = state.uiMode === 'pro';
     return `
       <div class="page-container">
         <div class="section-header">
           <div>
             <h2 class="page-h2">工作流模板</h2>
-            <p class="page-desc">查看并复用多 AI 协作流水线。拖拽式节点工作流编辑器（类似 n8n）将在 P2 阶段开放。</p>
+            <p class="page-desc">查看并一键复用多 AI 协作模板。</p>
           </div>
         </div>
 
         <div class="card-subtle" style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;">
           <div>
-            <strong>可视化节点工作流编辑器（P2 规划中）</strong>
-            <div class="muted" style="font-size:13px;">未来将支持拖拽 AI 成员节点、条件分支、并行执行与导入导出；当前已内置以下真实可执行流水线。</div>
+            <strong>可视化节点工作流编辑器（规划中）</strong>
+            <div class="muted" style="font-size:13px;">后续版本将支持拖拽编排节点、条件分支与并行执行；当前可直接使用下方内置协作模板。</div>
           </div>
-          <span class="badge badge-muted">P2 敬请期待</span>
+          <span class="badge badge-muted">即将推出</span>
         </div>
 
         <div class="list-table">
@@ -2366,7 +2537,7 @@
                 <div>
                   <div style="display:flex;align-items:center;gap:8px;">
                     <strong style="font-size:15.5px;">${escapeHtml(pl.name)}</strong>
-                    <span class="mono badge badge-muted">${escapeHtml(pl.id)}</span>
+                    ${isPro ? `<span class="mono badge badge-muted">${escapeHtml(pl.id)}</span>` : ''}
                   </div>
                   <p class="muted" style="margin:6px 0 0;font-size:13.5px;">${escapeHtml(pl.description || '')}</p>
                 </div>
@@ -2830,7 +3001,17 @@
 
     setDraft(key, val, rerender = false) {
       state.draft[key] = val;
+      if (key === 'prompt') writeStorage(LS.draftPrompt, val);
+      else if (key === 'testCommand') writeStorage(LS.draftTestCmd, val);
+      else if (key === 'reviewScope') writeStorage(LS.draftReviewScope, val);
+      else if (key === 'reviewFilesText') writeStorage(LS.draftReviewFiles, val);
       if (rerender) renderCurrentPage();
+    },
+
+    clearHomeDraft() {
+      state.draft.prompt = '';
+      writeStorage(LS.draftPrompt, '');
+      renderCurrentPage();
     },
 
     setCollabMode(mode) {
@@ -2842,11 +3023,24 @@
     setFinalFixByAuditor(enabled) {
       state.draft.finalFixByAuditor = Boolean(enabled);
       writeStorage(LS.finalFixByAuditor, state.draft.finalFixByAuditor);
+      renderCurrentPage();
     },
 
-    setRole(roleKey, agentId) {
+    setFinalFixMaxRounds(val) {
+      const n = Math.min(5, Math.max(1, Number(val) || 2));
+      state.draft.finalFixMaxRounds = n;
+      writeStorage(LS.finalFixMaxRounds, n);
+    },
+
+    setFinalReviewer(agentId) {
+      state.draft.finalReviewerId = agentId || '';
+      writeStorage(LS.finalReviewerId, state.draft.finalReviewerId);
+    },
+
+    setRole(roleKey, agentId, rerender = false) {
       state.draft.roles[roleKey] = agentId;
       writeStorage(LS.lastRoles, JSON.stringify(state.draft.roles));
+      if (rerender) renderCurrentPage();
     },
 
     toggleFilesInput() {
@@ -3024,6 +3218,14 @@
             roleAssignments: d.roles,
             targetAgentOverride: d.collabMode === 'single_ai' ? d.roles.single : undefined,
             finalFixByAuditor: d.collabMode === 'auto_dev_audit' ? Boolean(d.finalFixByAuditor) : undefined,
+            maxFinalFixRoundsOverride:
+              d.collabMode === 'auto_dev_audit' && d.finalFixByAuditor
+                ? Number(d.finalFixMaxRounds) || 2
+                : undefined,
+            finalReviewerAgentId:
+              d.collabMode === 'auto_dev_audit' && d.finalFixByAuditor && d.finalReviewerId
+                ? d.finalReviewerId
+                : undefined,
           }),
         });
 
@@ -3034,10 +3236,13 @@
             lastCollabMode: d.collabMode,
             lastRoleAssignments: d.roles,
             autoFinalFixByAuditor: Boolean(d.finalFixByAuditor),
+            defaultMaxFinalFixRounds: Number(d.finalFixMaxRounds) || 2,
+            defaultFinalReviewerId: d.finalReviewerId || '',
           }),
         }).catch(() => {});
 
         state.draft.prompt = '';
+        writeStorage(LS.draftPrompt, '');
         await refreshStateSilent();
         showToast('任务已启动，正在进入实时协作视图', 'success');
         navigate('run', res.run.id);
