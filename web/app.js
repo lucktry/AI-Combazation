@@ -124,6 +124,7 @@
     lastCollabMode: 'combazation.lastCollabMode',
     lastRoles: 'combazation.lastRoles',
     lastRoute: 'combazation.lastRoute',
+    finalFixByAuditor: 'combazation.finalFixByAuditor',
   };
 
   function readStorage(key, fallback) {
@@ -198,6 +199,7 @@
       maxRounds: 3,
       timeoutMin: 15,
       includeGitDiff: true,
+      finalFixByAuditor: readStorage('combazation.finalFixByAuditor', 'true') !== 'false',
       roles: (() => {
         try {
           return JSON.parse(readStorage(LS.lastRoles, '{}')) || {};
@@ -390,7 +392,9 @@
       state.workspaceCache.set(runId, info);
       if ((state.route.page === 'run' || state.route.page === 'delivery') && state.route.id === runId) {
         renderRightInspector();
-        if (state.route.page === 'delivery') renderCurrentPage();
+        if (state.route.page === 'delivery' || (state.route.page === 'run' && getRunById(runId)?.status === 'review_failed')) {
+          renderCurrentPage();
+        }
       }
       return info;
     } catch {
@@ -1000,6 +1004,21 @@
             </div>
           </div>
 
+          <!-- Auto Final Fix by Auditor toggle for auto_dev_audit -->
+          ${
+            d.collabMode === 'auto_dev_audit'
+              ? `
+            <div class="card-subtle" style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;font-size:12.5px;padding:9px 12px;">
+              <label style="display:inline-flex;align-items:center;gap:8px;cursor:pointer;">
+                <input type="checkbox" ${d.finalFixByAuditor ? 'checked' : ''} onchange="window.appUI.setFinalFixByAuditor(this.checked)" />
+                <span><strong>最后一轮若审计仍未通过，自动由审计模型亲自修改收尾</strong>（避免卡在最后一轮）</span>
+              </label>
+              <span class="subtle" style="font-size:11.5px;">默认开启</span>
+            </div>
+          `
+              : ''
+          }
+
           <!-- Dynamic Read-Only Code Review Scope Box -->
           ${
             isReview
@@ -1179,17 +1198,26 @@
       return stages;
     }
 
-    // Default: auto_dev_audit (需求接收 → AI 开发 → 自动测试 → AI 审计 → 成果交付)
+    // Default: auto_dev_audit (需求接收 → AI 开发 → 自动测试 → AI 审计 → [审计官收尾修复] → 成果交付)
+    const hasAuditorFix =
+      step === 'auditor-fix' || (run.messages || []).some((m) => m.stepId === 'auditor-fix');
     const stages = [
       { id: 'init', label: '需求接收', status: 'done' },
       { id: 'implement', label: 'AI 开发', status: 'pending' },
       { id: 'test', label: hasTests ? '自动测试' : '变更采集', status: 'pending' },
       { id: 'audit', label: 'AI 审计', status: 'pending' },
+      ...(hasAuditorFix ? [{ id: 'auditor-fix', label: '审计官收尾修复', status: 'pending' }] : []),
       { id: 'done', label: '成果交付', status: 'pending' },
     ];
 
     if (st === 'completed') {
       stages.forEach((s) => (s.status = 'done'));
+    } else if (step === 'auditor-fix' && hasAuditorFix) {
+      stages[1].status = 'done';
+      stages[2].status = 'done';
+      stages[3].status = 'done';
+      stages[4].status =
+        st === 'failed' || st === 'aborted' ? 'failed' : st === 'paused' ? 'paused' : 'active';
     } else if (step === 'implement') {
       stages[1].status = st === 'failed' || st === 'aborted' ? 'failed' : st === 'paused' ? 'paused' : 'active';
     } else if (step === 'audit') {
@@ -1234,6 +1262,8 @@
         text = code === 0 ? '自动化测试执行通过 (exit=0)' : `自动化测试未通过 (exit=${code})`;
       } else if (/^\[格式重试\]/.test(raw)) {
         text = raw.replace(/^\[格式重试\]\s*/, '');
+      } else if (/^\[审计官收尾\]/.test(raw)) {
+        text = raw.replace(/^\[审计官收尾\]\s*/, '');
       }
       if (text) {
         out.push({
@@ -1427,20 +1457,37 @@
 
               ${
                 run.status === 'review_failed'
-                  ? `
-                <div class="takeover-box">
+                  ? (() => {
+                      const wsInfo = state.workspaceCache.get(run.id);
+                      const lastAuditAgentId =
+                        [...(run.messages || [])].reverse().find((m) => m.role === 'audit')?.fromAgentId ||
+                        run.roleAssignments?.auditor ||
+                        'gpt-astra';
+                      const auditorName = getAgent(lastAuditAgentId)?.name || '审计模型';
+                      return `
+                <div class="takeover-box" style="flex-direction:column;align-items:stretch;">
                   <div style="font-size:13.5px;">
-                    <strong>审计未通过处理建议：</strong>默认推荐继续返工一轮，让开发 AI 按审计意见自动修复。
+                    <strong>审计未通过接管处理：</strong>可直接由发现问题的审计模型 <strong>${escapeHtml(auditorName)}</strong> 亲自修改收尾并验证通过，或让原开发 AI 继续返工；现有代码已保存在工作区中，也可以直接预览或人工放行。
                   </div>
                   <div style="display:flex;gap:8px;flex-wrap:wrap;">
-                    <button class="btn btn-primary btn-sm" onclick="window.appUI.takeoverExtraRound(${jsArg(run.id)})">继续返工（推荐）</button>
-                    <button class="btn btn-secondary btn-sm" onclick="window.appUI.openForceApproveModal(${jsArg(run.id)})">人工强制放行</button>
+                    <button class="btn btn-primary btn-sm" onclick="window.appUI.takeoverAuditorFix(${jsArg(run.id)})">${icon('wrench', 'svg-icon-sm')}<span>由审计官（${escapeHtml(auditorName)}）亲自修改收尾（推荐）</span></button>
+                    <button class="btn btn-secondary btn-sm" onclick="window.appUI.takeoverExtraRound(${jsArg(run.id)})">${icon('refresh', 'svg-icon-sm')}<span>让原开发 AI 继续第 ${(run.round || 1) + 1} 轮返工</span></button>
+                    ${
+                      wsInfo?.previewUrl
+                        ? `<a class="btn btn-secondary btn-sm" href="${escapeHtml(wsInfo.previewUrl)}" target="_blank" rel="noopener">${icon('eye', 'svg-icon-sm')}<span>预览当前网页成果</span></a>`
+                        : ''
+                    }
+                    ${
+                      run.workspaceDir
+                        ? `<button class="btn btn-secondary btn-sm" onclick="window.appUI.openLocalFolder(${jsArg(run.workspaceDir)})">${icon('folderOpen', 'svg-icon-sm')}<span>打开项目文件夹</span></button>`
+                        : ''
+                    }
+                    <button class="btn btn-secondary btn-sm" onclick="window.appUI.openForceApproveModal(${jsArg(run.id)})">人工强制放行并交付</button>
                   </div>
                 </div>
-              `
-                  : ''
-              }
-
+              `;
+                    })()
+                  : `
               <div class="recovery-actions">
                 ${errInfo.recoveryActions
                   .map(
@@ -1453,6 +1500,8 @@
                   )
                   .join('')}
               </div>
+              `
+              }
 
               ${
                 errInfo.rawError
@@ -1596,12 +1645,18 @@
             type="text"
             class="chat-composer-input"
             value="${escapeHtml(state.draft.chatInput)}"
-            placeholder="${isActive ? '随时输入补充要求或人工指导，将在下一轮/下一步注入...' : '输入补充修改要求，点击右侧基于当前任务发起继续修改...'}"
+            placeholder="${
+              isActive
+                ? '随时输入补充要求或人工指导，将在下一轮/下一步注入...'
+                : run.status === 'review_failed'
+                  ? '输入接管指令（如“由审计模型直接修改收尾”或具体修复说明），将在原工作区直接继续...'
+                  : '输入补充修改要求，点击右侧基于当前任务发起继续修改...'
+            }"
             oninput="window.appUI.setDraft('chatInput', this.value)"
             onkeydown="if(event.key==='Enter'){event.preventDefault();window.appUI.sendRunMessage(${jsArg(run.id)});}"
           />
           <button class="btn btn-primary btn-sm" onclick="window.appUI.sendRunMessage(${jsArg(run.id)})">
-            ${icon('send', 'svg-icon-sm')}<span>${isActive ? '发送补充要求' : '继续修改'}</span>
+            ${icon('send', 'svg-icon-sm')}<span>${isActive ? '发送补充要求' : run.status === 'review_failed' ? '接管继续处理' : '继续修改'}</span>
           </button>
           ${
             run.status === 'running'
@@ -2784,6 +2839,11 @@
       renderCurrentPage();
     },
 
+    setFinalFixByAuditor(enabled) {
+      state.draft.finalFixByAuditor = Boolean(enabled);
+      writeStorage(LS.finalFixByAuditor, state.draft.finalFixByAuditor);
+    },
+
     setRole(roleKey, agentId) {
       state.draft.roles[roleKey] = agentId;
       writeStorage(LS.lastRoles, JSON.stringify(state.draft.roles));
@@ -2963,6 +3023,7 @@
             timeoutSec: Math.max(60, (Number(d.timeoutMin) || 15) * 60),
             roleAssignments: d.roles,
             targetAgentOverride: d.collabMode === 'single_ai' ? d.roles.single : undefined,
+            finalFixByAuditor: d.collabMode === 'auto_dev_audit' ? Boolean(d.finalFixByAuditor) : undefined,
           }),
         });
 
@@ -2972,6 +3033,7 @@
           body: JSON.stringify({
             lastCollabMode: d.collabMode,
             lastRoleAssignments: d.roles,
+            autoFinalFixByAuditor: Boolean(d.finalFixByAuditor),
           }),
         }).catch(() => {});
 
@@ -3035,6 +3097,24 @@
           if (inp) inp.value = '';
           showToast('已将补充要求注入当前任务上下文', 'success');
           await refreshStateSilent();
+        } else if (run.status === 'review_failed') {
+          const wantAuditorFix = /审计.*(改|修|来|处理|收尾)|亲自|由.*(codex|astra|审计)/i.test(text);
+          await api(`/api/runs/${encodeURIComponent(runId)}/takeover`, {
+            method: 'POST',
+            body: JSON.stringify({
+              action: wantAuditorFix ? 'auditor_fix' : 'extra_round',
+              note: text,
+            }),
+          });
+          state.draft.chatInput = '';
+          if (inp) inp.value = '';
+          showToast(
+            wantAuditorFix
+              ? '已交由审计模型在原工作区亲自修改收尾'
+              : '已携补充意见在原工作区追加下一轮返工',
+            'success'
+          );
+          await refreshStateSilent();
         } else {
           // Completed/failed: start a follow-up modification run keeping workspace
           const res = await api('/api/runs', {
@@ -3046,6 +3126,7 @@
               testCommand: run.testCommand,
               roleAssignments: run.roleAssignments,
               sourceRunId: run.id,
+              finalFixByAuditor: Boolean(state.draft.finalFixByAuditor),
             }),
           });
           state.draft.chatInput = '';
@@ -3137,6 +3218,22 @@
         await refreshStateSilent();
         showToast('已更换执行成员并继续执行', 'success');
         navigate('run', res.run.id);
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+    },
+
+    async takeoverAuditorFix(runId) {
+      try {
+        await api(`/api/runs/${encodeURIComponent(runId)}/takeover`, {
+          method: 'POST',
+          body: JSON.stringify({
+            action: 'auditor_fix',
+            note: '请由审计模型直接在工作区修复上述审计未通过的问题并完成测试验证。',
+          }),
+        });
+        await refreshStateSilent();
+        showToast('已切换由审计模型在原工作区亲自修改收尾', 'success');
       } catch (err) {
         showToast(err.message, 'error');
       }

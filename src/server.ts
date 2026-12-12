@@ -925,6 +925,7 @@ export async function startServer(
           customTitle?: string;
           sourceRunId?: string;
           autoCreateWorkspace?: boolean;
+          finalFixByAuditor?: boolean;
         }>(req);
 
         if (!body.pipelineId || !body.input?.trim()) {
@@ -959,6 +960,7 @@ export async function startServer(
           roleAssignments: body.roleAssignments,
           customTitle: body.customTitle,
           sourceRunId: body.sourceRunId,
+          finalFixByAuditor: body.finalFixByAuditor,
         });
 
         return sendJson(res, 201, { run });
@@ -1087,11 +1089,18 @@ export async function startServer(
           return sendJson(res, 200, { run: updated });
         }
         if (action === 'takeover') {
-          const body = await readJsonBody<{ action?: 'approve' | 'extra_round'; note?: string }>(
-            req
-          );
+          const body = await readJsonBody<{
+            action?: 'approve' | 'extra_round' | 'auditor_fix';
+            note?: string;
+          }>(req);
+          const resolvedAction =
+            body.action === 'auditor_fix'
+              ? 'auditor_fix'
+              : body.action === 'extra_round'
+                ? 'extra_round'
+                : 'approve';
           const updated = takeoverRun(hub, runId, {
-            action: body.action === 'extra_round' ? 'extra_round' : 'approve',
+            action: resolvedAction,
             note: body.note,
           });
           if (!updated) return sendJson(res, 404, { error: 'Run not found' });

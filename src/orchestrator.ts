@@ -10,6 +10,7 @@ import {
 } from './diagnostics';
 import type { Hub } from './hub';
 import type {
+  AgentConfig,
   AuditVerdict,
   CollabMode,
   DeliveryProvenance,
@@ -39,6 +40,7 @@ export interface StartPipelineParams {
   roleAssignments?: Record<string, string>;
   customTitle?: string;
   sourceRunId?: string;
+  finalFixByAuditor?: boolean;
   initialStepIndex?: number;
   extraContextNote?: string;
 }
@@ -610,8 +612,16 @@ export function startPipelineRun(
   const auditMax = pipeline.steps.find((s) => typeof s.maxRounds === 'number' && s.maxRounds > 0)?.maxRounds;
   const maxRounds = Math.max(1, params.maxRoundsOverride ?? auditMax ?? (pipeline.id === 'code-review-only' ? 1 : 3));
   const initiatorAgentId = params.initiatorAgentId?.trim() || 'human';
-  const workspaceDir =
+  const runId = `run_${crypto.randomBytes(6).toString('hex')}`;
+  let workspaceDir =
     params.workspaceDir?.trim() || settings.defaultWorkspaceDir?.trim() || '';
+  const hasWritableWorkStep = pipeline.steps.some(
+    (s) => s.stepType === 'work' && s.id !== 'readonly-review'
+  );
+  if (!workspaceDir && hasWritableWorkStep) {
+    workspaceDir = path.join(hub.store.dataDir, 'workspaces', runId);
+    fs.mkdirSync(workspaceDir, { recursive: true });
+  }
   if (workspaceDir) {
     hub.store.touchProjectByPath(workspaceDir);
   }
@@ -622,13 +632,14 @@ export function startPipelineRun(
   );
 
   const run: RunRecord = {
-    id: `run_${crypto.randomBytes(6).toString('hex')}`,
+    id: runId,
     title: params.customTitle?.trim() || generateConciseTitle(params.input, pipeline.name),
     collabMode: params.collabMode || inferCollabMode(pipeline.id),
     reviewScope: params.reviewScope,
     reviewTargetFiles: params.reviewTargetFiles,
     roleAssignments: params.roleAssignments,
     sourceRunId: params.sourceRunId,
+    finalFixByAuditor: Boolean(params.finalFixByAuditor),
     pipelineId: pipeline.id,
     pipelineName: pipeline.name,
     initiatorAgentId,
@@ -1033,6 +1044,18 @@ async function executePipeline(
               continue;
             }
           }
+          if (params.finalFixByAuditor || run.finalFixByAuditor) {
+            return await runAuditorFinalFixStep(
+              hub,
+              run,
+              agent,
+              result.content,
+              undefined,
+              abortController,
+              timeoutMs,
+              timeoutOverrideMs
+            );
+          }
           run.status = 'review_failed';
           run.error = `经过 ${run.round}/${run.maxRounds} 轮开发与审计仍未通过（最后结论为 REJECT），等待人工接管处理。`;
           run.finalOutput = result.content;
@@ -1069,15 +1092,240 @@ async function executePipeline(
   }
 }
 
+async function runAuditorFinalFixStep(
+  hub: Hub,
+  run: RunRecord,
+  auditorAgent: AgentConfig,
+  lastAuditContent: string,
+  userNote: string | undefined,
+  abortController: AbortController,
+  timeoutMs: number,
+  timeoutOverrideMs?: number
+): Promise<RunRecord> {
+  if (!run.workspaceDir || !run.workspaceDir.trim()) {
+    const fallbackDir = path.join(hub.store.dataDir, 'workspaces', run.id);
+    fs.mkdirSync(fallbackDir, { recursive: true });
+    run.workspaceDir = fallbackDir;
+  }
+
+  run.currentStepId = 'auditor-fix';
+  run.status = 'running';
+  run.error = undefined;
+  syncAndSaveRun(hub, run);
+
+  hub.appendRunLog(run.id, {
+    stepId: 'auditor-fix',
+    round: run.round,
+    agentId: 'hub',
+    stream: 'info',
+    text: `[审计官收尾] 第 ${run.round}/${run.maxRounds} 轮审计未通过，切换由 ${auditorAgent.name} 直接在工作目录中修改收尾...`,
+  });
+
+  const fixerAgent: AgentConfig = {
+    ...structuredClone(auditorAgent),
+    systemPrompt: `你是主任工程师兼最终收尾负责人 ${auditorAgent.name}。此前自动开发已达最大返工轮次仍未通过审计，现在由你亲自在当前工作目录（${run.workspaceDir}）中动手修改代码，逐条修复最新审计报告中的所有阻断性与重要缺陷，运行项目测试确认全部通过，并输出清晰的最终修改与验证总结（请直接动手修改并总结结果，不要输出 [VERDICT: REJECT]）。`,
+  };
+
+  const fixPrompt = [
+    `【审计官亲自修改收尾（第 ${run.round}/${run.maxRounds} 轮后接管）】`,
+    '',
+    '## 原始任务需求',
+    run.input,
+    '',
+    '## 工作目录',
+    run.workspaceDir,
+    '',
+    '## 最新一轮审计报告（请逐条直接动手修复）',
+    lastAuditContent || '（请直接检查当前工作目录中的代码并修复所有未通过项）',
+    ...(userNote?.trim() ? ['', '## 用户补充要求', userNote.trim()] : []),
+    '',
+    '请直接在工作目录中编辑相关文件完成修复，运行已有测试并补充必要的回归测试确认全部通过，最后给出清晰简洁的中文交付总结。',
+  ].join('\n');
+
+  appendMessage(hub, run, {
+    runId: run.id,
+    stepId: 'auditor-fix',
+    round: run.round,
+    fromAgentId: 'hub',
+    toAgentId: auditorAgent.id,
+    role: 'system',
+    content: fixPrompt,
+    metadata: {
+      kind: 'dispatch',
+      stepName: '审计官亲自修改收尾',
+      adapter: auditorAgent.adapter,
+      forceReadOnly: false,
+    },
+  });
+
+  const t0 = Date.now();
+  let result: { content: string; metadata?: Record<string, unknown> };
+  hub.markAgentRunning(auditorAgent.id, run.id, `${run.title || run.pipelineName}（审计官收尾修复）`);
+  try {
+    result = await dispatchToAgent(hub, fixerAgent, fixPrompt, {
+      runId: run.id,
+      stepId: 'auditor-fix',
+      fromAgentId: 'hub',
+      timeoutMs,
+      timeoutOverrideMs,
+      signal: abortController.signal,
+      workspaceDir: run.workspaceDir,
+      stepType: 'work',
+      forceReadOnly: false,
+      onLog: (stream, text) => {
+        hub.appendRunLog(run.id, {
+          stepId: 'auditor-fix',
+          round: run.round,
+          agentId: auditorAgent.id,
+          stream,
+          text,
+        });
+      },
+    });
+    hub.markAgentVerified(auditorAgent.id, '审计官收尾修复完成');
+  } catch (err) {
+    if (!abortController.signal.aborted) {
+      hub.markAgentError(
+        auditorAgent.id,
+        err instanceof Error ? err.message : String(err)
+      );
+    }
+    throw err;
+  } finally {
+    hub.markAgentIdle(auditorAgent.id, run.id);
+  }
+  const durationMs = Date.now() - t0;
+
+  const evidence = await collectRoundEvidence({
+    workspaceDir: run.workspaceDir,
+    includeGitDiff: true,
+    testCommand: run.testCommand,
+    signal: abortController.signal,
+  });
+
+  appendMessage(hub, run, {
+    runId: run.id,
+    stepId: 'auditor-fix',
+    round: run.round,
+    fromAgentId: auditorAgent.id,
+    toAgentId: 'human',
+    role: 'assistant',
+    content: result.content,
+    verdict: 'APPROVE',
+    durationMs,
+    metadata: {
+      ...(result.metadata || {}),
+      kind: 'auditor_final_fix',
+    },
+  });
+
+  run.roundSnapshots.push({
+    round: run.round,
+    stepId: 'auditor-fix',
+    agentId: auditorAgent.id,
+    changedFiles: evidence.changedFiles,
+    gitDiff: evidence.gitDiff,
+    testCommand: evidence.testResult?.command,
+    testExitCode: evidence.testResult?.exitCode,
+    testOutput: evidence.testResult?.output,
+    verdict: 'APPROVE',
+    model: typeof result.metadata?.model === 'string' ? result.metadata.model : undefined,
+    authSource:
+      typeof result.metadata?.authSource === 'string' ? result.metadata.authSource : undefined,
+    billingSource:
+      typeof result.metadata?.billingSource === 'string' ? result.metadata.billingSource : undefined,
+    durationMs,
+    timestamp: new Date().toISOString(),
+  });
+
+  run.status = 'completed';
+  run.error = undefined;
+  run.finalOutput = result.content;
+  run.delivery = buildDeliverySummary(hub, run);
+  syncAndSaveRun(hub, run);
+  return structuredClone(run);
+}
+
 export function takeoverRun(
   hub: Hub,
   runId: string,
-  options: { action: 'approve' | 'extra_round'; note?: string }
+  options: { action: 'approve' | 'extra_round' | 'auditor_fix'; note?: string }
 ): RunRecord | undefined {
   const run = hub.store.getRun(runId);
   if (!run) return undefined;
   if (run.status !== 'review_failed' && run.status !== 'failed') {
     throw new Error(`Run "${runId}" is in status "${run.status}" and does not require takeover`);
+  }
+
+  if (options.action === 'auditor_fix') {
+    const pipeline = hub.store.getPipeline(run.pipelineId);
+    const lastAuditMsg = [...(run.messages || [])].reverse().find((m) => m.role === 'audit');
+    const auditorAgentId =
+      lastAuditMsg?.fromAgentId ||
+      run.roleAssignments?.auditor ||
+      pipeline?.steps.find((s) => s.stepType === 'audit')?.agentId ||
+      'gpt-astra';
+    const auditorAgent = hub.store.getAgent(auditorAgentId);
+    if (!auditorAgent) {
+      throw new Error(`Auditor agent "${auditorAgentId}" not found`);
+    }
+
+    if (options.note?.trim()) {
+      appendMessage(hub, run, {
+        runId: run.id,
+        stepId: 'takeover',
+        round: run.round,
+        fromAgentId: 'human',
+        toAgentId: auditorAgent.id,
+        role: 'user',
+        content: `[交由审计官亲自修改收尾] ${options.note.trim()}`,
+      });
+    }
+
+    const abortController = new AbortController();
+    const timeoutMs = Math.max(10, hub.store.getSettings().defaultTimeoutSec) * 1000;
+    const lastAuditContent = lastAuditMsg?.content || run.finalOutput || '';
+
+    run.currentStepId = 'auditor-fix';
+    run.status = 'running';
+    run.error = undefined;
+    syncAndSaveRun(hub, run);
+
+    const completion = runAuditorFinalFixStep(
+      hub,
+      run,
+      auditorAgent,
+      lastAuditContent,
+      options.note,
+      abortController,
+      timeoutMs,
+      undefined
+    )
+      .catch((err) => {
+        const message = err instanceof Error ? err.message : String(err);
+        const latest = hub.store.getRun(run.id);
+        if (latest?.status === 'aborted' || abortController.signal.aborted) {
+          run.status = 'aborted';
+        } else {
+          run.status = 'failed';
+          run.error = message;
+        }
+        run.delivery = buildDeliverySummary(hub, run);
+        syncAndSaveRun(hub, run);
+        return structuredClone(run);
+      })
+      .finally(() => {
+        hub.cleanupRunControl(run.id);
+      });
+
+    hub.registerRunControl(run.id, {
+      abortController,
+      paused: false,
+      resumeWaiters: [],
+      completionPromise: completion,
+    });
+
+    return structuredClone(run);
   }
 
   if (options.action === 'approve') {
@@ -1181,7 +1429,7 @@ export function retryRun(
   }
 
   let initialStepIndex = 0;
-  if (options.mode === 'continue_stage' && orig.currentStepId) {
+  if (options.mode === 'continue_stage' && orig.currentStepId && orig.status !== 'review_failed') {
     const idx = pipeline.steps.findIndex((s) => s.id === orig.currentStepId);
     if (idx >= 0) initialStepIndex = idx;
   }
@@ -1195,6 +1443,11 @@ export function retryRun(
         : undefined;
 
   const extraNotes: string[] = [];
+  if (orig.status === 'review_failed' && orig.finalOutput?.trim()) {
+    extraNotes.push(
+      `### 上一次审计未通过报告（源自任务 ${orig.id}，请优先逐条修复）\n${orig.finalOutput.slice(0, 6000)}`
+    );
+  }
   if (options.mode === 'keep_changes' || options.mode === 'continue_stage') {
     extraNotes.push(
       `### 重试恢复说明（源自失败任务 ${orig.id}）\n请先检查工作目录中已有文件和改动，尽量保留有效进度并在此基础上继续完成剩余实现，不要盲目覆盖已有成果。`

@@ -67,6 +67,8 @@ export function getStageBaseNameChinese(stepId: string): string {
       return 'AI 开发';
     case 'audit':
       return 'AI 审计';
+    case 'auditor-fix':
+      return '审计官收尾修复';
     case 'readonly-review':
       return '只读代码审查';
     case 'turn-a':
@@ -227,9 +229,8 @@ export function classifyRunError(
       'audit_rejected',
       '代码审计未通过，需要进一步返工修复。',
       `已完成 ${run.round || 1}/${run.maxRounds || 1} 轮协作，审计成员未给出通过结论。`,
-      '建议优先点击「继续返工（推荐）」追加一轮自动修复；仅在人工复核确认风险可控时再使用人工强制放行。',
+      '推荐点击「由审计官亲自修改收尾」让发现问题的审计模型直接在工作区完成最终修复，或让原开发 AI 继续下一轮返工；也可直接预览当前成果或人工强制放行。',
       [
-        { id: 'continue_from_stage', label: '从失败阶段继续', primary: true },
         { id: 'keep_changes_retry', label: '保留已有修改重新执行' },
         { id: 'inspect_workspace', label: '检查工作目录' },
         { id: 'edit_requirement', label: '编辑原始需求' },
@@ -524,6 +525,8 @@ export function extractVerifiableActivities(
       friendly = code === 0 ? '自动化测试执行通过 (exit=0)' : `自动化测试失败 (exit=${code})`;
     } else if (/^\[格式重试\]/.test(raw)) {
       friendly = raw.replace(/^\[格式重试\]\s*/, '');
+    } else if (/^\[审计官收尾\]/.test(raw)) {
+      friendly = raw.replace(/^\[审计官收尾\]\s*/, '');
     }
 
     if (friendly) {

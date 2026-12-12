@@ -281,6 +281,7 @@ export interface RunRecord {
   reviewTargetFiles?: string[];
   roleAssignments?: Record<string, string>;
   sourceRunId?: string;
+  finalFixByAuditor?: boolean;
   forceApproved?: boolean;
   forceApproveNote?: string;
   errorInfo?: ClassifiedError;
@@ -317,6 +318,7 @@ export interface AppSettings {
   lastProjectId?: string;
   lastCollabMode?: CollabMode;
   lastRoleAssignments?: Record<string, string>;
+  autoFinalFixByAuditor?: boolean;
 }
 
 export interface AppConfig {

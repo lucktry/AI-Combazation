@@ -353,15 +353,22 @@ async function runCodexCli(
       ? ctx.timeoutOverrideMs
       : (agent.config.cliTimeoutSec ?? 900) * 1000 || ctx.timeoutMs;
   const useJson = agent.config.cliUseJsonEvents !== false;
-  const forceReadOnly = ctx.forceReadOnly === true || ctx.stepId === 'readonly-review';
+  const forceReadOnly =
+    ctx.forceReadOnly === true ||
+    ctx.stepId === 'readonly-review' ||
+    ctx.stepType === 'audit';
   const sandbox: CodexSandboxMode = forceReadOnly
     ? 'read-only'
-    : agent.config.codexSandbox || (ctx.stepType === 'audit' ? 'read-only' : 'workspace-write');
+    : agent.config.codexSandbox === 'danger-full-access'
+      ? 'danger-full-access'
+      : 'workspace-write';
   const model = agent.config.cliModel?.trim() || detected.defaultModel || '';
   const sessionId =
-    agent.config.cliReuseSession && ctx.sessionId?.trim()
-      ? ctx.sessionId.trim()
-      : agent.config.cliSessionId?.trim();
+    !forceReadOnly
+      ? undefined
+      : agent.config.cliReuseSession && ctx.sessionId?.trim()
+        ? ctx.sessionId.trim()
+        : agent.config.cliSessionId?.trim();
 
   const lastMsgFile = path.join(
     os.tmpdir(),

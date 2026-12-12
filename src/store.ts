@@ -294,6 +294,7 @@ export function createDefaultSettings(): AppSettings {
     rightPanelWidth: 380,
     leftSidebarCollapsed: false,
     lastCollabMode: 'auto_dev_audit',
+    autoFinalFixByAuditor: true,
   };
 }
 
@@ -518,11 +519,32 @@ export class Store {
     return false;
   }
 
+  private inferRunWorkspaceDir(run: RunRecord): string | undefined {
+    if (run.workspaceDir && run.workspaceDir.trim()) {
+      return run.workspaceDir.trim();
+    }
+    const autoDir = path.join(this.dataDir, 'workspaces', run.id);
+    if (fs.existsSync(autoDir)) {
+      return autoDir;
+    }
+    for (const log of run.logs || []) {
+      const m = (log.text || '').match(/\(cwd=([^,)]+)/);
+      if (m && m[1] && fs.existsSync(m[1].trim())) {
+        return m[1].trim();
+      }
+    }
+    return undefined;
+  }
+
   private enrichRun(run: RunRecord): RunRecord {
     const copy = structuredClone(run);
     copy.logs = Array.isArray(copy.logs) ? copy.logs : [];
     copy.roundSnapshots = Array.isArray(copy.roundSnapshots) ? copy.roundSnapshots : [];
     copy.sessions = copy.sessions && typeof copy.sessions === 'object' ? copy.sessions : {};
+    if (!copy.workspaceDir || !copy.workspaceDir.trim()) {
+      const inferred = this.inferRunWorkspaceDir(copy);
+      if (inferred) copy.workspaceDir = inferred;
+    }
     if (!copy.title || !copy.title.trim()) {
       copy.title = generateConciseTitle(copy.input, copy.pipelineName);
     }
@@ -585,6 +607,10 @@ export class Store {
 
   saveRun(run: RunRecord): void {
     const copy = structuredClone(run);
+    if (!copy.workspaceDir || !copy.workspaceDir.trim()) {
+      const inferred = this.inferRunWorkspaceDir(copy);
+      if (inferred) copy.workspaceDir = inferred;
+    }
     if (!copy.title || !copy.title.trim()) {
       copy.title = generateConciseTitle(copy.input, copy.pipelineName);
     }

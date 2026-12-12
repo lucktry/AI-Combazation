@@ -387,7 +387,57 @@ async function runTests() {
       const exportMd = await exportMdRes.text();
       assert.ok(exportMd.includes('人工强制放行'), 'Force-approved markdown export must clearly mark override');
 
-      console.log('[test] PASS: Audit format retry, review_failed state, and force-approve disclosure');
+      // Test automatic finalFixByAuditor when maxRounds exhausted on REJECT
+      await apiJson(baseUrl, '/api/agents/gpt-astra', {
+        method: 'PUT',
+        body: JSON.stringify({
+          config: {
+            cliPreset: 'generic',
+            cliCommand: process.execPath,
+            cliArgs: [
+              '-e',
+              "const d=require('fs').readFileSync(0,'utf8');if(d.includes('审计官亲自修改收尾')){console.log('AUDITOR_FIXED_ALL_ISSUES');}else{console.log('[VERDICT: REJECT]\\nNeeds final fix');}",
+            ],
+            cliInputMode: 'stdin',
+          },
+        }),
+      });
+      const autoFixStart = await apiJson(baseUrl, '/api/runs', {
+        method: 'POST',
+        body: JSON.stringify({
+          pipelineId: 'dev-audit-loop',
+          input: 'test auto finalFixByAuditor',
+          maxRoundsOverride: 2,
+          finalFixByAuditor: true,
+        }),
+      });
+      const autoFixRun = await waitForRunEnd(baseUrl, autoFixStart.data.run.id);
+      assert.equal(autoFixRun.status, 'completed', 'finalFixByAuditor should complete run via auditor fix');
+      assert.equal(autoFixRun.currentStepId, 'auditor-fix');
+      assert.ok(autoFixRun.finalOutput.includes('AUDITOR_FIXED_ALL_ISSUES'));
+      assert.ok(Boolean(autoFixRun.workspaceDir), 'Work run must auto-allocate and persist workspaceDir');
+
+      // Test manual takeover action='auditor_fix' on a review_failed run
+      const manualRfStart = await apiJson(baseUrl, '/api/runs', {
+        method: 'POST',
+        body: JSON.stringify({
+          pipelineId: 'dev-audit-loop',
+          input: 'test manual auditor_fix takeover',
+          maxRoundsOverride: 1,
+        }),
+      });
+      const manualRfRun = await waitForRunEnd(baseUrl, manualRfStart.data.run.id);
+      assert.equal(manualRfRun.status, 'review_failed');
+      const auditorTakeoverRes = await apiJson(baseUrl, `/api/runs/${manualRfRun.id}/takeover`, {
+        method: 'POST',
+        body: JSON.stringify({ action: 'auditor_fix', note: '由审计模型亲自修改收尾' }),
+      });
+      assert.equal(auditorTakeoverRes.status, 200);
+      const afterAuditorFix = await waitForRunEnd(baseUrl, manualRfRun.id);
+      assert.equal(afterAuditorFix.status, 'completed');
+      assert.ok(afterAuditorFix.finalOutput.includes('AUDITOR_FIXED_ALL_ISSUES'));
+
+      console.log('[test] PASS: Audit format retry, review_failed, force-approve, auto & manual auditor_fix');
     }
 
     // 4. folder_bridge + web_bridge REJECT Round 1 -> Rework -> APPROVE Round 2
