@@ -1,0 +1,50 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <title>AI Combazation Bridge</title>
+  <style>
+    body {
+      width: 260px;
+      margin: 0;
+      padding: 14px;
+      background: #0f172a;
+      color: #f1f5f9;
+      font-family: system-ui, -apple-system, sans-serif;
+      font-size: 13px;
+    }
+    h3 { margin: 0 0 8px 0; font-size: 14px; }
+    p { margin: 0 0 12px 0; color: #94a3b8; font-size: 12px; line-height: 1.5; }
+    button {
+      width: 100%;
+      padding: 8px 12px;
+      border: none;
+      border-radius: 8px;
+      background: #2563eb;
+      color: #fff;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    #msg { margin-top: 8px; font-size: 11px; color: #38bdf8; }
+  </style>
+</head>
+<body>
+  <h3>AI Combazation Bridge</h3>
+  <p>在当前 AI 网页标签页中唤醒右下角悬浮桥接面板，即可接入本地多 AI 协作中枢。</p>
+  <button id="activateBtn">在当前标签页唤醒 Bridge</button>
+  <div id="msg"></div>
+  <script>
+    document.getElementById('activateBtn').addEventListener('click', async () => {
+      const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+      if (!tab || !tab.id) return;
+      chrome.tabs.sendMessage(tab.id, { type: 'COMB_ACTIVATE' }, () => {
+        if (chrome.runtime.lastError) {
+          document.getElementById('msg').textContent = '请刷新该标签页后再试。';
+        } else {
+          document.getElementById('msg').textContent = '已唤醒！请查看页面右下角悬浮条。';
+        }
+      });
+    });
+  </script>
+</body>
+</html>

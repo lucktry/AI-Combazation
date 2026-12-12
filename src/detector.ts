@@ -1,0 +1,570 @@
+import { execFile } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import type { Hub } from './hub';
+import type { AdapterType, AgentConfig, DetectedClientId, DetectedClientInfo } from './types';
+
+function execCapture(
+  file: string,
+  args: string[],
+  timeoutMs = 5000
+): Promise<{ code: number; stdout: string; stderr: string; combined: string }> {
+  return new Promise((resolve) => {
+    try {
+      execFile(
+        file,
+        args,
+        { timeout: timeoutMs, maxBuffer: 2 * 1024 * 1024, windowsHide: true },
+        (err, stdout, stderr) => {
+          const outStr = (stdout || '').trim();
+          const errStr = (stderr || '').trim();
+          const combined = [outStr, errStr].filter(Boolean).join('\n').trim();
+          const code =
+            err && typeof (err as NodeJS.ErrnoException & { code?: unknown }).code === 'number'
+              ? Number((err as NodeJS.ErrnoException & { code?: unknown }).code)
+              : err
+                ? 1
+                : 0;
+          resolve({ code, stdout: outStr, stderr: errStr, combined });
+        }
+      );
+    } catch {
+      resolve({ code: 1, stdout: '', stderr: '', combined: '' });
+    }
+  });
+}
+
+async function whereCommand(binName: string): Promise<string[]> {
+  const cmd = process.platform === 'win32' ? 'where.exe' : 'which';
+  const res = await execCapture(cmd, [binName], 3000);
+  if (res.code !== 0 || !res.stdout) return [];
+  return res.stdout
+    .split(/\r?\n/)
+    .map((s) => s.trim())
+    .filter((s) => s && fs.existsSync(s));
+}
+
+export async function detectNodeExecutable(): Promise<string | undefined> {
+  const candidates: string[] = [];
+  if (process.env.NODE_EXE && fs.existsSync(process.env.NODE_EXE)) {
+    candidates.push(process.env.NODE_EXE);
+  }
+  if (process.env.AI_COMBAZATION_SEA !== '1') {
+    candidates.push(process.execPath);
+  }
+  if (process.platform === 'win32') {
+    candidates.push('H:\\Nodejs\\node.exe', 'C:\\Program Files\\nodejs\\node.exe');
+  } else {
+    candidates.push('/usr/local/bin/node', '/usr/bin/node');
+  }
+
+  const fromPath = await whereCommand(process.platform === 'win32' ? 'node.exe' : 'node');
+  candidates.push(...fromPath);
+
+  const seen = new Set<string>();
+  for (const cand of candidates) {
+    const norm = path.resolve(cand);
+    if (seen.has(norm) || !fs.existsSync(norm)) continue;
+    seen.add(norm);
+    const res = await execCapture(norm, ['--version'], 3000);
+    if (res.code === 0 && res.stdout.startsWith('v')) {
+      return norm;
+    }
+  }
+  return undefined;
+}
+
+function parseDshDesktopConfig(): {
+  provider?: string;
+  model?: string;
+  reasoningEffort?: string;
+} {
+  const patchPath = path.join(os.homedir(), '.dsh', 'profiles', 'desktop', 'cordis.patch.yml');
+  if (!fs.existsSync(patchPath)) return {};
+  try {
+    const text = fs.readFileSync(patchPath, 'utf8');
+    const blockMatch = text.match(
+      /- id:\s*agent-default-model[\s\S]*?(?=\n-\s*id:|\n*$)/
+    );
+    if (!blockMatch) return {};
+    const block = blockMatch[0];
+    const provider = block.match(/^\s*provider:\s*([^\s#]+)/m)?.[1]?.replace(/['"]/g, '');
+    const model = block.match(/^\s*model:\s*([^\s#]+)/m)?.[1]?.replace(/['"]/g, '');
+    const reasoningEffort = block
+      .match(/^\s*reasoningEffort:\s*([^\s#]+)/m)?.[1]
+      ?.replace(/['"]/g, '');
+    return { provider, model, reasoningEffort };
+  } catch {
+    return {};
+  }
+}
+
+function inspectDshCredentials(): {
+  hasAccountAuth: boolean;
+  hasApiKeyRef: boolean;
+} {
+  const credPath = path.join(os.homedir(), '.dsh', '.credentials.yaml');
+  if (!fs.existsSync(credPath)) {
+    return { hasAccountAuth: false, hasApiKeyRef: false };
+  }
+  try {
+    const text = fs.readFileSync(credPath, 'utf8');
+    const hasAccountAuth =
+      /issuer:/i.test(text) || /deepseek-account/i.test(text) || /kind:\s*['"]?token/i.test(text);
+    const hasApiKeyRef = /DEEPSEEK_API_KEY/i.test(text) || Boolean(process.env.DEEPSEEK_API_KEY);
+    return { hasAccountAuth, hasApiKeyRef };
+  } catch {
+    return { hasAccountAuth: false, hasApiKeyRef: false };
+  }
+}
+
+export async function detectDeepSeekHarness(): Promise<DetectedClientInfo> {
+  const checkedAt = new Date().toISOString();
+  const nodePath = await detectNodeExecutable();
+
+  const binCandidates: string[] = [];
+  if (process.platform === 'win32') {
+    binCandidates.push('H:\\nodejs\\node_global\\node_modules\\@deepseek-ai\\dsh\\lib\\bin.js');
+    if (process.env.APPDATA) {
+      binCandidates.push(
+        path.join(process.env.APPDATA, 'npm', 'node_modules', '@deepseek-ai', 'dsh', 'lib', 'bin.js')
+      );
+    }
+  } else {
+    binCandidates.push(
+      '/usr/local/lib/node_modules/@deepseek-ai/dsh/lib/bin.js',
+      '/usr/lib/node_modules/@deepseek-ai/dsh/lib/bin.js'
+    );
+  }
+
+  const dshFromPath = await whereCommand('dsh');
+  for (const dshPath of dshFromPath) {
+    const dir = path.dirname(dshPath);
+    binCandidates.push(path.join(dir, 'node_modules', '@deepseek-ai', 'dsh', 'lib', 'bin.js'));
+    binCandidates.push(path.join(dir, '..', 'lib', 'node_modules', '@deepseek-ai', 'dsh', 'lib', 'bin.js'));
+  }
+
+  const npmCmd = process.platform === 'win32' ? 'npm.cmd' : 'npm';
+  const npmRootRes = await execCapture(npmCmd, ['root', '-g'], 4000);
+  if (npmRootRes.code === 0 && npmRootRes.stdout) {
+    binCandidates.push(path.join(npmRootRes.stdout.trim(), '@deepseek-ai', 'dsh', 'lib', 'bin.js'));
+  }
+
+  let entryPath: string | undefined;
+  for (const cand of binCandidates) {
+    const resolved = path.resolve(cand);
+    if (fs.existsSync(resolved)) {
+      entryPath = resolved;
+      break;
+    }
+  }
+
+  let version: string | undefined;
+  if (entryPath && nodePath) {
+    const verRes = await execCapture(nodePath, [entryPath, '--version'], 5000);
+    if (verRes.code === 0 && verRes.stdout) {
+      version = verRes.stdout.split(/\r?\n/)[0].trim();
+    }
+  }
+
+  const desktopCfg = parseDshDesktopConfig();
+  const creds = inspectDshCredentials();
+
+  const defaultProvider =
+    desktopCfg.provider || (creds.hasAccountAuth ? 'deepseek-account' : 'deepseek-official');
+  const defaultModel = desktopCfg.model || 'deepseek-flash';
+
+  let authStatus: DetectedClientInfo['authStatus'] = 'unknown';
+  let authMethod = '未检测到登录凭证';
+  let billingSource = '未确认';
+
+  if (creds.hasAccountAuth && defaultProvider === 'deepseek-account') {
+    authStatus = 'authenticated';
+    authMethod = 'DeepSeek 桌面账号登录授权 (复用 .dsh/.credentials.yaml，无需 API Key)';
+    billingSource = 'DeepSeek 官方账号配额 (deepseek-account)';
+  } else if (creds.hasApiKeyRef || defaultProvider === 'deepseek-official') {
+    authStatus = creds.hasApiKeyRef ? 'authenticated' : 'unauthenticated';
+    authMethod = creds.hasApiKeyRef ? 'DeepSeek API Key (.credentials / 环境变量)' : '缺少 API Key';
+    billingSource = 'DeepSeek 官方 API 计费 (deepseek-official)';
+  }
+
+  const installed = Boolean(entryPath && nodePath);
+  const availableChannels: AdapterType[] = installed
+    ? ['cli', 'clipboard_relay', 'folder_bridge', 'web_bridge', 'api', 'desktop_ui']
+    : ['clipboard_relay', 'folder_bridge', 'web_bridge', 'api', 'desktop_ui'];
+
+  return {
+    id: 'deepseek-harness',
+    name: 'DeepSeek Harness (大肥鱼)',
+    installed,
+    executablePath: nodePath,
+    entryPath,
+    nodePath,
+    version,
+    authStatus,
+    authMethod,
+    billingSource,
+    defaultModel,
+    defaultProvider,
+    availableChannels,
+    recommendedChannel: installed ? 'cli' : 'clipboard_relay',
+    connected: installed && authStatus === 'authenticated',
+    detail: installed
+      ? `原生 CLI 就绪 (${version || 'unknown'}) · 模型 ${defaultModel} · ${billingSource}`
+      : '未检测到 dsh CLI 入口，可回退剪贴板中继或 API',
+    checkedAt,
+  };
+}
+
+function parseCodexConfigToml(): {
+  cliPath?: string;
+  model?: string;
+  reasoningEffort?: string;
+  customBaseUrl?: string;
+} {
+  const tomlPath = path.join(os.homedir(), '.codex', 'config.toml');
+  if (!fs.existsSync(tomlPath)) return {};
+  try {
+    const text = fs.readFileSync(tomlPath, 'utf8');
+    const cliPath = text.match(/CODEX_CLI_PATH\s*=\s*['"]([^'"]+)['"]/)?.[1];
+    const model = text.match(/^\s*model\s*=\s*['"]([^'"]+)['"]/m)?.[1];
+    const reasoningEffort = text.match(/^\s*model_reasoning_effort\s*=\s*['"]([^'"]+)['"]/m)?.[1];
+    const customBaseUrl = text.match(/^\s*base_url\s*=\s*['"]([^'"]+)['"]/m)?.[1];
+    return { cliPath, model, reasoningEffort, customBaseUrl };
+  } catch {
+    return {};
+  }
+}
+
+function listCodexAppBinsByMtime(): string[] {
+  if (process.platform !== 'win32' || !process.env.LOCALAPPDATA) return [];
+  const binRoot = path.join(process.env.LOCALAPPDATA, 'OpenAI', 'Codex', 'bin');
+  if (!fs.existsSync(binRoot)) return [];
+  const found: Array<{ file: string; mtime: number }> = [];
+  try {
+    for (const entry of fs.readdirSync(binRoot, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      const candidate = path.join(binRoot, entry.name, 'codex.exe');
+      if (fs.existsSync(candidate)) {
+        const stat = fs.statSync(candidate);
+        found.push({ file: candidate, mtime: stat.mtimeMs });
+      }
+    }
+  } catch {
+    return [];
+  }
+  return found.sort((a, b) => b.mtime - a.mtime).map((x) => x.file);
+}
+
+export async function detectCodex(explicitPath?: string): Promise<DetectedClientInfo> {
+  const checkedAt = new Date().toISOString();
+  const tomlCfg = parseCodexConfigToml();
+
+  const candidates: string[] = [];
+  if (explicitPath?.trim()) candidates.push(explicitPath.trim());
+  if (process.env.CODEX_CLI_PATH) candidates.push(process.env.CODEX_CLI_PATH);
+  if (tomlCfg.cliPath) candidates.push(tomlCfg.cliPath);
+  candidates.push(...listCodexAppBinsByMtime());
+
+  if (process.platform === 'win32') {
+    candidates.push(path.join(os.homedir(), '.codex', '.sandbox-bin', 'codex.exe'));
+  } else {
+    candidates.push(
+      path.join(os.homedir(), '.codex', '.sandbox-bin', 'codex'),
+      '/usr/local/bin/codex',
+      '/usr/bin/codex'
+    );
+  }
+
+  const fromPath = await whereCommand(process.platform === 'win32' ? 'codex.exe' : 'codex');
+  candidates.push(...fromPath);
+
+  let executablePath: string | undefined;
+  let version: string | undefined;
+  const seen = new Set<string>();
+
+  for (const raw of candidates) {
+    const resolved = path.resolve(raw);
+    if (seen.has(resolved)) continue;
+    seen.add(resolved);
+    // Explicitly skip UWP WindowsApps alias/protected folder which throws Access Denied
+    if (/\\WindowsApps\\/i.test(resolved)) continue;
+    if (!fs.existsSync(resolved)) continue;
+
+    const verRes = await execCapture(resolved, ['--version'], 5000);
+    if (verRes.code === 0 && verRes.stdout) {
+      executablePath = resolved;
+      version = verRes.stdout.split(/\r?\n/)[0].trim();
+      break;
+    }
+  }
+
+  let authStatus: DetectedClientInfo['authStatus'] = 'unknown';
+  let authMethod = '未检测到登录状态';
+  let billingSource = '未确认';
+
+  if (executablePath) {
+    const loginRes = await execCapture(executablePath, ['login', 'status'], 5000);
+    const out = loginRes.combined;
+    if (/Logged in using ChatGPT/i.test(out)) {
+      authStatus = 'authenticated';
+      authMethod = 'ChatGPT 官方订阅登录 (复用 Codex CLI 现有授权，无需 API Key)';
+      billingSource = 'ChatGPT 订阅额度';
+    } else if (/Logged in/i.test(out) || /API key/i.test(out)) {
+      authStatus = 'authenticated';
+      authMethod = out;
+      billingSource = /API/i.test(out) ? 'OpenAI API Key 计费' : 'Codex 已登录授权';
+    } else if (loginRes.code !== 0) {
+      authStatus = 'unauthenticated';
+      authMethod = out || '未登录，请运行 codex login';
+    }
+  }
+
+  const installed = Boolean(executablePath);
+  const defaultModel = tomlCfg.model || 'gpt-6.3-astra';
+  const availableChannels: AdapterType[] = installed
+    ? ['cli', 'clipboard_relay', 'folder_bridge', 'web_bridge', 'api', 'desktop_ui']
+    : ['clipboard_relay', 'folder_bridge', 'web_bridge', 'api', 'desktop_ui'];
+
+  return {
+    id: 'codex',
+    name: 'Codex (GPT 6.3 Astra 审计官)',
+    installed,
+    executablePath,
+    version,
+    authStatus,
+    authMethod,
+    billingSource,
+    defaultModel,
+    availableChannels,
+    recommendedChannel: installed ? 'cli' : 'clipboard_relay',
+    connected: installed && authStatus === 'authenticated',
+    detail: installed
+      ? `原生 CLI 就绪 (${version || 'unknown'}) · 默认模型 ${defaultModel} · ${billingSource}`
+      : '未检测到可执行的 codex CLI，可回退剪贴板中继或 API',
+    checkedAt,
+  };
+}
+
+export async function detectAntigravity(hub?: Hub): Promise<DetectedClientInfo> {
+  const checkedAt = new Date().toISOString();
+  const exeCandidates =
+    process.platform === 'win32' && process.env.LOCALAPPDATA
+      ? [path.join(process.env.LOCALAPPDATA, 'Programs', 'antigravity', 'Antigravity.exe')]
+      : ['/usr/bin/antigravity', '/usr/local/bin/antigravity', '/opt/Antigravity/antigravity'];
+
+  let executablePath: string | undefined;
+  for (const c of exeCandidates) {
+    if (fs.existsSync(c)) {
+      executablePath = path.resolve(c);
+      break;
+    }
+  }
+
+  const agyHome = path.join(os.homedir(), '.gemini', 'antigravity');
+  const mcpConfigPath = path.join(os.homedir(), '.gemini', 'config', 'mcp_config.json');
+  const installed = Boolean(executablePath || fs.existsSync(agyHome));
+
+  let mcpConfigured = false;
+  if (fs.existsSync(mcpConfigPath)) {
+    try {
+      const raw = fs.readFileSync(mcpConfigPath, 'utf8');
+      if (raw.trim()) {
+        const parsed = JSON.parse(raw) as { mcpServers?: Record<string, unknown> };
+        mcpConfigured = Boolean(parsed?.mcpServers?.['ai-combazation']);
+      }
+    } catch {
+      mcpConfigured = false;
+    }
+  }
+
+  const statusList = hub ? hub.getAgentStatuses() : [];
+  const hydrogenOnline = Boolean(statusList.find((s) => s.agentId === 'gemini-hydrogen')?.online);
+
+  const authStatus: DetectedClientInfo['authStatus'] = installed ? 'authenticated' : 'unknown';
+  const authMethod = installed
+    ? 'Antigravity 原生登录会话 (通过 MCP 协议双向通信)'
+    : '未检测到 Antigravity 安装目录';
+
+  return {
+    id: 'antigravity',
+    name: 'Antigravity (Gemini 4 Neon)',
+    installed,
+    executablePath,
+    entryPath: mcpConfigPath,
+    version: installed ? 'Desktop' : undefined,
+    authStatus,
+    authMethod,
+    billingSource: 'Antigravity 内置模型额度 (MCP 调度)',
+    defaultModel: 'Gemini 4',
+    availableChannels: ['mcp', 'clipboard_relay', 'folder_bridge'],
+    recommendedChannel: 'mcp',
+    connected: hydrogenOnline || mcpConfigured,
+    detail: hydrogenOnline
+      ? 'MCP 实时在线 · Gemini 4 Neon 已接入'
+      : mcpConfigured
+        ? '已写入 mcp_config.json（等待 Antigravity 重载/调用 MCP）'
+        : installed
+          ? '已检测到 Antigravity，点击「一键写入 MCP 配置」即可接入'
+          : '未检测到本地 Antigravity 目录',
+    checkedAt,
+  };
+}
+
+export async function detectAllClients(hub?: Hub): Promise<DetectedClientInfo[]> {
+  const codexAgent = hub?.store.getAgent('gpt-astra');
+  const explicitCodex =
+    codexAgent?.adapter === 'cli' && codexAgent.config.cliPreset === 'codex'
+      ? codexAgent.config.cliCommand
+      : undefined;
+
+  const [dsh, codex, agy] = await Promise.all([
+    detectDeepSeekHarness(),
+    detectCodex(explicitCodex),
+    detectAntigravity(hub),
+  ]);
+  return [dsh, codex, agy];
+}
+
+export async function applyOneClickClientConfig(
+  hub: Hub,
+  clientId: DetectedClientId,
+  options: { hubUrl?: string; writeAntigravityMcpFile?: boolean } = {}
+): Promise<{ ok: boolean; message: string; agent?: AgentConfig; client: DetectedClientInfo }> {
+  const clients = await detectAllClients(hub);
+  const client = clients.find((c) => c.id === clientId);
+  if (!client) {
+    throw new Error(`Unknown client id: ${clientId}`);
+  }
+
+  if (clientId === 'deepseek-harness') {
+    if (!client.installed || !client.entryPath || !client.nodePath) {
+      return {
+        ok: false,
+        message: '未检测到本机 DeepSeek Harness CLI (dsh/lib/bin.js)，无法切换为原生 CLI。',
+        client,
+      };
+    }
+    const existing = hub.store.getAgent('deepseek-fish');
+    const updated = hub.store.upsertAgent({
+      id: 'deepseek-fish',
+      name: existing?.name || '大肥鱼 DeepSeek-V4.1-Flash',
+      role: existing?.role || '执行开发 (DeepSeek Harness)',
+      color: existing?.color || '#f59e0b',
+      avatar: existing?.avatar || '🐟',
+      adapter: 'cli',
+      systemPrompt:
+        existing?.systemPrompt ||
+        '你是执行开发“大肥鱼 DeepSeek-V4.1-Flash”，请直接根据任务要求在当前工作目录中编写/修改代码并运行自检。',
+      config: {
+        ...(existing?.config ?? {}),
+        cliPreset: 'dsh',
+        nodePath: client.nodePath,
+        dshBinPath: client.entryPath,
+        dshProvider: client.defaultProvider || 'deepseek-account',
+        cliModel: existing?.config.cliModel || client.defaultModel || 'deepseek-flash',
+        dshReasoningEffort: existing?.config.dshReasoningEffort || 'high',
+        cliUseJsonEvents: true,
+        cliTimeoutSec: existing?.config.cliTimeoutSec || 900,
+      },
+    });
+    return {
+      ok: true,
+      message: `已一键配置「${updated.name}」为原生 DeepSeek Harness CLI (${client.defaultProvider})`,
+      agent: updated,
+      client,
+    };
+  }
+
+  if (clientId === 'codex') {
+    if (!client.installed || !client.executablePath) {
+      return {
+        ok: false,
+        message: '未检测到本机可执行的 Codex CLI，无法切换为原生 CLI。',
+        client,
+      };
+    }
+    const existing = hub.store.getAgent('gpt-astra');
+    const updated = hub.store.upsertAgent({
+      id: 'gpt-astra',
+      name: existing?.name || 'GPT 6.3 Astra',
+      role: existing?.role || '严肃审计官 (Codex)',
+      color: existing?.color || '#a855f7',
+      avatar: existing?.avatar || '🛡️',
+      adapter: 'cli',
+      systemPrompt:
+        existing?.systemPrompt ||
+        '你是严肃严谨的审计官 GPT 6.3 Astra，只读检查当前工作目录中的真实代码改动、Git Diff 与测试结果。回复第一行必须严格为 [VERDICT: APPROVE] 或 [VERDICT: REJECT]。',
+      config: {
+        ...(existing?.config ?? {}),
+        cliPreset: 'codex',
+        cliCommand: client.executablePath,
+        codexSandbox: existing?.config.codexSandbox || 'read-only',
+        cliModel: existing?.config.cliModel || client.defaultModel || '',
+        cliUseJsonEvents: true,
+        cliTimeoutSec: existing?.config.cliTimeoutSec || 900,
+      },
+    });
+    return {
+      ok: true,
+      message: `已一键配置「${updated.name}」为原生 Codex CLI (只读沙箱: ${updated.config.codexSandbox})`,
+      agent: updated,
+      client,
+    };
+  }
+
+  // Antigravity MCP
+  const existing = hub.store.getAgent('gemini-hydrogen');
+  const updated = hub.store.upsertAgent({
+    id: 'gemini-hydrogen',
+    name: existing?.name || 'Gemini 4 Neon',
+    role: existing?.role || '架构师 / 统筹者 (Antigravity)',
+    color: existing?.color || '#38bdf8',
+    avatar: existing?.avatar || 'G4',
+    adapter: 'mcp',
+    systemPrompt:
+      existing?.systemPrompt ||
+      '你是聪明的架构师和统筹者 Gemini 4 Neon，驻留在 Antigravity 中，负责拆解需求、协调其他 AI 成员完成开发并审查最终交付。',
+    config: existing?.config ?? {},
+  });
+
+  if (options.writeAntigravityMcpFile) {
+    const mcpPath = path.join(os.homedir(), '.gemini', 'config', 'mcp_config.json');
+    fs.mkdirSync(path.dirname(mcpPath), { recursive: true });
+    let currentObj: { mcpServers?: Record<string, unknown>; [k: string]: unknown } = {};
+    if (fs.existsSync(mcpPath)) {
+      const raw = fs.readFileSync(mcpPath, 'utf8').trim();
+      if (raw) {
+        try {
+          currentObj = JSON.parse(raw) as typeof currentObj;
+        } catch {
+          throw new Error(`现有 ${mcpPath} 不是合法 JSON，请手动检查后再写入。`);
+        }
+      }
+    }
+    const isSea = process.env.AI_COMBAZATION_SEA === '1';
+    const command = process.execPath;
+    const baseArgs = isSea ? [] : [path.resolve(process.argv[1] || 'dist/bundle.cjs')];
+    const hubUrl = options.hubUrl || 'http://127.0.0.1:18765';
+    currentObj.mcpServers = currentObj.mcpServers || {};
+    currentObj.mcpServers['ai-combazation'] = {
+      command,
+      args: [...baseArgs, '--mcp-stdio', '--hub', hubUrl, '--agent', 'gemini-hydrogen'],
+    };
+    fs.writeFileSync(mcpPath, JSON.stringify(currentObj, null, 2), 'utf8');
+    return {
+      ok: true,
+      message: `已将 ai-combazation 写入 ${mcpPath}，请在 Antigravity 中重新加载 MCP 服务即可生效。`,
+      agent: updated,
+      client: await detectAntigravity(hub),
+    };
+  }
+
+  return {
+    ok: true,
+    message: '已确认 Gemini 4 Neon 使用 MCP 通道，请打开「Antigravity MCP 配置」或点击写入配置文件。',
+    agent: updated,
+    client,
+  };
+}

@@ -1,0 +1,27 @@
+{
+  "name": "ai-combazation",
+  "version": "1.0.0",
+  "description": "Cross-platform Multi-Agent Communication & Orchestration Hub (Windows .exe & Linux single binary)",
+  "main": "dist/bundle.cjs",
+  "bin": {
+    "ai-combazation": "dist/bundle.cjs"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "embed": "node scripts/embed-assets.mjs",
+    "build:bundle": "node scripts/embed-assets.mjs && node scripts/build-bundle.mjs",
+    "build:exe": "node scripts/build-binary.mjs",
+    "test": "node tests/integration.test.mjs",
+    "dev": "node scripts/embed-assets.mjs && npx.cmd esbuild src/index.ts --bundle --platform=node --format=cjs --target=node24 --outfile=dist/bundle.cjs && node dist/bundle.cjs"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "@types/ws": "^8.5.14",
+    "esbuild": "^0.25.0",
+    "postject": "^1.0.0-alpha.6",
+    "typescript": "^5.8.2"
+  }
+}

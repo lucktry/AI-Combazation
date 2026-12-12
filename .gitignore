@@ -1,0 +1,6 @@
+node_modules/
+dist/
+backups/
+.npm-cache/
+src/generated/
+*.log

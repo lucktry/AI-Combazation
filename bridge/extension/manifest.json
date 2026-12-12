@@ -1,0 +1,24 @@
+{
+  "manifest_version": 3,
+  "name": "AI Combazation Browser Bridge",
+  "version": "1.0.0",
+  "description": "将网页版 AI（DeepSeek、ChatGPT/Codex、Claude、Gemini 等）连接到本地 AI Combazation Hub",
+  "permissions": ["storage", "activeTab"],
+  "host_permissions": [
+    "http://127.0.0.1/*",
+    "http://localhost/*",
+    "https://*/*",
+    "http://*/*"
+  ],
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "AI Combazation Bridge"
+  },
+  "content_scripts": [
+    {
+      "matches": ["https://*/*", "http://*/*"],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}

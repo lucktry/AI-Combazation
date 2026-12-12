@@ -1,0 +1,475 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import type {
+  AgentConfig,
+  AppConfig,
+  AppSettings,
+  DetectedClientInfo,
+  PipelineConfig,
+  RunRecord,
+} from './types';
+
+export function resolveDataDir(cliDataDir?: string): string {
+  if (cliDataDir && cliDataDir.trim()) {
+    return path.resolve(cliDataDir.trim());
+  }
+  const envDir = process.env.AI_COMBAZATION_DATA_DIR;
+  if (envDir && envDir.trim()) {
+    return path.resolve(envDir.trim());
+  }
+  return path.join(os.homedir(), '.ai-combazation');
+}
+
+export function createDefaultAgents(
+  dataDir: string,
+  detectedClients: DetectedClientInfo[] = []
+): AgentConfig[] {
+  const defaultFolderDir = path.join(dataDir, 'bridge-folders');
+  const dshClient = detectedClients.find((c) => c.id === 'deepseek-harness');
+  const codexClient = detectedClients.find((c) => c.id === 'codex');
+
+  const dshAvailable = Boolean(dshClient?.installed && dshClient.entryPath);
+  const codexAvailable = Boolean(codexClient?.installed && codexClient.executablePath);
+
+  return [
+    {
+      id: 'gemini-hydrogen',
+      name: 'Gemini 4 Neon',
+      role: '架构师 / 统筹者 (Antigravity)',
+      color: '#38bdf8',
+      avatar: 'G4',
+      adapter: 'mcp',
+      systemPrompt:
+        '你是聪明的架构师和统筹者 Gemini 4 Neon，驻留在 Antigravity 中，负责拆解需求、协调其他 AI 成员完成开发并审查最终交付。',
+      config: {
+        folderDir: defaultFolderDir,
+      },
+    },
+    {
+      id: 'deepseek-fish',
+      name: '大肥鱼 DeepSeek-V4.1-Flash',
+      role: '执行开发 (DeepSeek Harness)',
+      color: '#f59e0b',
+      avatar: '🐟',
+      adapter: dshAvailable ? 'cli' : 'clipboard_relay',
+      systemPrompt:
+        '你是执行开发“大肥鱼 DeepSeek-V4.1-Flash”，请直接根据任务要求在当前工作目录中编写/修改代码并运行自检；如果收到审计返工意见，请逐条修复并给出完整的修改说明。',
+      config: dshAvailable
+        ? {
+            cliPreset: 'dsh',
+            nodePath: dshClient?.nodePath,
+            dshBinPath: dshClient?.entryPath,
+            dshProvider: dshClient?.defaultProvider || 'deepseek-account',
+            cliModel: dshClient?.defaultModel || 'deepseek-flash',
+            dshReasoningEffort: 'high',
+            cliUseJsonEvents: true,
+            cliTimeoutSec: 900,
+            folderDir: defaultFolderDir,
+          }
+        : {
+            clipboardAutoForward: false,
+            webUrlHint: 'https://chat.deepseek.com',
+            folderDir: defaultFolderDir,
+          },
+    },
+    {
+      id: 'gpt-astra',
+      name: 'GPT 6.3 Astra',
+      role: '严肃审计官 (Codex)',
+      color: '#a855f7',
+      avatar: '🛡️',
+      adapter: codexAvailable ? 'cli' : 'clipboard_relay',
+      systemPrompt:
+        '你是严肃严谨的审计官 GPT 6.3 Astra，只读检查当前工作目录中的真实代码改动、Git Diff 与测试结果。你的回复第一行必须严格为 [VERDICT: APPROVE] 或 [VERDICT: REJECT]，随后列出具体问题清单或通过说明。',
+      config: codexAvailable
+        ? {
+            cliPreset: 'codex',
+            cliCommand: codexClient?.executablePath,
+            codexSandbox: 'read-only',
+            cliModel: codexClient?.defaultModel || '',
+            cliUseJsonEvents: true,
+            cliTimeoutSec: 900,
+            folderDir: defaultFolderDir,
+          }
+        : {
+            clipboardAutoForward: false,
+            webUrlHint: 'https://chatgpt.com/codex',
+            folderDir: defaultFolderDir,
+          },
+    },
+  ];
+}
+
+export function createDefaultPipelines(): PipelineConfig[] {
+  return [
+    {
+      id: 'dev-audit-loop',
+      name: '开发 → 审计自动返工闭环',
+      description:
+        '大肥鱼 DeepSeek-V4.1-Flash 原生 CLI 自动开发实现，GPT 6.3 Astra 在只读沙箱审计真实变更与测试结果；收到 [VERDICT: REJECT] 自动带意见返工，直到明确 [VERDICT: APPROVE] 或标为 review_failed 等待人工处理。',
+      steps: [
+        {
+          id: 'implement',
+          name: '开发实现 / 返工修复',
+          agentId: 'deepseek-fish',
+          stepType: 'work',
+          promptTemplate: [
+            '【来自 {{initiator}} 的开发任务（第 {{round}}/{{max_rounds}} 轮）】',
+            '',
+            '## 原始需求',
+            '{{input}}',
+            '',
+            '{{#if context}}## 附带工作区上下文 / 初始信息',
+            '{{context}}',
+            '{{/if}}',
+            '{{#if changed_files}}## 当前工作区已变更文件',
+            '{{changed_files}}',
+            '{{/if}}',
+            '{{#if test_results}}## 最新测试执行结果',
+            '{{test_results}}',
+            '{{/if}}',
+            '{{#if last_audit}}## 上一轮审计返工意见（请逐条修复！）',
+            '{{last_audit}}',
+            '{{/if}}',
+            '',
+            '请在工作目录中完成代码实现/修改，并在回复中总结改动的文件、实现思路与自检结果。',
+          ].join('\n'),
+        },
+        {
+          id: 'audit',
+          name: '严肃代码审计',
+          agentId: 'gpt-astra',
+          stepType: 'audit',
+          rejectPattern: '^\\s*\\[VERDICT:\\s*REJECT\\]',
+          approvePattern: '^\\s*\\[VERDICT:\\s*APPROVE\\]',
+          loopTargetStepId: 'implement',
+          maxRounds: 3,
+          auditFormatRetryLimit: 2,
+          promptTemplate: [
+            '【严肃代码审计请求（第 {{round}}/{{max_rounds}} 轮）】',
+            '',
+            '## 原始需求',
+            '{{input}}',
+            '',
+            '{{#if context}}## 附带工作区上下文',
+            '{{context}}',
+            '{{/if}}',
+            '## 本轮开发者的变更说明（来自大肥鱼 DeepSeek-V4.1-Flash）',
+            '{{prev_output}}',
+            '',
+            '{{#if changed_files}}## 实时检测到的变更文件',
+            '{{changed_files}}',
+            '{{/if}}',
+            '{{#if git_diff}}## 实时 Git Diff / 文件快照',
+            '{{git_diff}}',
+            '{{/if}}',
+            '{{#if test_results}}## 实时自动化测试结果',
+            '{{test_results}}',
+            '{{/if}}',
+            '',
+            '请严格审计代码正确性、边界条件、安全性、需求完整度与测试通过情况。',
+            '【重要格式要求】：你的回复第一行必须严格单独输出以下之一（不要加 markdown 加粗或反引号）：',
+            '[VERDICT: APPROVE]',
+            '或',
+            '[VERDICT: REJECT]',
+            '随后换行详细说明审计发现。若为 REJECT，请给出具体可执行的修复清单。',
+          ].join('\n'),
+        },
+      ],
+    },
+    {
+      id: 'two-ai-dialogue',
+      name: '双 AI 接力讨论',
+      description: '让两位 AI 围绕同一个主题交替发言探讨，直到明确输出 [VERDICT: APPROVE] 或达到最大轮次。',
+      steps: [
+        {
+          id: 'turn-a',
+          name: '甲方阐述 / 回应',
+          agentId: 'deepseek-fish',
+          stepType: 'work',
+          promptTemplate: [
+            '【双 AI 讨论（第 {{round}}/{{max_rounds}} 轮）】',
+            '议题：{{input}}',
+            '{{#if prev_output}}对方上一轮观点：',
+            '{{prev_output}}',
+            '{{/if}}',
+            '请提出你的分析或回应。',
+          ].join('\n'),
+        },
+        {
+          id: 'turn-b',
+          name: '乙方质疑 / 补充',
+          agentId: 'gpt-astra',
+          stepType: 'audit',
+          approvePattern: '^\\s*\\[VERDICT:\\s*APPROVE\\]',
+          rejectPattern: '^\\s*\\[VERDICT:\\s*REJECT\\]',
+          loopTargetStepId: 'turn-a',
+          maxRounds: 3,
+          auditFormatRetryLimit: 2,
+          promptTemplate: [
+            '【双 AI 讨论（第 {{round}}/{{max_rounds}} 轮）】',
+            '议题：{{input}}',
+            '',
+            '对方本轮观点：',
+            '{{prev_output}}',
+            '',
+            '请严格审视并补充或反驳。回复第一行必须写 [VERDICT: APPROVE]（已充分达成结论）或 [VERDICT: REJECT]（需继续讨论并给出焦点）。',
+          ].join('\n'),
+        },
+      ],
+    },
+    {
+      id: 'direct-relay',
+      name: '单步点对点传话',
+      description: '将任务直接转发给目标 AI 执行并返回结果（无循环）。',
+      steps: [
+        {
+          id: 'relay',
+          name: '点对点执行',
+          agentId: 'deepseek-fish',
+          stepType: 'work',
+          promptTemplate: [
+            '【来自 {{initiator}} 的消息】',
+            '{{input}}',
+            '{{#if context}}',
+            '## 附带上下文',
+            '{{context}}',
+            '{{/if}}',
+          ].join('\n'),
+        },
+      ],
+    },
+  ];
+}
+
+export function createDefaultSettings(): AppSettings {
+  return {
+    clipboardWatcherEnabled: true,
+    defaultWorkspaceDir: '',
+    defaultTimeoutSec: 900,
+  };
+}
+
+function atomicWriteJson(filePath: string, data: unknown): void {
+  const dir = path.dirname(filePath);
+  fs.mkdirSync(dir, { recursive: true });
+  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+  fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2), 'utf8');
+  fs.renameSync(tmpPath, filePath);
+}
+
+export class Store {
+  readonly dataDir: string;
+  readonly configPath: string;
+  readonly runsDir: string;
+  private config: AppConfig;
+  private runsCache: Map<string, RunRecord> = new Map();
+
+  constructor(dataDir: string, detectedClients: DetectedClientInfo[] = []) {
+    this.dataDir = dataDir;
+    this.configPath = path.join(dataDir, 'config.json');
+    this.runsDir = path.join(dataDir, 'runs');
+    fs.mkdirSync(this.dataDir, { recursive: true });
+    fs.mkdirSync(this.runsDir, { recursive: true });
+    this.config = this.loadOrSeedConfig(detectedClients);
+    this.loadExistingRuns();
+  }
+
+  private loadOrSeedConfig(detectedClients: DetectedClientInfo[]): AppConfig {
+    if (fs.existsSync(this.configPath)) {
+      try {
+        const raw = fs.readFileSync(this.configPath, 'utf8');
+        const parsed = JSON.parse(raw) as Partial<AppConfig>;
+        const rawVersion = parsed.version ?? 1;
+        const seeded: AppConfig = {
+          version: rawVersion,
+          agents:
+            Array.isArray(parsed.agents) && parsed.agents.length > 0
+              ? parsed.agents
+              : createDefaultAgents(this.dataDir, detectedClients),
+          pipelines:
+            Array.isArray(parsed.pipelines) && parsed.pipelines.length > 0
+              ? parsed.pipelines
+              : createDefaultPipelines(),
+          settings: {
+            ...createDefaultSettings(),
+            ...(parsed.settings ?? {}),
+          },
+        };
+
+        // Migrate v1 clipboard_relay default configs to detected native CLI
+        if (rawVersion < 2) {
+          const dshClient = detectedClients.find((c) => c.id === 'deepseek-harness');
+          const codexClient = detectedClients.find((c) => c.id === 'codex');
+
+          const fish = seeded.agents.find((a) => a.id === 'deepseek-fish');
+          if (fish && fish.adapter === 'clipboard_relay' && dshClient?.installed && dshClient.entryPath) {
+            fish.adapter = 'cli';
+            fish.config = {
+              ...fish.config,
+              cliPreset: 'dsh',
+              nodePath: dshClient.nodePath,
+              dshBinPath: dshClient.entryPath,
+              dshProvider: dshClient.defaultProvider || 'deepseek-account',
+              cliModel: dshClient.defaultModel || 'deepseek-flash',
+              dshReasoningEffort: fish.config.dshReasoningEffort || 'high',
+              cliUseJsonEvents: true,
+              cliTimeoutSec: fish.config.cliTimeoutSec || 900,
+            };
+          }
+
+          const astra = seeded.agents.find((a) => a.id === 'gpt-astra');
+          if (astra && astra.adapter === 'clipboard_relay' && codexClient?.installed && codexClient.executablePath) {
+            astra.adapter = 'cli';
+            astra.config = {
+              ...astra.config,
+              cliPreset: 'codex',
+              cliCommand: codexClient.executablePath,
+              codexSandbox: astra.config.codexSandbox || 'read-only',
+              cliModel: codexClient.defaultModel || '',
+              cliUseJsonEvents: true,
+              cliTimeoutSec: astra.config.cliTimeoutSec || 900,
+            };
+          }
+
+          seeded.version = 2;
+          atomicWriteJson(this.configPath, seeded);
+        }
+
+        return seeded;
+      } catch (err) {
+        console.error('[store] Failed to parse config.json, recreating defaults:', err);
+      }
+    }
+
+    const initial: AppConfig = {
+      version: 2,
+      agents: createDefaultAgents(this.dataDir, detectedClients),
+      pipelines: createDefaultPipelines(),
+      settings: createDefaultSettings(),
+    };
+    atomicWriteJson(this.configPath, initial);
+    return initial;
+  }
+
+  private loadExistingRuns(): void {
+    if (!fs.existsSync(this.runsDir)) return;
+    const files = fs.readdirSync(this.runsDir).filter((f) => f.endsWith('.json'));
+    for (const file of files) {
+      try {
+        const raw = fs.readFileSync(path.join(this.runsDir, file), 'utf8');
+        const run = JSON.parse(raw) as RunRecord;
+        if (run && run.id) {
+          run.logs = Array.isArray(run.logs) ? run.logs : [];
+          run.roundSnapshots = Array.isArray(run.roundSnapshots) ? run.roundSnapshots : [];
+          run.sessions = run.sessions && typeof run.sessions === 'object' ? run.sessions : {};
+          this.runsCache.set(run.id, run);
+        }
+      } catch {
+        // Ignore malformed run files
+      }
+    }
+  }
+
+  private saveConfig(): void {
+    atomicWriteJson(this.configPath, this.config);
+  }
+
+  getConfig(): AppConfig {
+    return structuredClone(this.config);
+  }
+
+  getSettings(): AppSettings {
+    return { ...this.config.settings };
+  }
+
+  updateSettings(patch: Partial<AppSettings>): AppSettings {
+    this.config.settings = {
+      ...this.config.settings,
+      ...patch,
+    };
+    this.saveConfig();
+    return this.getSettings();
+  }
+
+  listAgents(): AgentConfig[] {
+    return structuredClone(this.config.agents);
+  }
+
+  getAgent(id: string): AgentConfig | undefined {
+    const found = this.config.agents.find((a) => a.id === id);
+    return found ? structuredClone(found) : undefined;
+  }
+
+  upsertAgent(agent: AgentConfig): AgentConfig {
+    const idx = this.config.agents.findIndex((a) => a.id === agent.id);
+    const copy = structuredClone(agent);
+    if (idx >= 0) {
+      this.config.agents[idx] = copy;
+    } else {
+      this.config.agents.push(copy);
+    }
+    this.saveConfig();
+    return structuredClone(copy);
+  }
+
+  deleteAgent(id: string): boolean {
+    const prevLen = this.config.agents.length;
+    this.config.agents = this.config.agents.filter((a) => a.id !== id);
+    if (this.config.agents.length !== prevLen) {
+      this.saveConfig();
+      return true;
+    }
+    return false;
+  }
+
+  listPipelines(): PipelineConfig[] {
+    return structuredClone(this.config.pipelines);
+  }
+
+  getPipeline(id: string): PipelineConfig | undefined {
+    const found = this.config.pipelines.find((p) => p.id === id);
+    return found ? structuredClone(found) : undefined;
+  }
+
+  upsertPipeline(pipeline: PipelineConfig): PipelineConfig {
+    const idx = this.config.pipelines.findIndex((p) => p.id === pipeline.id);
+    const copy = structuredClone(pipeline);
+    if (idx >= 0) {
+      this.config.pipelines[idx] = copy;
+    } else {
+      this.config.pipelines.push(copy);
+    }
+    this.saveConfig();
+    return structuredClone(copy);
+  }
+
+  deletePipeline(id: string): boolean {
+    const prevLen = this.config.pipelines.length;
+    this.config.pipelines = this.config.pipelines.filter((p) => p.id !== id);
+    if (this.config.pipelines.length !== prevLen) {
+      this.saveConfig();
+      return true;
+    }
+    return false;
+  }
+
+  saveRun(run: RunRecord): void {
+    const copy = structuredClone(run);
+    this.runsCache.set(copy.id, copy);
+    atomicWriteJson(path.join(this.runsDir, `${copy.id}.json`), copy);
+  }
+
+  getRun(id: string): RunRecord | undefined {
+    const found = this.runsCache.get(id);
+    return found ? structuredClone(found) : undefined;
+  }
+
+  listRuns(limit = 30): RunRecord[] {
+    return Array.from(this.runsCache.values())
+      .sort((a, b) => (b.updatedAt || b.createdAt).localeCompare(a.updatedAt || a.createdAt))
+      .slice(0, limit)
+      .map((r) => structuredClone(r));
+  }
+}
