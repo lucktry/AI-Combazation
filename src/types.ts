@@ -77,11 +77,47 @@ export interface ProjectRecord {
   name: string;
   path: string;
   description?: string;
+  requirements?: string;
   techStack?: string;
+  conventions?: string;
+  decisions?: string;
+  knownIssues?: string;
+  preferences?: string;
+  defaultRoles?: Record<string, string>;
   pinned?: boolean;
   archived?: boolean;
   lastUsedAt: string;
   createdAt: string;
+}
+
+export interface CheckpointMeta {
+  id: string;
+  runId: string;
+  label: string;
+  stage: 'pre_run' | 'pre_round' | 'pre_final_fix' | 'pre_restore' | 'manual';
+  round: number;
+  createdAt: string;
+  fileCount: number;
+  totalBytes: number;
+  isGitRepo: boolean;
+  preExistingDirtyFiles: string[];
+  summary?: string;
+}
+
+export interface CheckpointRestorePreview {
+  checkpoint: CheckpointMeta;
+  willRestore: string[];
+  willDelete: string[];
+  unchangedCount: number;
+  protectedPreExisting: string[];
+  externalDirtyConflicts: string[];
+  warnings: string[];
+}
+
+export interface WorkspaceLockInfo {
+  workspaceDir: string;
+  activeRunId: string;
+  queuedRunIds: string[];
 }
 
 export type AgentConnectionState =
@@ -309,6 +345,7 @@ export interface DeliverySummary {
 
 export interface RunRecord {
   id: string;
+  projectId?: string;
   title?: string;
   pinned?: boolean;
   archived?: boolean;
@@ -317,6 +354,7 @@ export interface RunRecord {
   reviewTargetFiles?: string[];
   roleAssignments?: Record<string, string>;
   sourceRunId?: string;
+  checkpoints?: CheckpointMeta[];
   finalFixByAuditor?: boolean;
   finalFixRound?: number;
   finalFixMaxRounds?: number;

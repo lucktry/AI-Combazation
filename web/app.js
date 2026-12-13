@@ -160,6 +160,7 @@
     projects: [],
     runs: [],
     pendingTasks: [],
+    workspaceLocks: [],
     settings: {
       clipboardWatcherEnabled: true,
       defaultWorkspaceDir: '',
@@ -188,6 +189,10 @@
     previewViewport: 'desktop',
     testingAgents: new Set(),
     workspaceCache: new Map(), // runId -> workspace API response
+    chatMode: 'group', // 'group' | 'private'
+    chatPrivateAgentId: '',
+    chatQuote: null, // { id, author, preview } | null
+    attachProjectContext: true,
 
     // Home Composer Drafts (auto-saved to localStorage, never clobbered by background WS events)
     draft: {
@@ -306,6 +311,7 @@
     if (Array.isArray(snap.projects)) state.projects = snap.projects;
     if (Array.isArray(snap.runs)) state.runs = snap.runs;
     if (Array.isArray(snap.pendingTasks)) state.pendingTasks = snap.pendingTasks;
+    if (Array.isArray(snap.workspaceLocks)) state.workspaceLocks = snap.workspaceLocks;
     if (snap.settings) {
       state.settings = { ...state.settings, ...snap.settings };
       if (!localStorage.getItem(LS.theme) && snap.settings.theme) {
@@ -344,10 +350,27 @@
       if (state.route.page === 'team' || state.route.page === 'settings') renderCurrentPage();
       return;
     }
+    if (event === 'workspace:locks' && Array.isArray(payload)) {
+      state.workspaceLocks = payload;
+      if (state.route.page === 'history') renderCurrentPage();
+      return;
+    }
     if (event === 'run:updated' && payload && payload.id) {
       const idx = state.runs.findIndex((r) => r.id === payload.id);
+      const prevStatus = idx >= 0 ? state.runs[idx]?.status : null;
       if (idx >= 0) state.runs[idx] = payload;
       else state.runs.unshift(payload);
+      if (
+        prevStatus &&
+        prevStatus !== payload.status &&
+        (state.route.page !== 'run' || state.route.id !== payload.id)
+      ) {
+        if (payload.status === 'completed') {
+          showToast(`后台任务「${payload.title || payload.pipelineName}」已完成交付`, 'success');
+        } else if (payload.status === 'failed') {
+          showToast(`后台任务「${payload.title || payload.pipelineName}」执行异常，请查看诊断`, 'error');
+        }
+      }
       renderSidebarLists();
       renderTopBar();
       renderResumeBanner();
@@ -614,7 +637,7 @@
       { id: 'projects', label: '项目管理', ic: 'folder' },
       { id: 'team', label: 'AI 团队', ic: 'users' },
       { id: 'workflows', label: '工作流', ic: 'workflow' },
-      { id: 'history', label: '任务历史', ic: 'history', badge: runningCount > 0 ? `${runningCount} 运行中` : '' },
+      { id: 'history', label: '任务中心', ic: 'history', badge: runningCount > 0 ? `${runningCount} 运行中` : '' },
       { id: 'delivery', label: '文件与成果', ic: 'package' },
       { id: 'settings', label: '系统设置', ic: 'settings' },
     ];
@@ -732,7 +755,7 @@
         projects: '项目管理',
         team: 'AI 团队',
         workflows: '工作流',
-        history: '任务历史',
+        history: '任务中心',
         delivery: '文件与成果',
         settings: '系统设置',
       };
@@ -949,6 +972,20 @@
 
     const readOnlyCapAgents = state.agents.filter((a) => getAgentReadOnlyInfo(a.id).canEnforce);
 
+    const matchedProject =
+      d.workspaceMode === 'selected' && d.workspacePath
+        ? state.projects.find((p) => p.path.toLowerCase() === d.workspacePath.toLowerCase())
+        : null;
+    const matchedProjHasContext = Boolean(
+      matchedProject &&
+        (matchedProject.requirements ||
+          matchedProject.techStack ||
+          matchedProject.conventions ||
+          matchedProject.decisions ||
+          matchedProject.knownIssues ||
+          matchedProject.preferences)
+    );
+
     return `
       <div class="home-wrap">
         <div class="home-hero">
@@ -1015,6 +1052,19 @@
               <option value="create_new">新建项目目录...</option>
             </select>
           </div>
+          ${
+            matchedProject
+              ? `
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;font-size:12px;margin-top:-4px;">
+              <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;" class="muted">
+                <input type="checkbox" ${state.attachProjectContext ? 'checked' : ''} onchange="window.appUI.toggleAttachProjectContext(this.checked)" />
+                <span>${matchedProjHasContext ? `自动附加「${escapeHtml(matchedProject.name)}」项目上下文（已按项目隔离）` : `已绑定项目「${escapeHtml(matchedProject.name)}」（暂未填写项目上下文）`}</span>
+              </label>
+              <button class="link-btn" style="font-size:12px;" onclick="window.appUI.openProjectContextModal(${jsArg(matchedProject.id)})">编辑项目上下文</button>
+            </div>
+          `
+              : ''
+          }
 
           <!-- Compact Single-Row Collaboration Mode Selector -->
           <div style="display:flex;flex-direction:column;gap:6px;">
@@ -1737,25 +1787,38 @@
               const senderRole = isUser ? '任务发起者' : msg.fromAgentId === 'hub' ? '自动验收校验' : sender?.role || (msg.role === 'audit' ? '代码审计员' : 'AI 成员');
               const avatarBg = isUser ? 'var(--primary)' : msg.fromAgentId === 'hub' ? 'var(--warning)' : sender?.color || '#3b82f6';
               const avatarText = isUser ? '我' : msg.fromAgentId === 'hub' ? '门' : agentMonogram(sender);
+              const chatKind = msg.metadata?.chatKind || '';
+              const isPrivate = chatKind === 'private';
+              const isForward = chatKind === 'forward';
+              const isSummary = chatKind === 'summary';
               const phaseTag =
                 msg.stepId === 'auditor-fix'
                   ? `<span class="badge badge-primary" style="font-size:11px;">收尾修复 #${msg.metadata?.finalFixRound || 1}</span>`
                   : msg.stepId === 'final-audit'
                     ? `<span class="badge badge-purple" style="font-size:11px;">独立最终复审 #${msg.metadata?.finalFixRound || 1}</span>`
-                    : msg.round > 0
-                      ? `<span class="badge badge-muted" style="font-size:11px;">第 ${msg.round} 轮</span>`
-                      : '';
+                    : isPrivate
+                      ? `<span class="badge badge-purple" style="font-size:11px;">单独私聊</span>`
+                      : isForward
+                        ? `<span class="badge badge-primary" style="font-size:11px;">消息转交</span>`
+                        : isSummary
+                          ? `<span class="badge badge-success" style="font-size:11px;">协作结论汇总</span>`
+                          : msg.round > 0
+                            ? `<span class="badge badge-muted" style="font-size:11px;">第 ${msg.round} 轮</span>`
+                            : '';
               const verdictBadge =
                 msg.verdict === 'APPROVE'
                   ? `<span class="badge badge-success">审计通过</span>`
                   : msg.verdict === 'REJECT'
                     ? `<span class="badge badge-warning">退回返工</span>`
                     : '';
+              const quoteBlockHtml = msg.metadata?.quotePreview
+                ? `<div class="chat-bubble-quote"><strong>引用 ${escapeHtml(msg.metadata.quoteAuthor || '成员')}：</strong>${escapeHtml(msg.metadata.quotePreview)}</div>`
+                : '';
 
               return `
                 <div class="chat-msg">
                   <div class="chat-avatar" style="background:${escapeHtml(avatarBg)};">${escapeHtml(avatarText)}</div>
-                  <div class="chat-bubble ${isUser ? 'user-bubble' : ''}">
+                  <div class="chat-bubble ${isUser ? 'user-bubble' : ''} ${isPrivate ? 'private-bubble' : ''} ${isSummary ? 'summary-bubble' : ''}">
                     <div class="chat-bubble-head">
                       <div class="chat-sender">
                         <span class="chat-sender-name">${escapeHtml(senderName)}</span>
@@ -1767,7 +1830,13 @@
                         ${escapeHtml(formatRelativeTime(msg.timestamp))}${msg.durationMs ? ` · 耗时 ${escapeHtml(formatDuration(msg.durationMs))}` : ''}
                       </span>
                     </div>
+                    ${quoteBlockHtml}
                     <div class="chat-content">${escapeHtml(msg.content)}</div>
+                    <div class="chat-bubble-actions">
+                      <button class="btn btn-ghost btn-xs" onclick="window.appUI.setChatQuote(${jsArg(run.id)}, ${jsArg(msg.id)})">引用回复</button>
+                      <button class="btn btn-ghost btn-xs" onclick="window.appUI.openForwardMessageModal(${jsArg(run.id)}, ${jsArg(msg.id)})">转交给成员</button>
+                      <button class="btn btn-ghost btn-xs" onclick="window.appUI.copyMessageText(${jsArg(run.id)}, ${jsArg(msg.id)})">复制内容</button>
+                    </div>
                     ${
                       state.uiMode === 'pro' && msg.metadata
                         ? `
@@ -1785,41 +1854,92 @@
             .join('')}
         </div>
 
-        <!-- FIXED BOTTOM CHAT COMPOSER / LIVE CONTROLS -->
+        <!-- FIXED BOTTOM MULTI-AI GROUP CHAT COMPOSER / LIVE CONTROLS -->
         <div class="chat-composer">
-          <input
-            id="runChatInput"
-            type="text"
-            class="chat-composer-input"
-            value="${escapeHtml(state.draft.chatInput)}"
-            placeholder="${
+          <div class="chat-composer-tools">
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+              <div class="segmented" style="padding:1px;">
+                <button class="seg-btn ${state.chatMode === 'group' ? 'active' : ''}" style="padding:2px 8px;font-size:11.5px;" onclick="window.appUI.setChatMode('group')">群聊 / @成员</button>
+                <button class="seg-btn ${state.chatMode === 'private' ? 'active' : ''}" style="padding:2px 8px;font-size:11.5px;" onclick="window.appUI.setChatMode('private')">单独私聊</button>
+              </div>
+              ${
+                state.chatMode === 'private'
+                  ? `<select class="select select-sm" style="padding:2px 8px;font-size:12px;" onchange="window.appUI.setChatPrivateAgent(this.value)">${renderAgentOptions(state.chatPrivateAgentId || state.agents[0]?.id || '')}</select>`
+                  : `<button class="mention-chip" onclick="window.appUI.insertMention('所有成员')">@所有成员</button>
+                     ${state.agents
+                       .map(
+                         (a) =>
+                           `<button class="mention-chip" onclick="window.appUI.insertMention(${jsArg(a.id)})">@${escapeHtml(a.name.split(/\s+/)[0])}</button>`
+                       )
+                       .join('')}`
+              }
+            </div>
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+              <button class="btn btn-ghost btn-xs" onclick="window.appUI.summarizeRun(${jsArg(run.id)})">${icon('fileText', 'svg-icon-sm')}<span>汇总协作结论</span></button>
+              ${
+                run.workspaceDir
+                  ? `<button class="btn btn-ghost btn-xs" onclick="window.appUI.openInspectorTab('checkpoints')">${icon('history', 'svg-icon-sm')}<span>检查点 (${(run.checkpoints || []).length})</span></button>`
+                  : ''
+              }
+            </div>
+          </div>
+          ${
+            state.chatQuote
+              ? `
+            <div class="chat-quote-strip">
+              <span class="truncate"><strong>引用 ${escapeHtml(state.chatQuote.author)}：</strong>${escapeHtml(state.chatQuote.preview)}</span>
+              <button class="icon-btn" title="取消引用" onclick="window.appUI.clearChatQuote()">${icon('x', 'svg-icon-sm')}</button>
+            </div>
+          `
+              : ''
+          }
+          <div class="chat-composer-row">
+            <input
+              id="runChatInput"
+              type="text"
+              class="chat-composer-input"
+              value="${escapeHtml(state.draft.chatInput)}"
+              placeholder="${
+                state.chatMode === 'private'
+                  ? `向 ${escapeHtml(getAgent(state.chatPrivateAgentId || state.agents[0]?.id)?.name || '成员')} 发送单独私聊消息...`
+                  : isActive
+                    ? '输入补充要求，或用 @成员 立即点名对话...'
+                    : run.status === 'review_failed'
+                      ? '输入 @成员 发起群聊讨论，或输入接管修复说明在原工作区继续...'
+                      : '输入 @成员 在群聊中讨论，或直接输入补充要求基于当前成果继续修改...'
+              }"
+              oninput="window.appUI.setDraft('chatInput', this.value)"
+              onkeydown="if(event.key==='Enter'){event.preventDefault();window.appUI.sendRunMessage(${jsArg(run.id)});}"
+            />
+            <button class="btn btn-primary btn-sm" onclick="window.appUI.sendRunMessage(${jsArg(run.id)})">
+              ${icon('send', 'svg-icon-sm')}<span>${
+                state.chatMode === 'private'
+                  ? '发送私聊'
+                  : /@(all|所有成员|全体成员|所有人|\S+)/i.test(state.draft.chatInput || '')
+                    ? '发送群聊'
+                    : isActive
+                      ? '发送补充要求'
+                      : run.status === 'review_failed'
+                        ? '接管继续处理'
+                        : '继续修改'
+              }</span>
+            </button>
+            ${
+              run.status === 'running'
+                ? `<button class="btn btn-secondary btn-sm" onclick="window.appUI.runControl(${jsArg(run.id)}, 'pause')">${icon('pause', 'svg-icon-sm')}<span>暂停</span></button>`
+                : ''
+            }
+            ${
+              run.status === 'paused'
+                ? `<button class="btn btn-secondary btn-sm" onclick="window.appUI.runControl(${jsArg(run.id)}, 'resume')">${icon('play', 'svg-icon-sm')}<span>继续</span></button>`
+                : ''
+            }
+            ${
               isActive
-                ? '随时输入补充要求或人工指导，将在下一轮/下一步注入...'
-                : run.status === 'review_failed'
-                  ? '输入接管指令（如“由审计模型直接修改收尾”或具体修复说明），将在原工作区直接继续...'
-                  : '输入补充修改要求，点击右侧基于当前任务发起继续修改...'
-            }"
-            oninput="window.appUI.setDraft('chatInput', this.value)"
-            onkeydown="if(event.key==='Enter'){event.preventDefault();window.appUI.sendRunMessage(${jsArg(run.id)});}"
-          />
-          <button class="btn btn-primary btn-sm" onclick="window.appUI.sendRunMessage(${jsArg(run.id)})">
-            ${icon('send', 'svg-icon-sm')}<span>${isActive ? '发送补充要求' : run.status === 'review_failed' ? '接管继续处理' : '继续修改'}</span>
-          </button>
-          ${
-            run.status === 'running'
-              ? `<button class="btn btn-secondary btn-sm" onclick="window.appUI.runControl(${jsArg(run.id)}, 'pause')">${icon('pause', 'svg-icon-sm')}<span>暂停</span></button>`
-              : ''
-          }
-          ${
-            run.status === 'paused'
-              ? `<button class="btn btn-secondary btn-sm" onclick="window.appUI.runControl(${jsArg(run.id)}, 'resume')">${icon('play', 'svg-icon-sm')}<span>继续</span></button>`
-              : ''
-          }
-          ${
-            isActive
-              ? `<button class="btn btn-danger btn-sm" onclick="window.appUI.runControl(${jsArg(run.id)}, 'abort')">${icon('square', 'svg-icon-sm')}<span>中止</span></button>`
-              : ''
-          }
+                ? `<button class="btn btn-danger btn-sm" onclick="window.appUI.runControl(${jsArg(run.id)}, 'abort')">${icon('square', 'svg-icon-sm')}<span>中止</span></button>`
+                : ''
+            }
+          </div>
         </div>
       </div>
     `;
@@ -1856,6 +1976,7 @@
       { id: 'progress', label: '执行进度', core: true },
       { id: 'files', label: '文件树', core: false },
       { id: 'changes', label: '文件变更', core: true },
+      { id: 'checkpoints', label: '检查点', core: true },
       { id: 'diff', label: isPro ? 'Git Diff' : '代码对比', core: false },
       { id: 'tests', label: '测试结果', core: true },
       { id: 'audit', label: '审计意见', core: true },
@@ -1958,6 +2079,40 @@
           }
         `;
       }
+    } else if (state.inspectorTab === 'checkpoints') {
+      const cps = Array.isArray(run.checkpoints) ? [...run.checkpoints].reverse() : [];
+      bodyHtml = `
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+          <strong>代码检查点（${cps.length}）</strong>
+          ${
+            run.workspaceDir
+              ? `<button class="btn btn-secondary btn-xs" onclick="window.appUI.createManualCheckpoint(${jsArg(run.id)})">${icon('plus', 'svg-icon-sm')}<span>创建快照</span></button>`
+              : ''
+          }
+        </div>
+        <div class="muted" style="font-size:12px;">每轮 AI 修改代码前均会自动保存可恢复检查点；回退前会预览影响范围并自动创建防误操作备份。</div>
+        ${
+          cps.length > 0
+            ? cps
+                .map(
+                  (cp) => `
+              <div class="checkpoint-item">
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
+                  <strong style="font-size:13px;">${escapeHtml(cp.label)}</strong>
+                  <span class="badge badge-muted">${cp.fileCount} 文件</span>
+                </div>
+                <div class="subtle" style="font-size:11.5px;">${escapeHtml(formatRelativeTime(cp.createdAt))} · ${(cp.totalBytes / 1024).toFixed(1)} KB${cp.summary ? ` · ${escapeHtml(cp.summary)}` : ''}</div>
+                <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:2px;">
+                  <button class="btn btn-secondary btn-xs" onclick="window.appUI.openCheckpointDiffModal(${jsArg(run.id)}, ${jsArg(cp.id)})">对比当前 Diff</button>
+                  <button class="btn btn-primary btn-xs" onclick="window.appUI.openCheckpointRestoreModal(${jsArg(run.id)}, ${jsArg(cp.id)})">预览并回退</button>
+                </div>
+              </div>
+            `
+                )
+                .join('')
+            : `<div class="muted">该任务暂未保存代码检查点。${run.workspaceDir ? '可点击上方“创建快照”手动保存当前目录状态。' : ''}</div>`
+        }
+      `;
     } else if (state.inspectorTab === 'diff') {
       const diffText =
         wsInfo?.gitDiff ||
@@ -2028,13 +2183,20 @@
         }
       `;
     } else if (state.inspectorTab === 'preview') {
+      const vpWidthMap = { desktop: '100%', tablet: '768px', mobile: '390px' };
       if (wsInfo?.previewUrl) {
         bodyHtml = `
-          <div style="display:flex;justify-content:space-between;align-items:center;">
-            <span class="muted">检测到网页入口：<code>${escapeHtml(wsInfo.previewEntry)}</code></span>
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap;">
+            <div class="segmented" style="padding:1px;">
+              <button class="seg-btn ${state.previewViewport === 'desktop' ? 'active' : ''}" style="padding:2px 6px;font-size:11px;" onclick="window.appUI.setPreviewViewport('desktop')">桌面</button>
+              <button class="seg-btn ${state.previewViewport === 'tablet' ? 'active' : ''}" style="padding:2px 6px;font-size:11px;" onclick="window.appUI.setPreviewViewport('tablet')">平板</button>
+              <button class="seg-btn ${state.previewViewport === 'mobile' ? 'active' : ''}" style="padding:2px 6px;font-size:11px;" onclick="window.appUI.setPreviewViewport('mobile')">手机</button>
+            </div>
             <a class="link-btn" href="${escapeHtml(wsInfo.previewUrl)}" target="_blank" rel="noopener">新窗口打开</a>
           </div>
-          <iframe src="${escapeHtml(wsInfo.previewUrl)}" style="width:100%;height:380px;border:1px solid var(--border);border-radius:10px;background:#fff;" title="本地网页成果预览"></iframe>
+          <div style="overflow-x:auto;border:1px solid var(--border);border-radius:10px;background:#fff;display:flex;justify-content:center;">
+            <iframe src="${escapeHtml(wsInfo.previewUrl)}" style="width:${vpWidthMap[state.previewViewport] || '100%'};max-width:100%;height:380px;border:none;background:#fff;" title="本地网页成果预览"></iframe>
+          </div>
         `;
       } else {
         bodyHtml = `<div class="muted">当前任务目录中未检测到 <code>index.html</code> 网页入口。</div>`;
@@ -2231,6 +2393,7 @@
                 : `<button class="btn btn-secondary btn-sm" disabled title="目录中未检测到 index.html">${icon('eye', 'svg-icon-sm')}<span>暂无网页预览</span></button>`
             }
             <button class="btn btn-secondary btn-sm" onclick="window.appUI.openInspectorTab('diff')">${icon('gitCompare', 'svg-icon-sm')}<span>查看代码变更</span></button>
+            <button class="btn btn-secondary btn-sm" onclick="window.appUI.openInspectorTab('checkpoints')">${icon('history', 'svg-icon-sm')}<span>检查点与回退 (${(run.checkpoints || []).length})</span></button>
             <a class="btn btn-secondary btn-sm" href="/api/runs/${encodeURIComponent(run.id)}/export" download="${escapeHtml(run.id)}.md">${icon('download', 'svg-icon-sm')}<span>导出完整报告</span></a>
             <button class="btn btn-secondary btn-sm" onclick="window.appUI.continueFromRun(${jsArg(run.id)}, 'modify')">${icon('edit', 'svg-icon-sm')}<span>继续修改</span></button>
             <button class="btn btn-secondary btn-sm" onclick="window.appUI.continueFromRun(${jsArg(run.id)}, 'new')">${icon('plus', 'svg-icon-sm')}<span>基于当前成果发起新任务</span></button>
@@ -2478,28 +2641,43 @@
           <div class="list-table">
             ${activeProjects
               .map((p) => {
-                const runCount = state.runs.filter((r) => r.workspaceDir && r.workspaceDir.toLowerCase() === p.path.toLowerCase()).length;
-                const isSelected = state.draft.workspacePath === p.path;
-                return `
-                  <div class="list-row">
-                    <div style="min-width:0;flex:1;">
-                      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-                        <strong>${escapeHtml(p.name)}</strong>
-                        ${p.pinned ? `<span class="badge badge-primary">已置顶</span>` : ''}
-                        ${isSelected ? `<span class="badge badge-success">当前工作区</span>` : ''}
-                        <span class="badge badge-muted">${runCount} 次任务</span>
+                  const runCount = state.runs.filter((r) => (r.projectId && r.projectId === p.id) || (r.workspaceDir && r.workspaceDir.toLowerCase() === p.path.toLowerCase())).length;
+                  const isSelected = state.draft.workspacePath === p.path;
+                  const ctxTags = [
+                    p.techStack ? `技术栈：${p.techStack.slice(0, 24)}` : '',
+                    p.requirements ? '已配置项目需求' : '',
+                    p.conventions ? '已配置开发规范' : '',
+                    p.decisions ? '含历史决策' : '',
+                    p.knownIssues ? '含已知问题' : '',
+                    p.preferences ? '含用户偏好' : '',
+                  ].filter(Boolean);
+                  return `
+                    <div class="list-row">
+                      <div style="min-width:0;flex:1;">
+                        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                          <strong>${escapeHtml(p.name)}</strong>
+                          ${p.pinned ? `<span class="badge badge-primary">已置顶</span>` : ''}
+                          ${isSelected ? `<span class="badge badge-success">当前工作区</span>` : ''}
+                          <span class="badge badge-muted">${runCount} 次任务</span>
+                        </div>
+                        <div class="mono muted" style="font-size:12.5px;margin-top:4px;word-break:break-all;">${escapeHtml(p.path)}</div>
+                        ${p.description ? `<div class="muted" style="font-size:13px;margin-top:4px;">${escapeHtml(p.description)}</div>` : ''}
+                        ${
+                          ctxTags.length > 0
+                            ? `<div class="project-ctx-tags">${ctxTags.map((t) => `<span class="badge badge-muted" style="font-size:11px;">${escapeHtml(t)}</span>`).join('')}</div>`
+                            : `<div class="subtle" style="font-size:12px;margin-top:4px;">尚未配置项目级上下文（点击右侧“项目上下文”可沉淀技术栈与开发规范）</div>`
+                        }
                       </div>
-                      <div class="mono muted" style="font-size:12.5px;margin-top:4px;word-break:break-all;">${escapeHtml(p.path)}</div>
-                      ${p.description ? `<div class="muted" style="font-size:13px;margin-top:4px;">${escapeHtml(p.description)}</div>` : ''}
+                      <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                        <button class="btn btn-primary btn-xs" onclick="window.appUI.selectProject(${jsArg(p.id)}, true)">在此发起任务</button>
+                        <button class="btn btn-secondary btn-xs" onclick="window.appUI.openProjectContextModal(${jsArg(p.id)})">项目上下文</button>
+                        <button class="btn btn-secondary btn-xs" onclick="window.appUI.openLocalFolder(${jsArg(p.path)})">打开目录</button>
+                        <button class="btn btn-secondary btn-xs" onclick="window.appUI.openLocalEditor(${jsArg(p.path)})">编辑器打开</button>
+                        <button class="btn btn-secondary btn-xs" onclick="window.appUI.togglePinProject(${jsArg(p.id)})">${p.pinned ? '取消置顶' : '置顶'}</button>
+                        <button class="btn btn-ghost btn-xs" onclick="window.appUI.deleteProject(${jsArg(p.id)})">${icon('trash', 'svg-icon-sm')}</button>
+                      </div>
                     </div>
-                    <div style="display:flex;gap:6px;flex-wrap:wrap;">
-                      <button class="btn btn-primary btn-xs" onclick="window.appUI.selectProject(${jsArg(p.id)}, true)">在此发起任务</button>
-                      <button class="btn btn-secondary btn-xs" onclick="window.appUI.openLocalFolder(${jsArg(p.path)})">打开目录</button>
-                      <button class="btn btn-secondary btn-xs" onclick="window.appUI.togglePinProject(${jsArg(p.id)})">${p.pinned ? '取消置顶' : '置顶'}</button>
-                      <button class="btn btn-ghost btn-xs" onclick="window.appUI.deleteProject(${jsArg(p.id)})">${icon('trash', 'svg-icon-sm')}</button>
-                    </div>
-                  </div>
-                `;
+                  `;
               })
               .join('')}
           </div>
@@ -2573,6 +2751,7 @@
       if (f === 'archived') return Boolean(r.archived);
       if (r.archived) return false;
       if (f === 'running') return r.status === 'running' || r.status === 'paused' || r.status === 'waiting_input';
+      if (f === 'attention') return r.status === 'review_failed' || r.status === 'waiting_input';
       if (f === 'failed') return r.status === 'failed' || r.status === 'review_failed' || r.status === 'aborted';
       if (f === 'completed') return r.status === 'completed';
       return true;
@@ -2581,27 +2760,31 @@
       return (
         (r.title || '').toLowerCase().includes(q) ||
         (r.input || '').toLowerCase().includes(q) ||
+        (r.workspaceDir || '').toLowerCase().includes(q) ||
         r.id.toLowerCase().includes(q)
       );
     });
 
     const filters = [
       { id: 'all', label: '全部' },
-      { id: 'running', label: '运行中' },
-      { id: 'failed', label: '待恢复 / 失败' },
+      { id: 'running', label: '运行中与队列' },
+      { id: 'attention', label: '等待人工处理' },
+      { id: 'failed', label: '失败与中止' },
       { id: 'completed', label: '已完成' },
       { id: 'archived', label: '已归档' },
     ];
+
+    const locks = Array.isArray(state.workspaceLocks) ? state.workspaceLocks : [];
 
     return `
       <div class="page-container">
         <div class="section-header">
           <div>
-            <h2 class="page-h2">任务历史</h2>
-            <p class="page-desc">按需求自动生成简洁标题，支持搜索、置顶、重命名、归档与一键失败恢复。</p>
+            <h2 class="page-h2">任务中心</h2>
+            <p class="page-desc">统一管理并行任务、工作区写入队列、待人工处理项与历史记录，支持复制任务与一键恢复。</p>
           </div>
           <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
-            <input type="text" class="input input-sm" placeholder="搜索任务标题或内容..." value="${escapeHtml(state.historyQuery)}" oninput="window.appUI.setHistoryQuery(this.value)" />
+            <input type="text" class="input input-sm" placeholder="搜索任务标题、需求或目录..." value="${escapeHtml(state.historyQuery)}" oninput="window.appUI.setHistoryQuery(this.value)" />
             <div class="segmented">
               ${filters
                 .map(
@@ -2613,6 +2796,27 @@
           </div>
         </div>
 
+        ${
+          locks.length > 0
+            ? `
+          <div class="lock-banner">
+            <strong>当前活跃工作区写入锁（同目录自动排队防覆盖）</strong>
+            ${locks
+              .map((lk) => {
+                const activeRun = getRunById(lk.activeRunId);
+                return `
+                  <div style="font-size:12.5px;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+                    <span><code class="mono">${escapeHtml(lk.workspaceDir)}</code> · 正在执行：<strong>${escapeHtml(activeRun?.title || lk.activeRunId)}</strong></span>
+                    <span class="badge badge-warning">${lk.queuedRunIds.length > 0 ? `排队等待：${lk.queuedRunIds.length} 个任务` : '独占写入中'}</span>
+                  </div>
+                `;
+              })
+              .join('')}
+          </div>
+        `
+            : ''
+        }
+
         <div class="list-table">
           ${
             filtered.length === 0
@@ -2621,13 +2825,15 @@
                   .map((r) => {
                     const meta = runStatusMeta(r);
                     const dur = formatDuration(Math.max(0, Date.parse(r.updatedAt || r.createdAt) - Date.parse(r.createdAt)));
+                    const isQueued = locks.some((lk) => lk.queuedRunIds.includes(r.id));
                     return `
                       <div class="list-row">
                         <div style="min-width:0;flex:1;cursor:pointer;" onclick="window.appUI.navigate('run', ${jsArg(r.id)})">
                           <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-                            <span class="badge ${meta.badge}"><span class="dot ${meta.dot}"></span>${escapeHtml(meta.label)}</span>
+                            <span class="badge ${meta.badge}"><span class="dot ${meta.dot}"></span>${escapeHtml(isQueued ? '排队等待工作区' : meta.label)}</span>
                             <strong>${escapeHtml(r.title || r.pipelineName)}</strong>
                             ${r.pinned ? `<span class="badge badge-primary">置顶</span>` : ''}
+                            ${r.checkpoints?.length ? `<span class="badge badge-muted">${r.checkpoints.length} 个检查点</span>` : ''}
                           </div>
                           <div class="muted" style="font-size:12.5px;margin-top:5px;">
                             ${escapeHtml(r.errorInfo?.title || `${r.pipelineName} · 第 ${r.round}/${r.maxRounds} 轮`)} · 耗时 ${escapeHtml(dur)} · ${escapeHtml(formatRelativeTime(r.updatedAt))}
@@ -2636,6 +2842,8 @@
                         <div style="display:flex;gap:6px;flex-wrap:wrap;">
                           <button class="btn btn-primary btn-xs" onclick="window.appUI.navigate('run', ${jsArg(r.id)})">${r.status === 'failed' || r.status === 'review_failed' ? '诊断与恢复' : '查看详情'}</button>
                           ${r.status === 'completed' ? `<button class="btn btn-secondary btn-xs" onclick="window.appUI.navigate('delivery', ${jsArg(r.id)})">成果交付</button>` : ''}
+                          <button class="btn btn-secondary btn-xs" onclick="window.appUI.duplicateRun(${jsArg(r.id)})">复制任务</button>
+                          <button class="btn btn-secondary btn-xs" onclick="window.appUI.togglePinRun(${jsArg(r.id)})">${r.pinned ? '取消置顶' : '置顶'}</button>
                           <button class="btn btn-secondary btn-xs" onclick="window.appUI.openRenameRunModal(${jsArg(r.id)})">重命名</button>
                           <button class="btn btn-ghost btn-xs" onclick="window.appUI.toggleArchiveRun(${jsArg(r.id)})">${r.archived ? '取消归档' : '归档'}</button>
                         </div>
@@ -3197,6 +3405,10 @@
         .map((s) => s.trim())
         .filter(Boolean);
 
+      const matchedProj =
+        d.workspaceMode === 'selected' && d.workspacePath
+          ? state.projects.find((p) => p.path.toLowerCase() === d.workspacePath.toLowerCase())
+          : null;
       const btn = document.getElementById('startTaskBtn');
       if (btn) btn.disabled = true;
       try {
@@ -3206,6 +3418,8 @@
             pipelineId,
             collabMode: d.collabMode,
             input: prompt,
+            projectId: matchedProj?.id || undefined,
+            attachProjectContext: Boolean(state.attachProjectContext),
             workspaceDir: d.workspaceMode === 'auto' ? undefined : d.workspacePath || undefined,
             autoCreateWorkspace: d.workspaceMode === 'auto',
             workspaceFiles: d.contextFiles.length > 0 ? d.contextFiles : undefined,
@@ -3254,14 +3468,24 @@
 
     toggleInspector() {
       state.inspectorOpen = !state.inspectorOpen;
-      renderTopBar();
+      if (state.inspectorOpen && window.innerWidth <= 1360 && !state.sidebarCollapsed) {
+        state.sidebarCollapsed = true;
+        renderChrome();
+      } else {
+        renderTopBar();
+      }
       renderRightInspector();
     },
 
     openInspectorTab(tab) {
       state.inspectorOpen = true;
       state.inspectorTab = tab;
-      renderTopBar();
+      if (window.innerWidth <= 1360 && !state.sidebarCollapsed) {
+        state.sidebarCollapsed = true;
+        renderChrome();
+      } else {
+        renderTopBar();
+      }
       renderRightInspector();
     },
 
@@ -3286,14 +3510,357 @@
       }
     },
 
+    setChatMode(mode) {
+      state.chatMode = mode === 'private' ? 'private' : 'group';
+      if (state.chatMode === 'private' && !state.chatPrivateAgentId && state.agents[0]) {
+        state.chatPrivateAgentId = state.agents[0].id;
+      }
+      renderCurrentPage();
+    },
+
+    setChatPrivateAgent(agentId) {
+      state.chatPrivateAgentId = agentId;
+      renderCurrentPage();
+    },
+
+    insertMention(target) {
+      state.chatMode = 'group';
+      const cur = state.draft.chatInput || '';
+      const token = `@${target} `;
+      state.draft.chatInput = cur ? `${cur.trimEnd()} ${token}` : token;
+      renderCurrentPage();
+      const inp = document.getElementById('runChatInput');
+      if (inp) {
+        inp.focus();
+        inp.selectionStart = inp.selectionEnd = inp.value.length;
+      }
+    },
+
+    setChatQuote(runId, messageId) {
+      const run = getRunById(runId);
+      const msg = run?.messages?.find((m) => m.id === messageId);
+      if (!msg) return;
+      const author = msg.fromAgentId === 'human' ? '你' : getAgent(msg.fromAgentId)?.name || msg.fromAgentId;
+      state.chatQuote = {
+        id: msg.id,
+        author,
+        preview: (msg.content || '').replace(/\s+/g, ' ').trim().slice(0, 120),
+      };
+      renderCurrentPage();
+      document.getElementById('runChatInput')?.focus();
+    },
+
+    clearChatQuote() {
+      state.chatQuote = null;
+      renderCurrentPage();
+    },
+
+    copyMessageText(runId, messageId) {
+      const run = getRunById(runId);
+      const msg = run?.messages?.find((m) => m.id === messageId);
+      if (!msg) return;
+      if (navigator.clipboard?.writeText) {
+        void navigator.clipboard.writeText(msg.content || '').then(() => showToast('已复制消息内容', 'success'));
+      } else {
+        showToast('当前环境不支持一键复制', 'info');
+      }
+    },
+
+    openForwardMessageModal(runId, messageId) {
+      const run = getRunById(runId);
+      const msg = run?.messages?.find((m) => m.id === messageId);
+      if (!msg) return;
+      const author = msg.fromAgentId === 'human' ? '你' : getAgent(msg.fromAgentId)?.name || msg.fromAgentId;
+      const defaultTarget = state.agents.find((a) => a.id !== msg.fromAgentId)?.id || state.agents[0]?.id || '';
+      openModal(
+        '转交消息给其他 AI 成员',
+        `
+          <div style="display:flex;flex-direction:column;gap:12px;">
+            <div class="card-subtle" style="font-size:12.5px;">
+              <strong>原发言（${escapeHtml(author)}）：</strong>
+              <div class="muted" style="margin-top:4px;max-height:110px;overflow:auto;white-space:pre-wrap;">${escapeHtml((msg.content || '').slice(0, 420))}</div>
+            </div>
+            <div class="field-group">
+              <label class="field-label">接收成员</label>
+              <select id="forwardTargetSelect" class="select">${renderAgentOptions(defaultTarget)}</select>
+            </div>
+            <div class="field-group">
+              <label class="field-label">转交附言（可选）</label>
+              <input id="forwardNoteInput" type="text" class="input" placeholder="例如：请核验这段方案并给出修改建议" />
+            </div>
+          </div>
+        `,
+        `
+          <button class="btn btn-secondary btn-sm" onclick="window.appUI.closeModal()">取消</button>
+          <button class="btn btn-primary btn-sm" onclick="window.appUI.confirmForwardMessage(${jsArg(runId)}, ${jsArg(messageId)})">确认转交</button>
+        `
+      );
+    },
+
+    async confirmForwardMessage(runId, messageId) {
+      const toAgentId = document.getElementById('forwardTargetSelect')?.value;
+      const note = document.getElementById('forwardNoteInput')?.value?.trim() || '';
+      if (!toAgentId) return;
+      try {
+        await api(`/api/runs/${encodeURIComponent(runId)}/forward`, {
+          method: 'POST',
+          body: JSON.stringify({ messageId, toAgentId, note }),
+        });
+        closeModal();
+        showToast(`已将消息转交给 ${getAgent(toAgentId)?.name || toAgentId}，正在等待回复`, 'success');
+        await refreshStateSilent();
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+    },
+
+    async summarizeRun(runId) {
+      try {
+        const res = await api(`/api/runs/${encodeURIComponent(runId)}/summarize`, {
+          method: 'POST',
+          body: JSON.stringify({}),
+        });
+        showToast(`已委托 ${getAgent(res.summarizerAgentId)?.name || '成员'} 自动汇总协作结论`, 'success');
+        await refreshStateSilent();
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+    },
+
+    async createManualCheckpoint(runId) {
+      try {
+        await api(`/api/runs/${encodeURIComponent(runId)}/checkpoints`, {
+          method: 'POST',
+          body: JSON.stringify({}),
+        });
+        showToast('已保存当前代码目录的手动检查点', 'success');
+        await refreshStateSilent();
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+    },
+
+    async openCheckpointDiffModal(runId, cpId) {
+      try {
+        const data = await api(`/api/runs/${encodeURIComponent(runId)}/checkpoints/${encodeURIComponent(cpId)}/diff`);
+        openModal(
+          `对比检查点：${data.checkpoint?.label || cpId}`,
+          `
+            <div style="display:flex;flex-direction:column;gap:10px;">
+              <div class="muted" style="font-size:12.5px;">与当前工作目录相比，共有 <strong>${data.changedFiles?.length || 0}</strong> 个差异文件。</div>
+              ${
+                data.diffText
+                  ? `<pre class="code-block" style="max-height:420px;overflow:auto;">${escapeHtml(data.diffText)}</pre>`
+                  : `<div class="card-subtle muted">当前工作目录与该检查点完全一致，无差异。</div>`
+              }
+            </div>
+          `,
+          `<button class="btn btn-secondary btn-sm" onclick="window.appUI.closeModal()">关闭</button>`
+        );
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+    },
+
+    async openCheckpointRestoreModal(runId, cpId) {
+      try {
+        const { preview } = await api(`/api/runs/${encodeURIComponent(runId)}/checkpoints/${encodeURIComponent(cpId)}/preview`);
+        openModal(
+          `预览回退影响：${preview.checkpoint.label}`,
+          `
+            <div style="display:flex;flex-direction:column;gap:12px;">
+              <div class="card-subtle" style="font-size:13px;">
+                即将把工作目录恢复至 <strong>${escapeHtml(preview.checkpoint.label)}</strong>（${escapeHtml(formatRelativeTime(preview.checkpoint.createdAt))}）。<br/>
+                系统会先自动创建一份「回退前自动保护快照」，确保本次回退可撤销。
+              </div>
+              <div class="error-facts" style="grid-template-columns:repeat(3,minmax(0,1fr));">
+                <div class="fact-box"><div class="fact-label">将恢复/覆盖</div><div class="fact-val">${preview.willRestore.length} 个文件</div></div>
+                <div class="fact-box"><div class="fact-label">检查点后新增</div><div class="fact-val">${preview.willDelete.length} 个文件</div></div>
+                <div class="fact-box"><div class="fact-label">未变化文件</div><div class="fact-val">${preview.unchangedCount} 个</div></div>
+              </div>
+              ${
+                preview.warnings.length > 0
+                  ? `<div class="takeover-box" style="margin:0;">${preview.warnings.map((w) => `<div style="font-size:12.5px;">· ${escapeHtml(w)}</div>`).join('')}</div>`
+                  : ''
+              }
+              ${
+                preview.willRestore.length > 0
+                  ? `<div class="field-group"><label class="field-label">将被恢复的文件</label><div class="code-block" style="max-height:110px;overflow:auto;">${escapeHtml(preview.willRestore.join('\n'))}</div></div>`
+                  : ''
+              }
+              ${
+                preview.willDelete.length > 0
+                  ? `<div class="field-group"><label class="field-label">检查点之后新增的文件</label><div class="code-block" style="max-height:110px;overflow:auto;">${escapeHtml(preview.willDelete.join('\n'))}</div></div>`
+                  : ''
+              }
+              <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;">
+                <input id="cpPreserveNew" type="checkbox" checked />
+                <span>保留检查点之后新增的文件（不删除任何新文件）</span>
+              </label>
+              <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;">
+                <input id="cpPreservePreExisting" type="checkbox" checked />
+                <span>保护任务开始前已有的未提交修改</span>
+              </label>
+            </div>
+          `,
+          `
+            <button class="btn btn-secondary btn-sm" onclick="window.appUI.closeModal()">取消</button>
+            <button class="btn btn-danger btn-sm" onclick="window.appUI.confirmCheckpointRestore(${jsArg(runId)}, ${jsArg(cpId)})">确认执行安全回退</button>
+          `
+        );
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+    },
+
+    async confirmCheckpointRestore(runId, cpId) {
+      const preserveNewFiles = Boolean(document.getElementById('cpPreserveNew')?.checked);
+      const preservePreExisting = Boolean(document.getElementById('cpPreservePreExisting')?.checked);
+      try {
+        const res = await api(`/api/runs/${encodeURIComponent(runId)}/checkpoints/${encodeURIComponent(cpId)}/restore`, {
+          method: 'POST',
+          body: JSON.stringify({ confirmed: true, preserveNewFiles, preservePreExisting }),
+        });
+        closeModal();
+        await fetchRunWorkspace(runId, true);
+        await refreshStateSilent();
+        showToast(
+          `安全回退完成：已恢复 ${res.restoredFiles?.length || 0} 个文件，删除 ${res.deletedFiles?.length || 0} 个文件（已自动保存回退前备份）`,
+          'success'
+        );
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+    },
+
+    toggleAttachProjectContext(checked) {
+      state.attachProjectContext = Boolean(checked);
+    },
+
+    openProjectContextModal(projectId) {
+      const p = state.projects.find((item) => item.id === projectId);
+      if (!p) return;
+      openModal(
+        `项目级上下文：${p.name}`,
+        `
+          <div style="display:flex;flex-direction:column;gap:10px;">
+            <div class="muted" style="font-size:12.5px;">此处保存的背景信息仅对项目「${escapeHtml(p.name)}」生效，与其他项目严格隔离；在此项目发起新任务时自动复用。</div>
+            <div class="field-group">
+              <label class="field-label">技术栈</label>
+              <input id="projCtxTech" class="input" value="${escapeHtml(p.techStack || '')}" placeholder="例如：TypeScript / React / Node.js / Tailwind" />
+            </div>
+            <div class="field-group">
+              <label class="field-label">项目核心需求</label>
+              <textarea id="projCtxReq" class="textarea" rows="3" placeholder="记录项目长期目标与核心功能边界...">${escapeHtml(p.requirements || '')}</textarea>
+            </div>
+            <div class="field-group">
+              <label class="field-label">开发规范</label>
+              <textarea id="projCtxConv" class="textarea" rows="2" placeholder="例如：禁止引入未授权依赖、所有函数需附带单元测试...">${escapeHtml(p.conventions || '')}</textarea>
+            </div>
+            <div class="field-group">
+              <label class="field-label">历史架构决策</label>
+              <textarea id="projCtxDec" class="textarea" rows="2" placeholder="记录已敲定的重要技术选型与接口约定...">${escapeHtml(p.decisions || '')}</textarea>
+            </div>
+            <div class="field-group">
+              <label class="field-label">已知问题与注意事项</label>
+              <textarea id="projCtxIssues" class="textarea" rows="2" placeholder="例如：某旧接口需保持兼容...">${escapeHtml(p.knownIssues || '')}</textarea>
+            </div>
+            <div class="field-group">
+              <label class="field-label">用户偏好</label>
+              <input id="projCtxPref" class="input" value="${escapeHtml(p.preferences || '')}" placeholder="例如：界面默认简洁中文、优先原生零依赖方案" />
+            </div>
+          </div>
+        `,
+        `
+          <button class="btn btn-danger btn-sm" style="margin-right:auto;" onclick="window.appUI.clearProjectContext(${jsArg(p.id)})">清空上下文</button>
+          <button class="btn btn-secondary btn-sm" onclick="window.appUI.closeModal()">取消</button>
+          <button class="btn btn-primary btn-sm" onclick="window.appUI.saveProjectContext(${jsArg(p.id)})">保存项目上下文</button>
+        `
+      );
+    },
+
+    async saveProjectContext(projectId) {
+      try {
+        await api(`/api/projects/${encodeURIComponent(projectId)}`, {
+          method: 'PUT',
+          body: JSON.stringify({
+            techStack: document.getElementById('projCtxTech')?.value?.trim() || '',
+            requirements: document.getElementById('projCtxReq')?.value?.trim() || '',
+            conventions: document.getElementById('projCtxConv')?.value?.trim() || '',
+            decisions: document.getElementById('projCtxDec')?.value?.trim() || '',
+            knownIssues: document.getElementById('projCtxIssues')?.value?.trim() || '',
+            preferences: document.getElementById('projCtxPref')?.value?.trim() || '',
+          }),
+        });
+        closeModal();
+        await refreshStateSilent();
+        showToast('已保存项目级上下文', 'success');
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+    },
+
+    async clearProjectContext(projectId) {
+      try {
+        await api(`/api/projects/${encodeURIComponent(projectId)}/clear-context`, {
+          method: 'POST',
+          body: '{}',
+        });
+        closeModal();
+        await refreshStateSilent();
+        showToast('已清空该项目的长期上下文', 'info');
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+    },
+
+    async duplicateRun(runId) {
+      try {
+        const res = await api(`/api/runs/${encodeURIComponent(runId)}/duplicate`, {
+          method: 'POST',
+          body: '{}',
+        });
+        await refreshStateSilent();
+        showToast('已复制任务并开始执行', 'success');
+        navigate('run', res.run.id);
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+    },
+
     async sendRunMessage(runId) {
       const run = getRunById(runId);
       const inp = document.getElementById('runChatInput');
       const text = (inp?.value ?? state.draft.chatInput ?? '').trim();
       if (!text || !run) return;
       const isActive = run.status === 'running' || run.status === 'paused' || run.status === 'waiting_input';
+      const hasMention = /@(all|所有成员|全体成员|所有人|\S+)/i.test(text);
+      const isPrivate = state.chatMode === 'private';
+      const quoteMessageId = state.chatQuote?.id || undefined;
       try {
-        if (isActive) {
+        if (isPrivate || hasMention || quoteMessageId) {
+          const res = await api(`/api/runs/${encodeURIComponent(runId)}/chat`, {
+            method: 'POST',
+            body: JSON.stringify({
+              content: text,
+              mode: isPrivate ? 'private' : 'group',
+              targetAgentId: isPrivate ? (state.chatPrivateAgentId || state.agents[0]?.id) : undefined,
+              quoteMessageId,
+            }),
+          });
+          state.draft.chatInput = '';
+          state.chatQuote = null;
+          if (inp) inp.value = '';
+          showToast(
+            isPrivate
+              ? '已发送单独私聊消息，正在等待成员回复'
+              : res.dispatchedTo?.length
+                ? `已发送群聊消息并通知 ${res.dispatchedTo.length} 位成员回复`
+                : '已将补充消息加入群聊与任务上下文',
+            'success'
+          );
+          await refreshStateSilent();
+        } else if (isActive) {
           await api(`/api/runs/${encodeURIComponent(runId)}/inject`, {
             method: 'POST',
             body: JSON.stringify({ content: text }),
@@ -3327,6 +3894,7 @@
             body: JSON.stringify({
               pipelineId: run.pipelineId === 'code-review-only' ? 'dev-audit-loop' : run.pipelineId,
               input: `${text}\n\n（延续自历史任务：${run.title || run.id}）`,
+              projectId: run.projectId,
               workspaceDir: run.workspaceDir,
               testCommand: run.testCommand,
               roleAssignments: run.roleAssignments,
@@ -3632,6 +4200,7 @@
     setPreviewViewport(vp) {
       state.previewViewport = vp;
       renderCurrentPage();
+      renderRightInspector();
     },
 
     reloadPreviewFrame() {

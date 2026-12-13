@@ -789,6 +789,248 @@ async function runTests() {
       assert.equal(lines.length, 2);
       console.log('[test] PASS Bonus: Projects CRUD, Run PATCH, MCP HTTP & --mcp-stdio');
     }
+
+    // P1 Scenario 11: Multi-AI Group Chat (@mention, Quote Reply, Private DM, Forward, Summarize)
+    {
+      const p1ChatDir = makeTempDir('combazation-p1-chat-');
+      await setMockCliAgent(
+        baseUrl,
+        'deepseek-fish',
+        '大肥鱼 DeepSeek',
+        '开发工程师',
+        "const d=require('fs').readFileSync(0,'utf8');console.log('DS_REPLY:' + (d.includes('引用') ? 'QUOTED' : 'PLAIN'));"
+      );
+      await setMockCliAgent(
+        baseUrl,
+        'gpt-astra',
+        'GPT 6.3 Astra',
+        '代码审计员',
+        "const d=require('fs').readFileSync(0,'utf8');console.log(d.includes('自动总结') ? 'SUMMARY_OK: 共识已汇总' : d.includes('消息转交') ? 'FORWARD_OK: 已复核转交' : 'PRIVATE_OK: 已收到私聊');",
+        { codexSandbox: 'read-only' }
+      );
+
+      const baseStart = await apiJson(baseUrl, '/api/runs', {
+        method: 'POST',
+        body: JSON.stringify({
+          pipelineId: 'direct-relay',
+          input: '讨论架构设计',
+          workspaceDir: p1ChatDir,
+          targetAgentOverride: 'deepseek-fish',
+        }),
+      });
+      const baseRun = await waitForRunEnd(baseUrl, baseStart.data.run.id);
+      const firstReply = baseRun.messages.find((m) => m.role === 'assistant');
+      assert.ok(firstReply, 'Initial assistant reply should exist');
+
+      // 11a. @mention + quote reply
+      const mentionRes = await apiJson(baseUrl, `/api/runs/${baseRun.id}/chat`, {
+        method: 'POST',
+        body: JSON.stringify({
+          content: '@deepseek-fish 请细化这个模块接口',
+          mode: 'group',
+          quoteMessageId: firstReply.id,
+          waitForReply: true,
+        }),
+      });
+      assert.equal(mentionRes.status, 200);
+      assert.deepEqual(mentionRes.data.dispatchedTo, ['deepseek-fish']);
+      assert.ok(
+        mentionRes.data.run.messages.some(
+          (m) => m.fromAgentId === 'deepseek-fish' && m.content.includes('DS_REPLY:QUOTED')
+        )
+      );
+
+      // 11b. 1v1 Private DM
+      const dmRes = await apiJson(baseUrl, `/api/runs/${baseRun.id}/chat`, {
+        method: 'POST',
+        body: JSON.stringify({
+          content: '私下帮我评估安全风险',
+          mode: 'private',
+          targetAgentId: 'gpt-astra',
+          waitForReply: true,
+        }),
+      });
+      assert.equal(dmRes.status, 200);
+      assert.ok(
+        dmRes.data.run.messages.some(
+          (m) => m.metadata?.chatKind === 'private' && m.content.includes('PRIVATE_OK')
+        )
+      );
+
+      // 11c. Forward message
+      const fwdRes = await apiJson(baseUrl, `/api/runs/${baseRun.id}/forward`, {
+        method: 'POST',
+        body: JSON.stringify({
+          messageId: firstReply.id,
+          toAgentId: 'gpt-astra',
+          note: '请复核此段方案',
+          waitForReply: true,
+        }),
+      });
+      assert.equal(fwdRes.status, 200);
+      assert.ok(
+        fwdRes.data.run.messages.some(
+          (m) =>
+            m.metadata?.chatKind === 'forward' &&
+            m.metadata?.forwardedFromMessageId === firstReply.id &&
+            m.content.includes('FORWARD_OK')
+        )
+      );
+
+      // 11d. Auto-summarize collaboration
+      const sumRes = await apiJson(baseUrl, `/api/runs/${baseRun.id}/summarize`, {
+        method: 'POST',
+        body: JSON.stringify({ summarizerAgentId: 'gpt-astra', waitForReply: true }),
+      });
+      assert.equal(sumRes.status, 200);
+      assert.ok(
+        sumRes.data.run.messages.some(
+          (m) => m.metadata?.chatKind === 'summary' && m.content.includes('SUMMARY_OK')
+        )
+      );
+
+      fs.rmSync(p1ChatDir, { recursive: true, force: true });
+      console.log('[test] PASS Scenario 11: Multi-AI group chat (@mention, quote, private DM, forward, summarize)');
+    }
+
+    // P1 Scenario 12: Project-Level Context Isolation & Reuse
+    {
+      const projADir = makeTempDir('combazation-proj-a-');
+      const projBDir = makeTempDir('combazation-proj-b-');
+      const pA = (
+        await apiJson(baseUrl, '/api/projects', {
+          method: 'POST',
+          body: JSON.stringify({
+            name: '项目Alpha',
+            path: projADir,
+            techStack: 'Rust + WebAssembly',
+            requirements: 'ALPHA_SECRET_REQ',
+            conventions: '严格零 unsafe 代码',
+          }),
+        })
+      ).data.project;
+      const pB = (
+        await apiJson(baseUrl, '/api/projects', {
+          method: 'POST',
+          body: JSON.stringify({
+            name: '项目Beta',
+            path: projBDir,
+            techStack: 'Python FastAPI',
+            requirements: 'BETA_ISOLATED_REQ',
+          }),
+        })
+      ).data.project;
+
+      const runAStart = await apiJson(baseUrl, '/api/runs', {
+        method: 'POST',
+        body: JSON.stringify({
+          pipelineId: 'direct-relay',
+          input: '检查项目配置',
+          projectId: pA.id,
+          workspaceDir: projADir,
+          targetAgentOverride: 'deepseek-fish',
+        }),
+      });
+      const runA = await waitForRunEnd(baseUrl, runAStart.data.run.id);
+      assert.equal(runA.projectId, pA.id);
+      assert.ok(runA.contextText.includes('ALPHA_SECRET_REQ'), 'Project A context must be injected');
+      assert.ok(!runA.contextText.includes('BETA_ISOLATED_REQ'), 'Project B context must NEVER leak into Project A');
+
+      const cleared = await apiJson(baseUrl, `/api/projects/${pA.id}/clear-context`, {
+        method: 'POST',
+        body: '{}',
+      });
+      assert.equal(cleared.status, 200);
+      assert.equal(cleared.data.project.requirements, '');
+      assert.equal(cleared.data.project.techStack, '');
+
+      fs.rmSync(projADir, { recursive: true, force: true });
+      fs.rmSync(projBDir, { recursive: true, force: true });
+      assert.ok(pB.id);
+      console.log('[test] PASS Scenario 12: Project-level isolated context injection & clear');
+    }
+
+    // P1 Scenario 13 & 14: Code Checkpoints, Impact Preview, Safe Rollback & Task Center Duplicate
+    {
+      const cpDir = makeTempDir('combazation-cp-');
+      fs.writeFileSync(path.join(cpDir, 'existing.txt'), 'ORIGINAL_CONTENT\n', 'utf8');
+
+      await setMockCliAgent(
+        baseUrl,
+        'deepseek-fish',
+        '大肥鱼 DeepSeek',
+        '开发工程师',
+        "const fs=require('fs');fs.writeFileSync('existing.txt','MODIFIED_BY_AI\\n');fs.writeFileSync('ai_new.txt','NEW_FILE\\n');console.log('edited files');"
+      );
+      await setMockCliAgent(
+        baseUrl,
+        'gpt-astra',
+        'GPT 6.3 Astra',
+        '代码审计员',
+        "console.log('[VERDICT: APPROVE]\\nClean.');",
+        { codexSandbox: 'read-only' }
+      );
+
+      const cpRunStart = await apiJson(baseUrl, '/api/runs', {
+        method: 'POST',
+        body: JSON.stringify({
+          pipelineId: 'dev-audit-loop',
+          input: '验证代码检查点与回退',
+          workspaceDir: cpDir,
+        }),
+      });
+      const cpRun = await waitForRunEnd(baseUrl, cpRunStart.data.run.id);
+      assert.equal(cpRun.status, 'completed');
+      assert.ok(Array.isArray(cpRun.checkpoints) && cpRun.checkpoints.length >= 1, 'Auto pre_run checkpoint must exist');
+      const preRunCp = cpRun.checkpoints.find((c) => c.stage === 'pre_run');
+      assert.ok(preRunCp);
+      assert.equal(fs.readFileSync(path.join(cpDir, 'existing.txt'), 'utf8'), 'MODIFIED_BY_AI\n');
+      assert.ok(fs.existsSync(path.join(cpDir, 'ai_new.txt')));
+
+      // Preview impact before restoring
+      const prevRes = await apiJson(baseUrl, `/api/runs/${cpRun.id}/checkpoints/${preRunCp.id}/preview`);
+      assert.equal(prevRes.status, 200);
+      assert.deepEqual(prevRes.data.preview.willRestore, ['existing.txt']);
+      assert.deepEqual(prevRes.data.preview.willDelete, ['ai_new.txt']);
+
+      // Diff against current workspace
+      const diffRes = await apiJson(baseUrl, `/api/runs/${cpRun.id}/checkpoints/${preRunCp.id}/diff`);
+      assert.equal(diffRes.status, 200);
+      assert.ok(diffRes.data.diffText.includes('ORIGINAL_CONTENT'));
+
+      // Unconfirmed restore MUST be rejected (HTTP 400)
+      const unconfirmed = await apiJson(baseUrl, `/api/runs/${cpRun.id}/checkpoints/${preRunCp.id}/restore`, {
+        method: 'POST',
+        body: JSON.stringify({ confirmed: false }),
+      });
+      assert.equal(unconfirmed.status, 400, 'Restore without explicit confirmation must fail');
+
+      // Confirmed restore restores original file, deletes post-checkpoint file, and creates safety pre_restore backup
+      const restored = await apiJson(baseUrl, `/api/runs/${cpRun.id}/checkpoints/${preRunCp.id}/restore`, {
+        method: 'POST',
+        body: JSON.stringify({ confirmed: true, preserveNewFiles: false }),
+      });
+      assert.equal(restored.status, 200);
+      assert.equal(fs.readFileSync(path.join(cpDir, 'existing.txt'), 'utf8'), 'ORIGINAL_CONTENT\n');
+      assert.equal(fs.existsSync(path.join(cpDir, 'ai_new.txt')), false);
+      assert.equal(restored.data.safetyCheckpoint?.stage, 'pre_restore');
+
+      // Scenario 14: Task Center duplicate run & workspaceLocks snapshot
+      const dupRes = await apiJson(baseUrl, `/api/runs/${cpRun.id}/duplicate`, {
+        method: 'POST',
+        body: '{}',
+      });
+      assert.equal(dupRes.status, 201);
+      const dupDone = await waitForRunEnd(baseUrl, dupRes.data.run.id);
+      assert.equal(dupDone.status, 'completed');
+      assert.equal(dupDone.sourceRunId, cpRun.id);
+
+      const stSnap = await apiJson(baseUrl, '/api/state');
+      assert.ok(Array.isArray(stSnap.data.workspaceLocks));
+
+      fs.rmSync(cpDir, { recursive: true, force: true });
+      console.log('[test] PASS Scenarios 13 & 14: Code checkpoints, impact preview, safe rollback & task duplicate');
+    }
   } finally {
     hubProc.kill();
   }
@@ -833,7 +1075,7 @@ async function runTests() {
     }
   }
 
-  console.log('\nALL 10 REGRESSION SCENARIOS + V2 BINARY SMOKE TESTS PASSED!');
+  console.log('\nALL 14 P0+P1 REGRESSION SCENARIOS + V2 BINARY SMOKE TESTS PASSED!');
 }
 
 runTests().catch((err) => {

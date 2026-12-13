@@ -182,26 +182,29 @@ export function createDefaultPipelines(): PipelineConfig[] {
     },
     {
       id: 'two-ai-dialogue',
-      name: '双 AI 接力讨论',
-      description: '让两位 AI 围绕同一个主题交替发言探讨，直到明确输出 [VERDICT: APPROVE] 或达到最大轮次。',
+      name: '多 AI 圆桌讨论与汇总',
+      description: '多个 AI 围绕同一议题发言、交叉互评补充，并在共识或讨论结束后自动汇总协作结论。',
       steps: [
         {
           id: 'turn-a',
-          name: '甲方阐述 / 回应',
+          name: '主发言 / 方案阐述',
           agentId: 'deepseek-fish',
           stepType: 'work',
           promptTemplate: [
-            '【双 AI 讨论（第 {{round}}/{{max_rounds}} 轮）】',
+            '【多 AI 圆桌讨论（第 {{round}}/{{max_rounds}} 轮 · 方案阐述）】',
             '议题：{{input}}',
-            '{{#if prev_output}}对方上一轮观点：',
+            '{{#if context}}## 项目上下文与补充信息',
+            '{{context}}',
+            '{{/if}}',
+            '{{#if prev_output}}## 上一轮互评与质疑',
             '{{prev_output}}',
             '{{/if}}',
-            '请提出你的分析或回应。',
+            '请提出清晰、结构化的观点、设计方案或回应。',
           ].join('\n'),
         },
         {
           id: 'turn-b',
-          name: '乙方质疑 / 补充',
+          name: '交叉互评与补充',
           agentId: 'gpt-astra',
           stepType: 'audit',
           approvePattern: '^\\s*\\[VERDICT:\\s*APPROVE\\]',
@@ -210,13 +213,31 @@ export function createDefaultPipelines(): PipelineConfig[] {
           maxRounds: 3,
           auditFormatRetryLimit: 2,
           promptTemplate: [
-            '【双 AI 讨论（第 {{round}}/{{max_rounds}} 轮）】',
+            '【多 AI 圆桌讨论（第 {{round}}/{{max_rounds}} 轮 · 互评与补充）】',
             '议题：{{input}}',
             '',
             '对方本轮观点：',
             '{{prev_output}}',
             '',
-            '请严格审视并补充或反驳。回复第一行必须写 [VERDICT: APPROVE]（已充分达成结论）或 [VERDICT: REJECT]（需继续讨论并给出焦点）。',
+            '请严格审视、指出风险并补充优化建议。回复第一行必须写 [VERDICT: APPROVE]（观点已充分收敛，可汇总结论）或 [VERDICT: REJECT]（存在关键分歧，需进入下一轮讨论）。',
+          ].join('\n'),
+        },
+        {
+          id: 'roundtable-summary',
+          name: '汇总协作结论',
+          agentId: 'gpt-astra',
+          stepType: 'work',
+          promptTemplate: [
+            '【多 AI 圆桌讨论 · 最终协作总结】',
+            '议题：{{input}}',
+            '',
+            '## 最终方案观点',
+            '{{step.turn-a.output}}',
+            '',
+            '## 互评与补充意见',
+            '{{step.turn-b.output}}',
+            '',
+            '请用清晰的中文汇总本次多 AI 圆桌讨论的：1) 核心共识结论；2) 关键权衡与风险提示；3) 建议执行的下一步行动清单。',
           ].join('\n'),
         },
       ],
@@ -282,6 +303,19 @@ export function createDefaultPipelines(): PipelineConfig[] {
       ],
     },
   ];
+}
+
+export function buildProjectContextPrompt(project: ProjectRecord): string {
+  const parts: string[] = [];
+  if (project.description?.trim()) parts.push(`- 项目简介：${project.description.trim()}`);
+  if (project.requirements?.trim()) parts.push(`- 项目核心需求：\n${project.requirements.trim()}`);
+  if (project.techStack?.trim()) parts.push(`- 技术栈：${project.techStack.trim()}`);
+  if (project.conventions?.trim()) parts.push(`- 开发规范：\n${project.conventions.trim()}`);
+  if (project.decisions?.trim()) parts.push(`- 历史决策：\n${project.decisions.trim()}`);
+  if (project.knownIssues?.trim()) parts.push(`- 已知问题与风险：\n${project.knownIssues.trim()}`);
+  if (project.preferences?.trim()) parts.push(`- 用户偏好：\n${project.preferences.trim()}`);
+  if (parts.length === 0) return '';
+  return `### 项目级上下文（仅限项目「${project.name}」，已与其他项目严格隔离）\n${parts.join('\n')}`;
 }
 
 export function createDefaultSettings(): AppSettings {
@@ -602,6 +636,28 @@ export class Store {
     const norm = path.resolve(dirPath).toLowerCase();
     const found = this.config.projects.find((p) => path.resolve(p.path).toLowerCase() === norm);
     if (!found) return undefined;
+    found.lastUsedAt = new Date().toISOString();
+    this.saveConfig();
+    return structuredClone(found);
+  }
+
+  findProjectByPath(dirPath: string): ProjectRecord | undefined {
+    if (!dirPath || !Array.isArray(this.config.projects)) return undefined;
+    const norm = path.resolve(dirPath).toLowerCase();
+    const found = this.config.projects.find((p) => path.resolve(p.path).toLowerCase() === norm);
+    return found ? structuredClone(found) : undefined;
+  }
+
+  clearProjectContext(id: string): ProjectRecord | undefined {
+    if (!Array.isArray(this.config.projects)) return undefined;
+    const found = this.config.projects.find((p) => p.id === id);
+    if (!found) return undefined;
+    found.requirements = '';
+    found.techStack = '';
+    found.conventions = '';
+    found.decisions = '';
+    found.knownIssues = '';
+    found.preferences = '';
     found.lastUsedAt = new Date().toISOString();
     this.saveConfig();
     return structuredClone(found);

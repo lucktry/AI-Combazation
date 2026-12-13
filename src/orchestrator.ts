@@ -3,6 +3,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { dispatchToAgent } from './adapters';
+import { createWorkspaceCheckpoint } from './checkpoints';
 import {
   evaluateAgentReadOnlyCapability,
   generateConciseTitle,
@@ -10,6 +11,7 @@ import {
   parseCodeReviewIssues,
 } from './diagnostics';
 import type { Hub } from './hub';
+import { buildProjectContextPrompt } from './store';
 import type {
   AgentConfig,
   AuditVerdict,
@@ -43,6 +45,8 @@ export interface StartPipelineParams {
   pipelineId: string;
   input: string;
   initiatorAgentId?: string;
+  projectId?: string;
+  attachProjectContext?: boolean;
   workspaceDir?: string;
   workspaceFiles?: string[];
   includeGitDiff?: boolean;
@@ -546,7 +550,12 @@ function syncAndSaveRun(hub: Hub, run: RunRecord): void {
   const latest = hub.store.getRun(run.id);
   if (latest) {
     run.logs = latest.logs;
-    run.contextText = latest.contextText;
+    if (latest.contextText && latest.contextText.length > (run.contextText || '').length) {
+      run.contextText = latest.contextText;
+    }
+    if (latest.checkpoints && latest.checkpoints.length > (run.checkpoints || []).length) {
+      run.checkpoints = latest.checkpoints;
+    }
   }
   run.updatedAt = new Date().toISOString();
   hub.store.saveRun(run);
@@ -737,14 +746,19 @@ export function startPipelineRun(
   const maxRounds = Math.max(1, params.maxRoundsOverride ?? auditMax ?? (isCodeReview ? 1 : 3));
   const initiatorAgentId = params.initiatorAgentId?.trim() || 'human';
   const runId = `run_${crypto.randomBytes(6).toString('hex')}`;
+  let resolvedProject =
+    params.projectId?.trim() ? hub.store.getProject(params.projectId.trim()) : undefined;
   let workspaceDir =
-    params.workspaceDir?.trim() || settings.defaultWorkspaceDir?.trim() || '';
+    params.workspaceDir?.trim() || resolvedProject?.path?.trim() || settings.defaultWorkspaceDir?.trim() || '';
   const hasWritableWorkStep = pipeline.steps.some(
     (s) => s.stepType === 'work' && s.id !== 'readonly-review'
   );
   if (!workspaceDir && hasWritableWorkStep) {
     workspaceDir = path.join(hub.store.dataDir, 'workspaces', runId);
     fs.mkdirSync(workspaceDir, { recursive: true });
+  }
+  if (!resolvedProject && workspaceDir) {
+    resolvedProject = hub.store.findProjectByPath(workspaceDir);
   }
   if (workspaceDir) {
     hub.store.touchProjectByPath(workspaceDir);
@@ -771,12 +785,14 @@ export function startPipelineRun(
 
   const run: RunRecord = {
     id: runId,
+    projectId: resolvedProject?.id,
     title: params.customTitle?.trim() || generateConciseTitle(params.input, pipeline.name),
     collabMode: params.collabMode || inferCollabMode(pipeline.id),
     reviewScope: params.reviewScope,
     reviewTargetFiles: params.reviewTargetFiles,
     roleAssignments: params.roleAssignments,
     sourceRunId: params.sourceRunId,
+    checkpoints: [],
     finalFixByAuditor,
     finalFixRound: 0,
     finalFixMaxRounds,
@@ -860,6 +876,25 @@ async function executePipeline(
   try {
     await hub.acquireWorkspaceSlot(run.id, run.workspaceDir, abortController.signal);
     const baselineSnapshot = await captureWorkspaceSnapshot(run.workspaceDir);
+    const isCodeReview = pipeline.id === 'code-review-only' || run.collabMode === 'code_review';
+
+    // Capture pre-run baseline checkpoint for any writable task
+    if (!isCodeReview && run.workspaceDir && (!run.checkpoints || run.checkpoints.length === 0)) {
+      const preRunCp = await createWorkspaceCheckpoint({
+        dataDir: hub.store.dataDir,
+        runId: run.id,
+        workspaceDir: run.workspaceDir,
+        label: '任务开始前基线',
+        stage: 'pre_run',
+        round: 0,
+        summary: '任务启动前自动保存的安全恢复点',
+        snapshot: baselineSnapshot,
+      });
+      if (preRunCp) {
+        run.checkpoints = [...(run.checkpoints || []), preRunCp];
+        syncAndSaveRun(hub, run);
+      }
+    }
 
     if (run.messages.length === 0) {
       const baseContext = await loadWorkspaceContext({
@@ -867,7 +902,16 @@ async function executePipeline(
         workspaceFiles: params.workspaceFiles,
         includeGitDiff: params.includeGitDiff,
       });
-      const contextParts = [baseContext, params.extraContextNote || ''].filter((s) => s.trim());
+      let projectContext = '';
+      if (params.attachProjectContext !== false && run.projectId) {
+        const proj = hub.store.getProject(run.projectId);
+        if (proj) {
+          projectContext = buildProjectContextPrompt(proj);
+        }
+      }
+      const contextParts = [projectContext, baseContext, params.extraContextNote || ''].filter((s) =>
+        s.trim()
+      );
       run.contextText = contextParts.join('\n\n');
 
       appendMessage(hub, run, {
@@ -891,7 +935,6 @@ async function executePipeline(
       signal: abortController.signal,
     });
 
-    const isCodeReview = pipeline.id === 'code-review-only' || run.collabMode === 'code_review';
     if (isCodeReview) {
       const reviewScope: ReviewScope = params.reviewScope || run.reviewScope || 'project';
       hub.appendRunLog(run.id, {
@@ -935,6 +978,23 @@ async function executePipeline(
       const agent = hub.store.getAgent(effectiveAgentId);
       if (!agent) {
         throw new Error(`Agent "${effectiveAgentId}" in step "${step.name}" not found`);
+      }
+
+      // Create pre-round code checkpoint before round 2+ work steps
+      if (!isCodeReview && step.stepType === 'work' && run.round > 1 && run.workspaceDir) {
+        const preRoundCp = await createWorkspaceCheckpoint({
+          dataDir: hub.store.dataDir,
+          runId: run.id,
+          workspaceDir: run.workspaceDir,
+          label: `第 ${run.round} 轮返工前快照`,
+          stage: 'pre_round',
+          round: run.round,
+          summary: `第 ${run.round} 轮 ${agent.name} 修改代码前自动保存`,
+        });
+        if (preRoundCp) {
+          run.checkpoints = [...(run.checkpoints || []), preRoundCp];
+          syncAndSaveRun(hub, run);
+        }
       }
 
       // Before audit steps, re-collect live workspace changes (Git + non-Git snapshot) and run testCommand
@@ -1362,6 +1422,20 @@ async function runFinalizationLoop(params: {
     }
 
     // 1. Auditor takeover fix (temporary workspace write grant only for this call)
+    if (run.workspaceDir) {
+      const preFixCp = await createWorkspaceCheckpoint({
+        dataDir: hub.store.dataDir,
+        runId: run.id,
+        workspaceDir: run.workspaceDir,
+        label: `审计官收尾第 ${fixRound} 轮前快照`,
+        stage: 'pre_final_fix',
+        round: run.round,
+        summary: `审计官 ${auditorAgent.name} 接管修复第 ${fixRound} 轮前自动保存`,
+      });
+      if (preFixCp) {
+        run.checkpoints = [...(run.checkpoints || []), preFixCp];
+      }
+    }
     run.finalFixRound = fixRound;
     run.currentStepId = 'auditor-fix';
     run.status = 'running';
@@ -2032,6 +2106,525 @@ export function injectGuidanceToRun(hub: Hub, runId: string, content: string): R
   });
 
   return hub.store.getRun(runId);
+}
+
+function buildRecentChatContext(hub: Hub, run: RunRecord, maxMessages = 10): string {
+  const visible = (run.messages || [])
+    .filter((m) => !(m.role === 'system' && m.metadata?.kind === 'dispatch'))
+    .slice(-maxMessages);
+  if (visible.length === 0) return '';
+  return visible
+    .map((m) => {
+      const from =
+        m.fromAgentId === 'human'
+          ? '用户'
+          : hub.store.getAgent(m.fromAgentId)?.name || m.fromAgentId;
+      return `[${from}]: ${m.content.slice(0, 800)}`;
+    })
+    .join('\n\n');
+}
+
+function resolveMentionTargets(
+  hub: Hub,
+  content: string,
+  explicitMentions?: string[]
+): { targets: AgentConfig[]; mentionAll: boolean } {
+  const agents = hub.store.listAgents();
+  const picked = new Map<string, AgentConfig>();
+  let mentionAll = false;
+
+  if (/(^|\s)@(all|所有成员|全体成员|所有人)(\s|$|[，。,:：])/i.test(content)) {
+    mentionAll = true;
+  }
+  if (Array.isArray(explicitMentions)) {
+    for (const raw of explicitMentions) {
+      const m = raw.trim();
+      if (!m) continue;
+      if (m === 'all' || m === '所有成员') {
+        mentionAll = true;
+        continue;
+      }
+      const found = agents.find(
+        (a) => a.id.toLowerCase() === m.toLowerCase() || a.name.toLowerCase() === m.toLowerCase()
+      );
+      if (found) picked.set(found.id, found);
+    }
+  }
+  if (mentionAll) {
+    for (const a of agents) picked.set(a.id, a);
+    return { targets: Array.from(picked.values()), mentionAll: true };
+  }
+
+  for (const a of agents) {
+    const escapedId = a.id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const escapedName = a.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const firstWord = a.name.split(/\s+/)[0].replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const re = new RegExp(`(^|\\s)@(${escapedId}|${escapedName}|${firstWord})(?=$|\\s|[，。,:：])`, 'i');
+    if (re.test(content)) {
+      picked.set(a.id, a);
+    }
+  }
+  return { targets: Array.from(picked.values()), mentionAll: false };
+}
+
+export async function postRunChatMessage(
+  hub: Hub,
+  runId: string,
+  params: {
+    content: string;
+    mode?: 'group' | 'private' | 'guidance';
+    mentions?: string[];
+    targetAgentId?: string;
+    quoteMessageId?: string;
+    waitForReply?: boolean;
+  }
+): Promise<{
+  run: RunRecord;
+  dispatchedTo: string[];
+}> {
+  const run = hub.store.getRun(runId);
+  if (!run) {
+    throw new ValidationError(`未找到任务 "${runId}"`);
+  }
+  const trimmed = params.content.trim();
+  if (!trimmed) {
+    throw new ValidationError('消息内容不能为空');
+  }
+
+  let quoteMeta: Record<string, unknown> = {};
+  let quoteBlock = '';
+  if (params.quoteMessageId) {
+    const quoted = run.messages.find((m) => m.id === params.quoteMessageId);
+    if (quoted) {
+      const quoteAuthor =
+        quoted.fromAgentId === 'human'
+          ? '用户'
+          : hub.store.getAgent(quoted.fromAgentId)?.name || quoted.fromAgentId;
+      const quotePreview = quoted.content.replace(/\s+/g, ' ').trim().slice(0, 140);
+      quoteMeta = {
+        quoteMessageId: quoted.id,
+        quoteAuthor,
+        quotePreview,
+      };
+      quoteBlock = `> 引用 ${quoteAuthor} 的消息：\n> ${quoted.content.slice(0, 1000)}\n\n`;
+    }
+  }
+
+  const mode = params.mode || 'group';
+  let targets: AgentConfig[] = [];
+  let mentionAll = false;
+
+  if (mode === 'private') {
+    const targetId = params.targetAgentId?.trim() || params.mentions?.[0]?.trim();
+    if (!targetId) {
+      throw new ValidationError('私聊模式必须指定目标 AI 成员');
+    }
+    const target = hub.store.getAgent(targetId);
+    if (!target) {
+      throw new ValidationError(`未找到指定成员 "${targetId}"`);
+    }
+    targets = [target];
+  } else if (mode === 'group') {
+    const resolved = resolveMentionTargets(hub, trimmed, params.mentions);
+    targets = resolved.targets;
+    mentionAll = resolved.mentionAll;
+  }
+
+  // Always inject into run context when it is group/guidance so ongoing pipelines also see it
+  if (mode !== 'private') {
+    run.contextText = run.contextText
+      ? `${run.contextText}\n\n### 群聊人工补充\n${trimmed}`
+      : `### 群聊人工补充\n${trimmed}`;
+  }
+
+  const chatKind =
+    mode === 'private'
+      ? 'private'
+      : targets.length > 0
+        ? 'mention'
+        : 'guidance';
+
+  appendMessage(hub, run, {
+    runId: run.id,
+    stepId: run.currentStepId || 'chat',
+    round: run.round,
+    fromAgentId: 'human',
+    toAgentId:
+      mode === 'private' && targets[0]
+        ? targets[0].id
+        : mentionAll
+          ? 'all'
+          : targets.length === 1
+            ? targets[0].id
+            : 'hub',
+    role: 'user',
+    content: trimmed,
+    metadata: {
+      chatKind,
+      mentions: mentionAll ? ['all'] : targets.map((t) => t.id),
+      privateToAgentId: mode === 'private' ? targets[0]?.id : undefined,
+      ...quoteMeta,
+    },
+  });
+
+  if (targets.length === 0) {
+    return { run: hub.store.getRun(runId) || run, dispatchedTo: [] };
+  }
+
+  const recentTranscript = buildRecentChatContext(hub, run, 8);
+  const timeoutMs = Math.max(30, hub.store.getSettings().defaultTimeoutSec || 300) * 1000;
+
+  const dispatchAll = async () => {
+    for (const target of targets) {
+      const ac = new AbortController();
+      const prompt = [
+        mode === 'private'
+          ? `【来自用户的 1v1 私聊消息（任务：${run.title || run.pipelineName}）】`
+          : `【多 AI 群聊中 @${target.name} 的消息（任务：${run.title || run.pipelineName}）】`,
+        '',
+        '## 原始任务目标',
+        run.input,
+        '',
+        ...(recentTranscript ? ['## 近期群聊上下文', recentTranscript, ''] : []),
+        ...(quoteBlock ? [quoteBlock] : []),
+        '## 用户最新消息',
+        trimmed,
+        '',
+        '请直接、清晰、有针对性地用中文回复用户（当前为群聊/私聊即时互动）。',
+      ].join('\n');
+
+      hub.markAgentRunning(target.id, run.id, `${run.title || run.pipelineName}（${mode === 'private' ? '私聊' : '群聊回应'}）`);
+      const t0 = Date.now();
+      try {
+        const res = await dispatchToAgent(hub, target, prompt, {
+          runId: run.id,
+          stepId: mode === 'private' ? 'private-chat' : 'group-mention',
+          fromAgentId: 'human',
+          timeoutMs,
+          signal: ac.signal,
+          workspaceDir: run.workspaceDir,
+          stepType: target.config.codexSandbox === 'read-only' ? 'audit' : 'work',
+          forceReadOnly: target.config.codexSandbox === 'read-only',
+          sessionId: run.sessions[target.id],
+          onLog: (stream, text) => {
+            hub.appendRunLog(run.id, {
+              stepId: mode === 'private' ? 'private-chat' : 'group-mention',
+              round: run.round,
+              agentId: target.id,
+              stream,
+              text,
+            });
+          },
+        });
+        hub.markAgentVerified(target.id, '群聊响应成功');
+        const latest = hub.store.getRun(run.id) || run;
+        if (typeof res.metadata?.sessionId === 'string' && res.metadata.sessionId) {
+          latest.sessions[target.id] = res.metadata.sessionId;
+        }
+        appendMessage(hub, latest, {
+          runId: latest.id,
+          stepId: mode === 'private' ? 'private-chat' : 'group-mention',
+          round: latest.round,
+          fromAgentId: target.id,
+          toAgentId: 'human',
+          role: 'assistant',
+          content: res.content,
+          durationMs: Date.now() - t0,
+          metadata: {
+            ...(res.metadata || {}),
+            chatKind: mode === 'private' ? 'private' : 'mention',
+            privateToAgentId: mode === 'private' ? target.id : undefined,
+            ...quoteMeta,
+          },
+        });
+      } catch (err) {
+        const errMsg = err instanceof Error ? err.message : String(err);
+        hub.markAgentError(target.id, errMsg);
+        const latest = hub.store.getRun(run.id) || run;
+        appendMessage(hub, latest, {
+          runId: latest.id,
+          stepId: mode === 'private' ? 'private-chat' : 'group-mention',
+          round: latest.round,
+          fromAgentId: 'hub',
+          toAgentId: 'human',
+          role: 'system',
+          content: `向 ${target.name} 发送${mode === 'private' ? '私聊' : ' @消息'}失败：${errMsg}`,
+          metadata: { chatKind: 'error', failedAgentId: target.id },
+        });
+      } finally {
+        hub.markAgentIdle(target.id, run.id);
+      }
+    }
+  };
+
+  if (params.waitForReply) {
+    await dispatchAll();
+  } else {
+    void dispatchAll();
+  }
+
+  return {
+    run: hub.store.getRun(runId) || run,
+    dispatchedTo: targets.map((t) => t.id),
+  };
+}
+
+export async function forwardRunMessage(
+  hub: Hub,
+  runId: string,
+  params: {
+    messageId: string;
+    toAgentId: string;
+    note?: string;
+    waitForReply?: boolean;
+  }
+): Promise<{ run: RunRecord; toAgentId: string }> {
+  const run = hub.store.getRun(runId);
+  if (!run) throw new ValidationError(`未找到任务 "${runId}"`);
+  const sourceMsg = run.messages.find((m) => m.id === params.messageId);
+  if (!sourceMsg) throw new ValidationError(`未找到消息 "${params.messageId}"`);
+  const target = hub.store.getAgent(params.toAgentId);
+  if (!target) throw new ValidationError(`未找到目标成员 "${params.toAgentId}"`);
+
+  const fromName =
+    sourceMsg.fromAgentId === 'human'
+      ? '用户'
+      : hub.store.getAgent(sourceMsg.fromAgentId)?.name || sourceMsg.fromAgentId;
+  const note = params.note?.trim() || '请审阅并回应上述转交内容。';
+
+  appendMessage(hub, run, {
+    runId: run.id,
+    stepId: 'forward',
+    round: run.round,
+    fromAgentId: 'human',
+    toAgentId: target.id,
+    role: 'user',
+    content: `已将 ${fromName} 的消息转交给 @${target.name}：${note}`,
+    metadata: {
+      chatKind: 'forward',
+      forwardedFromMessageId: sourceMsg.id,
+      forwardedFromAgentId: sourceMsg.fromAgentId,
+      quoteMessageId: sourceMsg.id,
+      quoteAuthor: fromName,
+      quotePreview: sourceMsg.content.replace(/\s+/g, ' ').trim().slice(0, 140),
+    },
+  });
+
+  const timeoutMs = Math.max(30, hub.store.getSettings().defaultTimeoutSec || 300) * 1000;
+  const prompt = [
+    `【消息转交（任务：${run.title || run.pipelineName}）】`,
+    `用户将来自 ${fromName} 的一条消息转交给你处理。`,
+    '',
+    '## 原始任务需求',
+    run.input,
+    '',
+    `## 被转交的消息内容（原发言者：${fromName}）`,
+    sourceMsg.content.slice(0, 6000),
+    '',
+    '## 用户转交附言',
+    note,
+    '',
+    '请结合当前工作区与上述消息给出你的专业回复或处理结果。',
+  ].join('\n');
+
+  const execForward = async () => {
+    const ac = new AbortController();
+    hub.markAgentRunning(target.id, run.id, `${run.title || run.pipelineName}（处理转交消息）`);
+    const t0 = Date.now();
+    try {
+      const res = await dispatchToAgent(hub, target, prompt, {
+        runId: run.id,
+        stepId: 'forward',
+        fromAgentId: 'human',
+        timeoutMs,
+        signal: ac.signal,
+        workspaceDir: run.workspaceDir,
+        stepType: target.config.codexSandbox === 'read-only' ? 'audit' : 'work',
+        forceReadOnly: target.config.codexSandbox === 'read-only',
+        sessionId: run.sessions[target.id],
+        onLog: (stream, text) => {
+          hub.appendRunLog(run.id, {
+            stepId: 'forward',
+            round: run.round,
+            agentId: target.id,
+            stream,
+            text,
+          });
+        },
+      });
+      hub.markAgentVerified(target.id, '转交消息处理完成');
+      const latest = hub.store.getRun(run.id) || run;
+      appendMessage(hub, latest, {
+        runId: latest.id,
+        stepId: 'forward',
+        round: latest.round,
+        fromAgentId: target.id,
+        toAgentId: 'human',
+        role: 'assistant',
+        content: res.content,
+        durationMs: Date.now() - t0,
+        metadata: {
+          ...(res.metadata || {}),
+          chatKind: 'forward',
+          forwardedFromMessageId: sourceMsg.id,
+          forwardedFromAgentId: sourceMsg.fromAgentId,
+        },
+      });
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : String(err);
+      hub.markAgentError(target.id, errMsg);
+      const latest = hub.store.getRun(run.id) || run;
+      appendMessage(hub, latest, {
+        runId: latest.id,
+        stepId: 'forward',
+        round: latest.round,
+        fromAgentId: 'hub',
+        toAgentId: 'human',
+        role: 'system',
+        content: `转交消息给 ${target.name} 失败：${errMsg}`,
+        metadata: { chatKind: 'error', failedAgentId: target.id },
+      });
+    } finally {
+      hub.markAgentIdle(target.id, run.id);
+    }
+  };
+
+  if (params.waitForReply) {
+    await execForward();
+  } else {
+    void execForward();
+  }
+
+  return { run: hub.store.getRun(runId) || run, toAgentId: target.id };
+}
+
+export async function summarizeRunCollaboration(
+  hub: Hub,
+  runId: string,
+  params?: { summarizerAgentId?: string; waitForReply?: boolean }
+): Promise<{ run: RunRecord; summarizerAgentId: string }> {
+  const run = hub.store.getRun(runId);
+  if (!run) throw new ValidationError(`未找到任务 "${runId}"`);
+
+  const agents = hub.store.listAgents();
+  let summarizer = params?.summarizerAgentId
+    ? hub.store.getAgent(params.summarizerAgentId)
+    : undefined;
+  if (!summarizer) {
+    summarizer =
+      agents.find((a) => a.id === 'gpt-astra') ||
+      agents.find((a) => a.id === 'deepseek-fish') ||
+      agents[0];
+  }
+  if (!summarizer) throw new ValidationError('未找到可用于生成总结的 AI 成员');
+
+  const transcript = buildRecentChatContext(hub, run, 20);
+  const timeoutMs = Math.max(30, hub.store.getSettings().defaultTimeoutSec || 300) * 1000;
+  const prompt = [
+    `【自动总结多 AI 协作结论（任务：${run.title || run.pipelineName}）】`,
+    '',
+    '## 原始任务需求',
+    run.input,
+    '',
+    '## 团队协作讨论与执行记录',
+    transcript || '（暂无协作记录）',
+    '',
+    '请用结构化中文总结本次多 AI 协作：',
+    '1. **最终结论与共识**',
+    '2. **已完成的关键变更与决策**',
+    '3. **尚存风险或待办事项**',
+  ].join('\n');
+
+  const targetAgent = summarizer;
+  const execSummary = async () => {
+    const ac = new AbortController();
+    hub.markAgentRunning(targetAgent.id, run.id, `${run.title || run.pipelineName}（汇总协作结论）`);
+    const t0 = Date.now();
+    try {
+      const res = await dispatchToAgent(hub, targetAgent, prompt, {
+        runId: run.id,
+        stepId: 'summary',
+        fromAgentId: 'hub',
+        timeoutMs,
+        signal: ac.signal,
+        workspaceDir: run.workspaceDir,
+        stepType: 'audit',
+        forceReadOnly: true,
+        freshSession: true,
+        onLog: (stream, text) => {
+          hub.appendRunLog(run.id, {
+            stepId: 'summary',
+            round: run.round,
+            agentId: targetAgent.id,
+            stream,
+            text,
+          });
+        },
+      });
+      hub.markAgentVerified(targetAgent.id, '协作总结生成完成');
+      const latest = hub.store.getRun(run.id) || run;
+      appendMessage(hub, latest, {
+        runId: latest.id,
+        stepId: 'summary',
+        round: latest.round,
+        fromAgentId: targetAgent.id,
+        toAgentId: 'all',
+        role: 'assistant',
+        content: res.content,
+        durationMs: Date.now() - t0,
+        metadata: { ...(res.metadata || {}), chatKind: 'summary' },
+      });
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : String(err);
+      const latest = hub.store.getRun(run.id) || run;
+      appendMessage(hub, latest, {
+        runId: latest.id,
+        stepId: 'summary',
+        round: latest.round,
+        fromAgentId: 'hub',
+        toAgentId: 'human',
+        role: 'system',
+        content: `自动汇总协作结论失败：${errMsg}`,
+        metadata: { chatKind: 'error', failedAgentId: targetAgent.id },
+      });
+    } finally {
+      hub.markAgentIdle(targetAgent.id, run.id);
+    }
+  };
+
+  if (params?.waitForReply) {
+    await execSummary();
+  } else {
+    void execSummary();
+  }
+
+  return { run: hub.store.getRun(runId) || run, summarizerAgentId: targetAgent.id };
+}
+
+export function duplicateRun(hub: Hub, runId: string): { run: RunRecord; completion: Promise<RunRecord> } {
+  const orig = hub.store.getRun(runId);
+  if (!orig) {
+    throw new ValidationError(`未找到可复制的任务 "${runId}"`);
+  }
+  return startPipelineRun(hub, {
+    pipelineId: orig.pipelineId,
+    input: orig.input,
+    initiatorAgentId: orig.initiatorAgentId || 'human',
+    projectId: orig.projectId,
+    workspaceDir: orig.workspaceDir,
+    testCommand: orig.testCommand,
+    includeGitDiff: true,
+    maxRoundsOverride: orig.maxRounds,
+    collabMode: orig.collabMode,
+    reviewScope: orig.reviewScope,
+    reviewTargetFiles: orig.reviewTargetFiles,
+    roleAssignments: orig.roleAssignments,
+    customTitle: `${orig.title || orig.pipelineName}（副本）`,
+    sourceRunId: orig.id,
+    finalFixByAuditor: orig.finalFixByAuditor,
+    maxFinalFixRoundsOverride: orig.finalFixMaxRounds,
+    finalReviewerAgentId: orig.finalReviewerAgentId,
+  });
 }
 
 export async function sendDirectMessage(

@@ -7,6 +7,12 @@ import path from 'node:path';
 import { WebSocket, WebSocketServer } from 'ws';
 import { dispatchToAgent } from './adapters';
 import { getAssetText } from './assets';
+import {
+  createWorkspaceCheckpoint,
+  diffCheckpointWithCurrent,
+  previewCheckpointRestore,
+  restoreWorkspaceCheckpoint,
+} from './checkpoints';
 import { writeClipboard } from './clipboard';
 import {
   applyOneClickClientConfig,
@@ -18,11 +24,15 @@ import type { Hub } from './hub';
 import { handleMcpRequest, type JsonRpcRequest } from './mcp/protocol';
 import {
   collectRoundEvidence,
+  duplicateRun,
   formatRunAsMarkdown,
+  forwardRunMessage,
   injectGuidanceToRun,
+  postRunChatMessage,
   retryRun,
   sendDirectMessage,
   startPipelineRun,
+  summarizeRunCollaboration,
   takeoverRun,
   ValidationError,
 } from './orchestrator';
@@ -295,6 +305,7 @@ export async function startServer(
   const onClientsDetected = (clients: unknown) => broadcastUi('clients:detected', clients);
   const onClipboardCaptured = (data: unknown) => broadcastUi('clipboard:captured', data);
   const onRunAttention = (data: unknown) => broadcastUi('run:attention', data);
+  const onWorkspaceLocks = (locks: unknown) => broadcastUi('workspace:locks', locks);
 
   hub.on('run:updated', onRunUpdated);
   hub.on('run:log', onRunLog);
@@ -306,6 +317,7 @@ export async function startServer(
   hub.on('clients:detected', onClientsDetected);
   hub.on('clipboard:captured', onClipboardCaptured);
   hub.on('run:attention', onRunAttention);
+  hub.on('workspace:locks', onWorkspaceLocks);
 
   const buildStateSnapshot = (reqHost?: string) => {
     const actualAddress = httpServer.address();
@@ -324,6 +336,7 @@ export async function startServer(
       projects: hub.store.listProjects(),
       settings: hub.store.getSettings(),
       pendingTasks: hub.listPendingTasks(),
+      workspaceLocks: hub.getWorkspaceLocks(),
       runs: hub.store.listRuns(50),
       clipboardCandidate: hub.getLatestClipboardCandidate(),
       serverInfo: {
@@ -788,7 +801,13 @@ export async function startServer(
           name?: string;
           path?: string;
           description?: string;
+          requirements?: string;
           techStack?: string;
+          conventions?: string;
+          decisions?: string;
+          knownIssues?: string;
+          preferences?: string;
+          defaultRoles?: Record<string, string>;
           createDir?: boolean;
           autoCreate?: boolean;
           pinned?: boolean;
@@ -827,7 +846,13 @@ export async function startServer(
               ...existing,
               name: body.name?.trim() || existing.name,
               description: body.description ?? existing.description,
+              requirements: body.requirements ?? existing.requirements,
               techStack: body.techStack ?? existing.techStack,
+              conventions: body.conventions ?? existing.conventions,
+              decisions: body.decisions ?? existing.decisions,
+              knownIssues: body.knownIssues ?? existing.knownIssues,
+              preferences: body.preferences ?? existing.preferences,
+              defaultRoles: body.defaultRoles ?? existing.defaultRoles,
               pinned: body.pinned ?? existing.pinned,
               lastUsedAt: now,
             }
@@ -836,7 +861,13 @@ export async function startServer(
               name,
               path: resolvedPath,
               description: body.description?.trim() || '',
+              requirements: body.requirements?.trim() || '',
               techStack: body.techStack?.trim() || '',
+              conventions: body.conventions?.trim() || '',
+              decisions: body.decisions?.trim() || '',
+              knownIssues: body.knownIssues?.trim() || '',
+              preferences: body.preferences?.trim() || '',
+              defaultRoles: body.defaultRoles,
               pinned: Boolean(body.pinned),
               archived: false,
               createdAt: now,
@@ -846,6 +877,15 @@ export async function startServer(
         const saved = hub.store.upsertProject(project);
         broadcastUi('state:snapshot', buildStateSnapshot(req.headers.host));
         return sendJson(res, 200, { project: saved });
+      }
+
+      const projectClearCtxMatch = pathname.match(/^\/api\/projects\/([^/]+)\/clear-context$/);
+      if (projectClearCtxMatch && method === 'POST') {
+        const projectId = decodeURIComponent(projectClearCtxMatch[1]);
+        const updated = hub.store.clearProjectContext(projectId);
+        if (!updated) return sendJson(res, 404, { error: 'Project not found' });
+        broadcastUi('state:snapshot', buildStateSnapshot(req.headers.host));
+        return sendJson(res, 200, { project: updated });
       }
 
       const projectMatch = pathname.match(/^\/api\/projects\/([^/]+)$/);
@@ -914,6 +954,8 @@ export async function startServer(
           pipelineId?: string;
           input?: string;
           initiatorAgentId?: string;
+          projectId?: string;
+          attachProjectContext?: boolean;
           workspaceDir?: string;
           workspaceFiles?: string[];
           includeGitDiff?: boolean;
@@ -952,6 +994,8 @@ export async function startServer(
           pipelineId: body.pipelineId,
           input: body.input,
           initiatorAgentId: body.initiatorAgentId || 'human',
+          projectId: body.projectId,
+          attachProjectContext: body.attachProjectContext,
           workspaceDir: resolvedWorkspace,
           workspaceFiles: body.workspaceFiles,
           includeGitDiff: body.includeGitDiff,
@@ -1079,7 +1123,7 @@ export async function startServer(
       }
 
       const runActionMatch = pathname.match(
-        /^\/api\/runs\/([^/]+)\/(pause|resume|abort|inject|takeover)$/
+        /^\/api\/runs\/([^/]+)\/(pause|resume|abort|inject|takeover|chat|forward|summarize|duplicate)$/
       );
       if (runActionMatch && method === 'POST') {
         const runId = decodeURIComponent(runActionMatch[1]);
@@ -1102,6 +1146,58 @@ export async function startServer(
           if (!updated) return sendJson(res, 404, { error: 'Run not found' });
           return sendJson(res, 200, { run: updated });
         }
+        if (action === 'chat') {
+          const body = await readJsonBody<{
+            content?: string;
+            mode?: 'group' | 'private' | 'guidance';
+            mentions?: string[];
+            targetAgentId?: string;
+            quoteMessageId?: string;
+            waitForReply?: boolean;
+          }>(req);
+          const result = await postRunChatMessage(hub, runId, {
+            content: body.content || '',
+            mode: body.mode,
+            mentions: body.mentions,
+            targetAgentId: body.targetAgentId,
+            quoteMessageId: body.quoteMessageId,
+            waitForReply: body.waitForReply,
+          });
+          return sendJson(res, 200, result);
+        }
+        if (action === 'forward') {
+          const body = await readJsonBody<{
+            messageId?: string;
+            toAgentId?: string;
+            note?: string;
+            waitForReply?: boolean;
+          }>(req);
+          if (!body.messageId || !body.toAgentId) {
+            return sendJson(res, 400, { error: 'messageId and toAgentId are required' });
+          }
+          const result = await forwardRunMessage(hub, runId, {
+            messageId: body.messageId,
+            toAgentId: body.toAgentId,
+            note: body.note,
+            waitForReply: body.waitForReply,
+          });
+          return sendJson(res, 200, result);
+        }
+        if (action === 'summarize') {
+          const body = await readJsonBody<{
+            summarizerAgentId?: string;
+            waitForReply?: boolean;
+          }>(req);
+          const result = await summarizeRunCollaboration(hub, runId, {
+            summarizerAgentId: body.summarizerAgentId,
+            waitForReply: body.waitForReply,
+          });
+          return sendJson(res, 200, result);
+        }
+        if (action === 'duplicate') {
+          const { run } = duplicateRun(hub, runId);
+          return sendJson(res, 201, { run });
+        }
         if (action === 'takeover') {
           const body = await readJsonBody<{
             action?: 'approve' | 'extra_round' | 'auditor_fix';
@@ -1119,6 +1215,100 @@ export async function startServer(
           });
           if (!updated) return sendJson(res, 404, { error: 'Run not found' });
           return sendJson(res, 200, { run: updated });
+        }
+      }
+
+      // Code checkpoints & safe version rollback
+      const runCheckpointsMatch = pathname.match(/^\/api\/runs\/([^/]+)\/checkpoints$/);
+      if (runCheckpointsMatch) {
+        const runId = decodeURIComponent(runCheckpointsMatch[1]);
+        const run = hub.store.getRun(runId);
+        if (!run) return sendJson(res, 404, { error: 'Run not found' });
+        if (method === 'GET') {
+          return sendJson(res, 200, { checkpoints: run.checkpoints || [] });
+        }
+        if (method === 'POST') {
+          if (!run.workspaceDir) {
+            return sendJson(res, 400, { error: '当前任务没有关联工作目录，无法创建代码检查点' });
+          }
+          const body = await readJsonBody<{ label?: string; summary?: string }>(req);
+          const cp = await createWorkspaceCheckpoint({
+            dataDir: hub.store.dataDir,
+            runId: run.id,
+            workspaceDir: run.workspaceDir,
+            label: body.label?.trim() || `手动检查点（${new Date().toLocaleTimeString('zh-CN')}）`,
+            stage: 'manual',
+            round: run.round,
+            summary: body.summary?.trim() || '用户手动保存的代码检查点',
+          });
+          if (!cp) return sendJson(res, 400, { error: '工作目录不存在，无法创建检查点' });
+          run.checkpoints = [...(run.checkpoints || []), cp];
+          run.updatedAt = new Date().toISOString();
+          hub.store.saveRun(run);
+          broadcastUi('run:updated', run);
+          return sendJson(res, 201, { checkpoint: cp, run });
+        }
+      }
+
+      const cpActionMatch = pathname.match(
+        /^\/api\/runs\/([^/]+)\/checkpoints\/([^/]+)\/(preview|diff|restore)$/
+      );
+      if (cpActionMatch) {
+        const runId = decodeURIComponent(cpActionMatch[1]);
+        const cpId = decodeURIComponent(cpActionMatch[2]);
+        const cpAction = cpActionMatch[3];
+        const run = hub.store.getRun(runId);
+        if (!run) return sendJson(res, 404, { error: 'Run not found' });
+        if (!run.workspaceDir) {
+          return sendJson(res, 400, { error: '当前任务没有关联工作目录' });
+        }
+        if (cpAction === 'preview' && method === 'GET') {
+          const preview = await previewCheckpointRestore({
+            dataDir: hub.store.dataDir,
+            runId,
+            cpId,
+            workspaceDir: run.workspaceDir,
+            runChangedFiles: run.delivery?.changedFiles || [],
+          });
+          if (!preview) return sendJson(res, 404, { error: 'Checkpoint not found' });
+          return sendJson(res, 200, { preview });
+        }
+        if (cpAction === 'diff' && method === 'GET') {
+          const diff = await diffCheckpointWithCurrent({
+            dataDir: hub.store.dataDir,
+            runId,
+            cpId,
+            workspaceDir: run.workspaceDir,
+          });
+          if (!diff) return sendJson(res, 404, { error: 'Checkpoint not found' });
+          return sendJson(res, 200, diff);
+        }
+        if (cpAction === 'restore' && method === 'POST') {
+          const body = await readJsonBody<{
+            confirmed?: boolean;
+            preserveNewFiles?: boolean;
+            preservePreExisting?: boolean;
+          }>(req);
+          if (body.confirmed !== true) {
+            return sendJson(res, 400, {
+              error: '版本回退必须先预览影响范围并传入 confirmed: true 确认执行',
+            });
+          }
+          const result = await restoreWorkspaceCheckpoint({
+            dataDir: hub.store.dataDir,
+            runId,
+            cpId,
+            workspaceDir: run.workspaceDir,
+            preserveNewFiles: body.preserveNewFiles,
+            preservePreExisting: body.preservePreExisting,
+          });
+          if (result.safetyCheckpoint) {
+            run.checkpoints = [...(run.checkpoints || []), result.safetyCheckpoint];
+          }
+          run.updatedAt = new Date().toISOString();
+          hub.store.saveRun(run);
+          broadcastUi('run:updated', run);
+          return sendJson(res, 200, { ok: true, ...result, run });
         }
       }
 
@@ -1313,6 +1503,7 @@ export async function startServer(
       hub.off('clients:detected', onClientsDetected);
       hub.off('clipboard:captured', onClipboardCaptured);
       hub.off('run:attention', onRunAttention);
+      hub.off('workspace:locks', onWorkspaceLocks);
       for (const ws of uiClients) ws.close();
       await new Promise<void>((resolve) => {
         httpServer.close(() => resolve());

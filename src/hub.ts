@@ -15,6 +15,7 @@ import type {
   PendingTask,
   RunLogEntry,
   RunRecord,
+  WorkspaceLockInfo,
 } from './types';
 
 export interface BridgeClientInfo {
@@ -53,7 +54,11 @@ export class Hub extends EventEmitter {
     new Map();
   private workspaceLocks: Map<
     string,
-    { activeRunId: string; waiters: Array<{ runId: string; resolve: () => void; reject: (err: Error) => void }> }
+    {
+      workspaceDir: string;
+      activeRunId: string;
+      waiters: Array<{ runId: string; resolve: () => void; reject: (err: Error) => void }>;
+    }
   > = new Map();
   private runWorkspaceKeys: Map<string, string> = new Map();
   private latestClipboardCandidate: {
@@ -678,17 +683,35 @@ export class Hub extends EventEmitter {
     return this.runControls.get(runId);
   }
 
+  getWorkspaceLocks(): WorkspaceLockInfo[] {
+    const out: WorkspaceLockInfo[] = [];
+    for (const lock of this.workspaceLocks.values()) {
+      out.push({
+        workspaceDir: lock.workspaceDir,
+        activeRunId: lock.activeRunId,
+        queuedRunIds: lock.waiters.map((w) => w.runId),
+      });
+    }
+    return out;
+  }
+
   async acquireWorkspaceSlot(
     runId: string,
     workspaceDir: string | undefined,
     signal: AbortSignal
   ): Promise<void> {
     if (!workspaceDir || !workspaceDir.trim()) return;
-    const key = path.resolve(workspaceDir.trim()).toLowerCase();
+    const resolvedDir = path.resolve(workspaceDir.trim());
+    const key = resolvedDir.toLowerCase();
     const existing = this.workspaceLocks.get(key);
     if (!existing) {
-      this.workspaceLocks.set(key, { activeRunId: runId, waiters: [] });
+      this.workspaceLocks.set(key, {
+        workspaceDir: resolvedDir,
+        activeRunId: runId,
+        waiters: [],
+      });
       this.runWorkspaceKeys.set(runId, key);
+      this.emit('workspace:locks', this.getWorkspaceLocks());
       return;
     }
     if (existing.activeRunId === runId) {
@@ -712,12 +735,15 @@ export class Hub extends EventEmitter {
       const onAbort = () => {
         const idx = existing.waiters.indexOf(waiter);
         if (idx >= 0) existing.waiters.splice(idx, 1);
+        this.emit('workspace:locks', this.getWorkspaceLocks());
         reject(new Error('Run aborted'));
       };
       signal.addEventListener('abort', onAbort, { once: true });
       existing.waiters.push(waiter);
+      this.emit('workspace:locks', this.getWorkspaceLocks());
     });
     this.runWorkspaceKeys.set(runId, key);
+    this.emit('workspace:locks', this.getWorkspaceLocks());
   }
 
   releaseWorkspaceSlot(runId: string): void {
@@ -729,6 +755,7 @@ export class Hub extends EventEmitter {
     if (lock.activeRunId !== runId) {
       const idx = lock.waiters.findIndex((w) => w.runId === runId);
       if (idx >= 0) lock.waiters.splice(idx, 1);
+      this.emit('workspace:locks', this.getWorkspaceLocks());
       return;
     }
     const next = lock.waiters.shift();
@@ -738,6 +765,7 @@ export class Hub extends EventEmitter {
     } else {
       this.workspaceLocks.delete(key);
     }
+    this.emit('workspace:locks', this.getWorkspaceLocks());
   }
 
   cleanupRunControl(runId: string): void {
