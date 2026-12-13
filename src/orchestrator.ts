@@ -12,6 +12,7 @@ import {
 } from './diagnostics';
 import type { Hub } from './hub';
 import { buildProjectContextPrompt } from './store';
+import { redactSecrets } from './model-discovery/types';
 import type {
   AgentConfig,
   AuditVerdict,
@@ -596,6 +597,7 @@ function buildDeliverySummary(hub: Hub, run: RunRecord): DeliverySummary {
       cliPreset: (meta.cliPreset as DeliveryProvenance['cliPreset']) || agent?.config.cliPreset,
       executablePath: typeof meta.executablePath === 'string' ? meta.executablePath : undefined,
       model: typeof meta.model === 'string' ? meta.model : undefined,
+      reasoningEffort: typeof meta.reasoningEffort === 'string' ? meta.reasoningEffort : undefined,
       authSource: typeof meta.authSource === 'string' ? meta.authSource : undefined,
       billingSource: typeof meta.billingSource === 'string' ? meta.billingSource : undefined,
       sessionId: typeof meta.sessionId === 'string' ? meta.sessionId : run.sessions[msg.fromAgentId],
@@ -1233,6 +1235,10 @@ async function executePipeline(
         testOutput: latestEvidence.testResult?.output,
         verdict,
         model: typeof result.metadata?.model === 'string' ? result.metadata.model : undefined,
+        reasoningEffort:
+          typeof result.metadata?.reasoningEffort === 'string'
+            ? result.metadata.reasoningEffort
+            : undefined,
         authSource:
           typeof result.metadata?.authSource === 'string' ? result.metadata.authSource : undefined,
         billingSource:
@@ -2811,7 +2817,7 @@ export function formatRunAsMarkdown(hub: Hub, run: RunRecord): string {
     lines.push('## 执行来源与授权信息');
     for (const p of run.delivery.provenance) {
       lines.push(
-        `- **${p.agentName}** (${p.adapter}${p.cliPreset ? `/${p.cliPreset}` : ''}): 模型 \`${p.model || '-'}\` · 授权: ${p.authSource || '-'} · 费用来源: ${p.billingSource || '-'}${p.sessionId ? ` · 会话: \`${p.sessionId}\`` : ''}`
+        `- **${p.agentName}** (${p.adapter}${p.cliPreset ? `/${p.cliPreset}` : ''}): 模型 \`${p.model || '-'}\`${p.reasoningEffort ? ` · 推理等级 \`${p.reasoningEffort}\`` : ''} · 授权: ${p.authSource || '-'} · 费用来源: ${p.billingSource || '-'}${p.sessionId ? ` · 会话: \`${p.sessionId}\`` : ''}`
       );
     }
     lines.push('');
@@ -2877,5 +2883,6 @@ export function formatRunAsMarkdown(hub: Hub, run: RunRecord): string {
   if (run.finalOutput) {
     lines.push('## 最终审计结论 / 交付输出', run.finalOutput, '');
   }
-  return lines.join('\n');
+  const knownKeys = hub.store.listAgents().map((a) => a.config.apiKey);
+  return redactSecrets(lines.join('\n'), knownKeys);
 }

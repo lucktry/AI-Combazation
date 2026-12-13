@@ -189,7 +189,8 @@ async function runDshCli(
   const useJson = agent.config.cliUseJsonEvents !== false;
   const provider = agent.config.dshProvider?.trim() || detected.defaultProvider || 'deepseek-account';
   const model = agent.config.cliModel?.trim() || detected.defaultModel || 'deepseek-flash';
-  const reasoningEffort = agent.config.dshReasoningEffort?.trim() || 'high';
+  const reasoningEffort =
+    agent.config.dshReasoningEffort?.trim() || agent.config.reasoningEffort?.trim() || 'high';
   const sessionId =
     ctx.freshSession === true
       ? undefined
@@ -316,6 +317,7 @@ async function runDshCli(
         entryPath: dshBin,
         cwd,
         model,
+        reasoningEffort,
         provider,
         authSource,
         billingSource,
@@ -365,6 +367,8 @@ async function runCodexCli(
       ? 'workspace-write'
       : agent.config.codexSandbox || 'workspace-write';
   const model = agent.config.cliModel?.trim() || detected.defaultModel || '';
+  const reasoningEffort =
+    agent.config.codexReasoningEffort?.trim() || agent.config.reasoningEffort?.trim() || '';
   const sessionId =
     ctx.freshSession === true || ctx.temporaryWriteAccess === true
       ? undefined
@@ -381,6 +385,9 @@ async function runCodexCli(
   if (model) {
     args.push('-m', model);
   }
+  if (reasoningEffort) {
+    args.push('-c', `model_reasoning_effort=${reasoningEffort}`);
+  }
   if (!sessionId) {
     args.push('-C', cwd);
   }
@@ -392,7 +399,7 @@ async function runCodexCli(
 
   ctx.onLog?.(
     'info',
-    `[codex] 启动: ${path.basename(codexExe)} ${sessionId ? 'exec resume' : `exec -s ${sandbox}`}${model ? ` -m ${model}` : ''} (cwd=${cwd})`
+    `[codex] 启动: ${path.basename(codexExe)} ${sessionId ? 'exec resume' : `exec -s ${sandbox}`}${model ? ` -m ${model}` : ''}${reasoningEffort ? ` (reasoning=${reasoningEffort})` : ''} (cwd=${cwd})`
   );
 
   let capturedSessionId = sessionId;
@@ -492,6 +499,7 @@ async function runCodexCli(
         cwd,
         sandbox,
         model: model || detected.defaultModel || 'codex-default',
+        reasoningEffort: reasoningEffort || undefined,
         authSource: detected.authMethod || 'ChatGPT 登录授权',
         billingSource: detected.billingSource || 'ChatGPT 订阅额度',
         sessionId: capturedSessionId,

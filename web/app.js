@@ -193,6 +193,13 @@
     chatPrivateAgentId: '',
     chatQuote: null, // { id, author, preview } | null
     attachProjectContext: true,
+    teamTab: 'members', // 'members' | 'models' | 'providers' | 'clients'
+    modelsOverview: { groups: [], providers: [], dshProviders: [] },
+    modelsLoaded: false,
+    refreshingModels: false,
+    modelSearch: '',
+    modelFilter: 'all', // 'all' | 'favorite' | 'chat'
+    agentForm: null,
 
     // Home Composer Drafts (auto-saved to localStorage, never clobbered by background WS events)
     draft: {
@@ -418,6 +425,21 @@
       applySnapshot(snap);
     } catch {
       // ignore transient error
+    }
+  }
+
+  async function fetchModelsOverview(force = false) {
+    if (state.modelsLoaded && !force) return state.modelsOverview;
+    try {
+      const data = await api('/api/models');
+      state.modelsOverview = data || { groups: [], providers: [], dshProviders: [] };
+      state.modelsLoaded = true;
+      if (state.route.page === 'team' && (state.teamTab === 'models' || state.teamTab === 'providers')) {
+        renderCurrentPage();
+      }
+      return state.modelsOverview;
+    } catch {
+      return state.modelsOverview;
     }
   }
 
@@ -2496,21 +2518,40 @@
     return map[adapter] || adapter;
   }
 
+  function modelSourceBadge(source, label) {
+    const map = {
+      account_catalog: 'badge-success',
+      provider_live: 'badge-primary',
+      local_config: 'badge-purple',
+      bundled_preset: 'badge-warning',
+      cached: 'badge-muted',
+      manual: 'badge-muted',
+    };
+    return `<span class="badge ${map[source] || 'badge-muted'}" style="font-size:11px;">${escapeHtml(label || source || '未知来源')}</span>`;
+  }
+
   function renderTeamView() {
     const presetRoles = ['架构师', '开发工程师', '代码审计员', '测试工程师', '产品经理'];
-    return `
-      <div class="page-container">
-        <div class="section-header">
-          <div>
-            <h2 class="page-h2">AI 团队管理</h2>
-            <p class="page-desc">准确区分未安装、已安装、已检测到登录信息、连接验证通过、正在执行与异常状态；仅在实际验证通过后标记连接成功。</p>
-          </div>
-          <div style="display:flex;gap:8px;flex-wrap:wrap;">
-            <button class="btn btn-secondary btn-sm" onclick="window.appUI.redetectClients()">${icon('refresh', 'svg-icon-sm')}<span>重新检测本机客户端</span></button>
-            <button class="btn btn-primary btn-sm" onclick="window.appUI.openAgentModal(null)">${icon('plus', 'svg-icon-sm')}<span>添加 AI 成员</span></button>
-          </div>
-        </div>
+    if (!state.modelsLoaded) {
+      void fetchModelsOverview(false);
+    }
 
+    const totalModels = (state.modelsOverview.groups || []).reduce(
+      (sum, g) => sum + (g.models?.length || 0),
+      0
+    );
+    const totalProviders = (state.modelsOverview.providers || []).length;
+
+    const subtabs = [
+      { id: 'members', label: `AI 成员 (${state.agents.length})`, ic: 'users' },
+      { id: 'models', label: `模型管理${totalModels ? ` (${totalModels})` : ''}`, ic: 'sliders' },
+      { id: 'providers', label: `服务商管理${totalProviders ? ` (${totalProviders})` : ''}`, ic: 'zap' },
+      { id: 'clients', label: `客户端与授权 (${state.detectedClients.length})`, ic: 'shield' },
+    ];
+
+    let tabBody = '';
+    if (state.teamTab === 'members') {
+      tabBody = `
         <div class="team-grid">
           ${state.agents
             .map((agent) => {
@@ -2554,7 +2595,7 @@
                   <div class="agent-meta-grid">
                     <div class="agent-meta-cell">
                       <div class="agent-meta-k">实际模型</div>
-                      <div class="agent-meta-v mono" title="${escapeHtml(st.actualModel || '—')}">${escapeHtml(st.actualModel || '—')}</div>
+                      <div class="agent-meta-v mono" title="${escapeHtml(st.actualModel || '—')}">${escapeHtml(agent.config?.modelDisplayName || st.actualModel || '—')}</div>
                     </div>
                     <div class="agent-meta-cell">
                       <div class="agent-meta-k">推理等级</div>
@@ -2592,18 +2633,231 @@
                     <button class="btn btn-primary btn-sm" ${isTesting ? 'disabled' : ''} onclick="window.appUI.testAgentConnection(${jsArg(agent.id)})">
                       ${icon('zap', 'svg-icon-sm')}<span>${isTesting ? '正在验证连接...' : '测试连接'}</span>
                     </button>
+                    <button class="btn btn-secondary btn-sm" onclick="window.appUI.openAgentModal(${jsArg(agent.id)})">${icon('edit', 'svg-icon-sm')}<span>编辑配置</span></button>
+                    <button class="btn btn-secondary btn-sm" onclick="window.appUI.cloneAgentAsNewRole(${jsArg(agent.id)})">${icon('plus', 'svg-icon-sm')}<span>同客户端新增角色</span></button>
                     ${
                       mappedClientId
-                        ? `<button class="btn btn-secondary btn-sm" onclick="window.appUI.oneClickClientApply('${mappedClientId}')">一键接入配置</button>`
+                        ? `<button class="btn btn-ghost btn-sm" onclick="window.appUI.oneClickClientApply('${mappedClientId}')">一键接入</button>`
                         : ''
                     }
-                    <button class="btn btn-secondary btn-sm" onclick="window.appUI.openAgentModal(${jsArg(agent.id)})">${icon('edit', 'svg-icon-sm')}<span>编辑配置</span></button>
+                    ${
+                      !['deepseek-fish', 'gpt-astra', 'gemini-hydrogen'].includes(agent.id)
+                        ? `<button class="btn btn-ghost btn-sm" title="删除成员" onclick="window.appUI.deleteAgent(${jsArg(agent.id)})">${icon('trash', 'svg-icon-sm')}</button>`
+                        : ''
+                    }
                   </div>
                 </div>
               `;
             })
             .join('')}
         </div>
+      `;
+    } else if (state.teamTab === 'models') {
+      const q = (state.modelSearch || '').trim().toLowerCase();
+      const mf = state.modelFilter;
+      const groups = state.modelsOverview.groups || [];
+      tabBody = `
+        <div style="display:flex;flex-direction:column;gap:14px;">
+          <div class="card" style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;padding:12px 14px;">
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;flex:1;">
+              <input type="text" class="input input-sm" style="max-width:260px;" placeholder="搜索模型名称、ID 或能力..." value="${escapeHtml(state.modelSearch)}" oninput="window.appUI.setModelSearch(this.value)" />
+              <div class="segmented">
+                <button class="seg-btn ${mf === 'all' ? 'active' : ''}" onclick="window.appUI.setModelFilter('all')">全部</button>
+                <button class="seg-btn ${mf === 'favorite' ? 'active' : ''}" onclick="window.appUI.setModelFilter('favorite')">仅收藏</button>
+                <button class="seg-btn ${mf === 'chat' ? 'active' : ''}" onclick="window.appUI.setModelFilter('chat')">仅对话模型</button>
+              </div>
+            </div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;">
+              <button class="btn btn-secondary btn-sm" onclick="window.appUI.openManualModelModal()">${icon('plus', 'svg-icon-sm')}<span>手动添加模型</span></button>
+              <button class="btn btn-primary btn-sm" ${state.refreshingModels ? 'disabled' : ''} onclick="window.appUI.refreshAllModels()">${icon('refresh', 'svg-icon-sm')}<span>${state.refreshingModels ? '正在刷新模型目录...' : '刷新全部模型'}</span></button>
+            </div>
+          </div>
+
+          ${
+            groups.length === 0
+              ? `
+            <div class="card" style="text-align:center;padding:38px 20px;">
+              <p class="muted" style="margin:0 0 12px;">暂未加载模型目录。点击下方按钮自动发现本机 Codex、DeepSeek Harness 与已保存服务商的可用模型（不会触发推理扣费）。</p>
+              <button class="btn btn-primary" ${state.refreshingModels ? 'disabled' : ''} onclick="window.appUI.refreshAllModels()">${icon('refresh', 'svg-icon-sm')}<span>立即获取全部可用模型</span></button>
+            </div>
+          `
+              : groups
+                  .map((g) => {
+                    const filteredModels = (g.models || []).filter((m) => {
+                      if (mf === 'favorite' && !m.favorite) return false;
+                      if (mf === 'chat' && m.modelType && m.modelType !== 'chat') return false;
+                      if (!q) return true;
+                      return (
+                        m.id.toLowerCase().includes(q) ||
+                        (m.displayName || '').toLowerCase().includes(q) ||
+                        (m.customDisplayName || '').toLowerCase().includes(q) ||
+                        (m.description || '').toLowerCase().includes(q)
+                      );
+                    });
+                    return `
+                      <div class="card model-group-card">
+                        <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+                          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                            <strong style="font-size:15px;">${escapeHtml(g.providerLabel || g.provider)}</strong>
+                            ${modelSourceBadge(g.source, g.sourceLabel)}
+                            <span class="subtle" style="font-size:12px;">共 ${filteredModels.length} 个模型 · 更新于 ${escapeHtml(formatRelativeTime(g.fetchedAt))}</span>
+                          </div>
+                          <button class="btn btn-secondary btn-xs" onclick="window.appUI.refreshSingleProvider(${jsArg(g.adapter)}, ${jsArg(g.cliPreset || '')}, ${jsArg(g.provider)})">${icon('refresh', 'svg-icon-sm')}<span>刷新此目录</span></button>
+                        </div>
+                        ${g.warning ? `<div class="muted" style="font-size:12px;">${escapeHtml(g.warning)}</div>` : ''}
+                        ${
+                          filteredModels.length === 0
+                            ? `<div class="subtle" style="font-size:12.5px;">当前筛选条件下无匹配模型。</div>`
+                            : `<div style="display:flex;flex-direction:column;gap:6px;">
+                                ${filteredModels
+                                  .map((m) => {
+                                    const shownName = m.customDisplayName || m.displayName || m.id;
+                                    const ctxLabel = m.contextWindow
+                                      ? `${Math.round(m.contextWindow / 1000)}K 上下文`
+                                      : '';
+                                    const effortsCount = m.supportedReasoningEfforts?.length || 0;
+                                    return `
+                                      <div class="model-row">
+                                        <div style="min-width:0;flex:1;">
+                                          <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap;">
+                                            <button class="model-star-btn ${m.favorite ? 'starred' : ''}" title="${m.favorite ? '取消收藏' : '收藏模型'}" onclick="window.appUI.toggleModelFavorite(${jsArg(m.provider)}, ${jsArg(m.id)}, ${!m.favorite})">${m.favorite ? '★' : '☆'}</button>
+                                            <strong>${escapeHtml(shownName)}</strong>
+                                            <code class="mono muted" style="font-size:12px;">${escapeHtml(m.id)}</code>
+                                            ${m.isDefault ? `<span class="badge badge-primary" style="font-size:11px;">默认</span>` : ''}
+                                            ${modelSourceBadge(m.source, m.sourceLabel)}
+                                            ${m.verified ? `<span class="badge badge-success" style="font-size:11px;">调用已验证</span>` : ''}
+                                            ${m.unavailable ? `<span class="badge badge-error" style="font-size:11px;" title="${escapeHtml(m.unavailableReason || '')}">暂不可用</span>` : ''}
+                                          </div>
+                                          ${m.description ? `<div class="muted" style="font-size:12px;margin-top:3px;">${escapeHtml(m.description)}</div>` : ''}
+                                          <div class="model-cap-pills">
+                                            ${ctxLabel ? `<span class="badge badge-muted" style="font-size:11px;">${escapeHtml(ctxLabel)}</span>` : ''}
+                                            ${m.supportsImageInput ? `<span class="badge badge-muted" style="font-size:11px;">支持图像输入</span>` : ''}
+                                            ${effortsCount > 0 ? `<span class="badge badge-muted" style="font-size:11px;">推理等级：${effortsCount} 档（默认 ${escapeHtml(m.defaultReasoningEffort || '—')}）</span>` : ''}
+                                            ${(m.usedByAgents || []).map((u) => `<span class="badge badge-purple" style="font-size:11px;">使用成员：${escapeHtml(u.name)}</span>`).join('')}
+                                          </div>
+                                        </div>
+                                        <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                                          <button class="btn btn-primary btn-xs" onclick="window.appUI.createAgentFromModel(${jsArg(g.adapter)}, ${jsArg(g.cliPreset || '')}, ${jsArg(m.provider)}, ${jsArg(m.id)}, ${jsArg(shownName)}, ${jsArg(m.defaultReasoningEffort || '')})">用此模型创建成员</button>
+                                          ${
+                                            g.adapter === 'cli' || g.adapter === 'api'
+                                              ? `<button class="btn btn-secondary btn-xs" onclick="window.appUI.testSpecificModel(${jsArg(g.adapter)}, ${jsArg(g.cliPreset || '')}, ${jsArg(m.provider)}, ${jsArg(m.id)}, ${jsArg(m.defaultReasoningEffort || '')})">测试模型</button>`
+                                              : ''
+                                          }
+                                          <button class="btn btn-secondary btn-xs" onclick="window.appUI.openRenameModelModal(${jsArg(m.provider)}, ${jsArg(m.id)}, ${jsArg(shownName)})">改显示名</button>
+                                          <button class="btn btn-ghost btn-xs" onclick="window.appUI.setModelDefault(${jsArg(m.provider)}, ${jsArg(m.id)})">设为默认</button>
+                                        </div>
+                                      </div>
+                                    `;
+                                  })
+                                  .join('')}
+                              </div>`
+                        }
+                      </div>
+                    `;
+                  })
+                  .join('')
+          }
+        </div>
+      `;
+    } else if (state.teamTab === 'providers') {
+      const providers = state.modelsOverview.providers || [];
+      tabBody = `
+        <div style="display:flex;flex-direction:column;gap:12px;">
+          <div class="card-subtle" style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+            <div class="muted" style="font-size:13px;">集中管理 REST API 服务商（OpenAI、DeepSeek、Gemini、Ollama、兼容中转站）。API Key 仅保存在后端，前端仅脱敏展示，多成员可安全复用授权。</div>
+            <button class="btn btn-primary btn-sm" onclick="window.appUI.openProviderModal(null)">${icon('plus', 'svg-icon-sm')}<span>添加服务商</span></button>
+          </div>
+          ${
+            providers.length === 0
+              ? `<div class="card" style="text-align:center;padding:34px;"><p class="muted">还没有保存自定义 API 服务商。可在添加 REST API 成员时填写，或点击右上角“添加服务商”集中管理。</p></div>`
+              : `<div class="list-table">
+                  ${providers
+                    .map(
+                      (p) => `
+                    <div class="list-row">
+                      <div style="min-width:0;flex:1;">
+                        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                          <strong>${escapeHtml(p.name)}</strong>
+                          <span class="badge badge-primary">${escapeHtml(p.apiFormat)}</span>
+                          <span class="badge ${p.hasApiKey ? 'badge-success' : 'badge-muted'}">${p.hasApiKey ? `密钥已保存 (${escapeHtml(p.apiKeyMasked)})` : '未配置密钥'}</span>
+                        </div>
+                        <div class="mono muted" style="font-size:12px;margin-top:4px;word-break:break-all;">${escapeHtml(p.apiBaseUrl)}</div>
+                      </div>
+                      <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                        <button class="btn btn-primary btn-xs" onclick="window.appUI.refreshSavedProviderModels(${jsArg(p.id)})">获取可用模型</button>
+                        <button class="btn btn-secondary btn-xs" onclick="window.appUI.openProviderModal(${jsArg(p.id)})">编辑</button>
+                        <button class="btn btn-ghost btn-xs" onclick="window.appUI.deleteProvider(${jsArg(p.id)})">${icon('trash', 'svg-icon-sm')}</button>
+                      </div>
+                    </div>
+                  `
+                    )
+                    .join('')}
+                </div>`
+          }
+        </div>
+      `;
+    } else {
+      tabBody = `
+        <div class="list-table">
+          ${state.detectedClients
+            .map(
+              (c) => `
+            <div class="list-row">
+              <div style="min-width:0;flex:1;">
+                <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                  <strong>${escapeHtml(c.name)}</strong>
+                  <span class="badge ${c.installed ? (c.authStatus === 'authenticated' ? 'badge-success' : 'badge-warning') : 'badge-error'}">
+                    ${c.installed ? (c.authStatus === 'authenticated' ? '已安装 · 已检测到登录信息' : '已安装 · 待登录') : '未安装'}
+                  </span>
+                  ${c.version ? `<span class="mono muted" style="font-size:12px;">${escapeHtml(c.version)}</span>` : ''}
+                </div>
+                <div class="mono muted" style="font-size:12px;margin-top:4px;word-break:break-all;">
+                  路径：${escapeHtml(c.entryPath || c.executablePath || '未检测到')} · 默认模型：${escapeHtml(c.defaultModel || '—')}
+                </div>
+                <div class="muted" style="font-size:12.5px;margin-top:2px;">${escapeHtml(c.authMethod || c.detail || '')}</div>
+              </div>
+              <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                ${
+                  c.id === 'codex' || c.id === 'deepseek-harness'
+                    ? `<button class="btn btn-primary btn-xs" onclick="window.appUI.refreshSingleProvider('cli', ${jsArg(c.id === 'codex' ? 'codex' : 'dsh')}, ${jsArg(c.id === 'codex' ? 'codex' : 'deepseek-account')})">获取可用模型</button>`
+                    : ''
+                }
+                <button class="btn btn-secondary btn-xs" onclick="window.appUI.oneClickClientApply(${jsArg(c.id)})">一键接入配置</button>
+              </div>
+            </div>
+          `
+            )
+            .join('')}
+        </div>
+      `;
+    }
+
+    return `
+      <div class="page-container">
+        <div class="section-header">
+          <div>
+            <h2 class="page-h2">AI 团队与模型管理</h2>
+            <p class="page-desc">统一管理 AI 成员、自动发现本机 CLI 与 API 可用模型、配置推理等级，并支持同一客户端创建多个不同角色的 AI 成员。</p>
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            <button class="btn btn-secondary btn-sm" onclick="window.appUI.redetectClients()">${icon('refresh', 'svg-icon-sm')}<span>重新检测客户端</span></button>
+            <button class="btn btn-primary btn-sm" onclick="window.appUI.openAgentModal(null)">${icon('plus', 'svg-icon-sm')}<span>添加 AI 成员</span></button>
+          </div>
+        </div>
+
+        <div class="team-subtabs" role="tablist">
+          ${subtabs
+            .map(
+              (t) => `
+            <button class="team-subtab ${state.teamTab === t.id ? 'active' : ''}" onclick="window.appUI.setTeamTab('${t.id}')">
+              ${icon(t.ic, 'svg-icon-sm')}<span>${escapeHtml(t.label)}</span>
+            </button>
+          `
+            )
+            .join('')}
+        </div>
+
+        ${tabBody}
       </div>
     `;
   }
@@ -3091,98 +3345,576 @@
     );
   }
 
-  function openAgentModal(agentId) {
-    const existing = agentId ? getAgent(agentId) : null;
-    const ag = existing || {
-      id: '',
-      name: '',
-      role: '开发工程师',
-      color: '#3b82f6',
-      avatar: 'AI',
-      adapter: 'cli',
-      systemPrompt: '',
-      config: { cliPreset: 'generic', cliTimeoutSec: 900, codexSandbox: 'read-only' },
-    };
-    const cfg = ag.config || {};
+  const API_PROVIDER_PRESETS = [
+    { id: 'preset:openai', name: 'OpenAI 官方', apiFormat: 'openai', apiBaseUrl: 'https://api.openai.com/v1' },
+    { id: 'preset:deepseek', name: 'DeepSeek 官方 API', apiFormat: 'openai', apiBaseUrl: 'https://api.deepseek.com/v1' },
+    { id: 'preset:gemini', name: 'Google Gemini API', apiFormat: 'gemini', apiBaseUrl: 'https://generativelanguage.googleapis.com/v1beta' },
+    { id: 'preset:ollama', name: 'Ollama 本地模型', apiFormat: 'ollama', apiBaseUrl: 'http://127.0.0.1:11434' },
+    { id: 'preset:custom', name: '自定义 OpenAI 兼容服务商 / 中转站', apiFormat: 'openai', apiBaseUrl: '' },
+  ];
 
-    openModal(
-      existing ? `编辑成员配置：${ag.name}` : '添加 AI 成员',
-      `
-        <div style="display:flex;flex-direction:column;gap:12px;">
-          <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
+  function slugifyAgentId(name, prefix = 'agent') {
+    const base = String(name || '')
+      .toLowerCase()
+      .replace(/[^a-z0-9_-]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 24);
+    const seed = base || prefix;
+    if (!state.agents.some((a) => a.id === seed)) return seed;
+    let i = 2;
+    while (state.agents.some((a) => a.id === `${seed}-${i}`)) i += 1;
+    return `${seed}-${i}`;
+  }
+
+  function safeOriginHost(urlStr) {
+    try {
+      return new URL(urlStr).host;
+    } catch {
+      return urlStr || '';
+    }
+  }
+
+  function findCachedModelsForForm(f) {
+    const groups = state.modelsOverview.groups || [];
+    if (f.adapter === 'cli' && f.cliPreset === 'codex') {
+      const g = groups.find((x) => x.provider === 'codex');
+      return g || null;
+    }
+    if (f.adapter === 'cli' && f.cliPreset === 'dsh') {
+      const prov = (f.dshProvider || 'deepseek-account').toLowerCase();
+      const g = groups.find((x) => x.provider.toLowerCase() === prov);
+      return g || null;
+    }
+    if (f.adapter === 'api') {
+      if (f.apiProviderId) {
+        const g = groups.find((x) => x.provider === f.apiProviderId);
+        if (g) return g;
+      }
+      if (f.apiFormat === 'gemini') {
+        const g = groups.find((x) => x.provider === 'gemini-api');
+        if (g) return g;
+      }
+      const host = safeOriginHost(f.apiBaseUrl).toLowerCase();
+      if (host) {
+        const g = groups.find((x) => x.adapter === 'api' && x.provider.toLowerCase().includes(host));
+        if (g) return g;
+      }
+    }
+    return null;
+  }
+
+  function openAgentModal(agentId, seedPreset = null) {
+    const existing = agentId ? getAgent(agentId) : null;
+    const cfg = existing?.config || {};
+    const seed = seedPreset || {};
+    const adapter = existing ? existing.adapter : seed.adapter || 'cli';
+    const cliPreset = existing
+      ? cfg.cliPreset || 'generic'
+      : seed.cliPreset || (adapter === 'cli' ? 'codex' : 'generic');
+    const codexClient = state.detectedClients.find((c) => c.id === 'codex');
+    const dshClient = state.detectedClients.find((c) => c.id === 'deepseek-harness');
+
+    const initialModel = existing
+      ? cfg.cliModel || cfg.model || ''
+      : seed.model || '';
+    const initialEffort = existing
+      ? cfg.codexReasoningEffort || cfg.dshReasoningEffort || cfg.reasoningEffort || ''
+      : seed.reasoningEffort || '';
+    const initialBaseUrl = existing
+      ? cfg.apiBaseUrl || ''
+      : seed.apiBaseUrl || (adapter === 'api' ? 'https://api.openai.com/v1' : '');
+
+    state.agentForm = {
+      isEdit: Boolean(existing),
+      id: existing ? existing.id : seed.id || '',
+      name: existing ? existing.name : seed.name || '',
+      role: existing ? existing.role || '开发工程师' : seed.role || (cliPreset === 'codex' ? '代码审计员' : '开发工程师'),
+      color: existing ? existing.color || '#3b82f6' : seed.color || (cliPreset === 'codex' ? '#10b981' : '#3b82f6'),
+      adapter,
+      cliPreset,
+      dshProvider: existing ? cfg.dshProvider || 'deepseek-account' : seed.dshProvider || 'deepseek-account',
+      cliPath: existing
+        ? (cliPreset === 'dsh' ? cfg.dshBinPath || '' : cfg.cliCommand || '')
+        : cliPreset === 'codex'
+          ? codexClient?.executablePath || ''
+          : cliPreset === 'dsh'
+            ? dshClient?.entryPath || ''
+            : '',
+      codexSandbox: existing ? cfg.codexSandbox || 'read-only' : seed.codexSandbox || 'read-only',
+      apiFormat: existing ? cfg.apiFormat || 'openai' : seed.apiFormat || 'openai',
+      apiProviderId: existing ? cfg.apiProviderId || '' : seed.apiProviderId || '',
+      apiBaseUrl: initialBaseUrl,
+      originalApiBaseUrl: existing ? cfg.apiBaseUrl || '' : '',
+      apiKey: '',
+      hasSavedApiKey: Boolean(existing && cfg.hasApiKey),
+      apiKeyMasked: existing ? cfg.apiKeyMasked || '' : '',
+      model: initialModel,
+      modelDisplayName: existing ? cfg.modelDisplayName || '' : seed.modelDisplayName || '',
+      modelSource: existing ? cfg.modelSource || '' : '',
+      reasoningEffort: initialEffort,
+      effortNotice: '',
+      timeoutSec: Number(cfg.cliTimeoutSec || cfg.apiTimeoutSec || 900),
+      cliReuseSession: Boolean(cfg.cliReuseSession),
+      customDiscoveryCommand: cfg.customDiscoveryCommand || '',
+      systemPrompt: existing ? existing.systemPrompt || '' : seed.systemPrompt || '',
+      showAdvanced: false,
+      manualModelMode: false,
+      modelSearch: '',
+      onlyFavorites: false,
+      discovering: false,
+      testingModel: false,
+      testingConn: false,
+      discoveryResult: null,
+      models: [],
+    };
+
+    // Pre-populate immediately from cache if available (zero waiting on reopen!)
+    const cached = findCachedModelsForForm(state.agentForm);
+    if (cached) {
+      state.agentForm.models = cached.models || [];
+      state.agentForm.discoveryResult = {
+        ok: true,
+        source: cached.source,
+        sourceLabel: cached.sourceLabel,
+        controlMode: cached.controlMode,
+        fetchedAt: cached.fetchedAt,
+        fromCache: true,
+        warning: cached.warning,
+        provider: cached.provider,
+        providerLabel: cached.providerLabel,
+      };
+    }
+
+    renderAgentModal();
+  }
+
+  function renderAgentModal() {
+    const f = state.agentForm;
+    if (!f) return;
+
+    const presetRoles = ['架构师', '开发工程师', '代码审计员', '测试工程师', '产品经理'];
+    const codexClient = state.detectedClients.find((c) => c.id === 'codex');
+    const dshClient = state.detectedClients.find((c) => c.id === 'deepseek-harness');
+    const agClient = state.detectedClients.find((c) => c.id === 'antigravity');
+    const dshProviders =
+      state.modelsOverview.dshProviders?.length > 0
+        ? state.modelsOverview.dshProviders
+        : [
+            { id: 'deepseek-account', label: 'DeepSeek Account（账号登录）' },
+            { id: 'deepseek-official', label: 'DeepSeek Official（官方 API）' },
+          ];
+    const savedProviders = state.modelsOverview.providers || [];
+
+    const selectedModelObj = (f.models || []).find((m) => m.id === f.model) || null;
+    const supportedEfforts = selectedModelObj?.supportedReasoningEfforts || [];
+    const showEffortRow =
+      supportedEfforts.length > 0 ||
+      (f.adapter === 'cli' && (f.cliPreset === 'codex' || f.cliPreset === 'dsh') && Boolean(f.reasoningEffort));
+    const effectiveEfforts =
+      supportedEfforts.length > 0
+        ? supportedEfforts
+        : f.adapter === 'cli' && f.cliPreset === 'dsh'
+          ? [
+              { value: 'off', label: 'Off（关闭推理）' },
+              { value: 'low', label: 'Low' },
+              { value: 'high', label: 'High' },
+              { value: 'max', label: 'Max' },
+            ]
+          : f.reasoningEffort
+            ? [{ value: f.reasoningEffort, label: f.reasoningEffort }]
+            : [];
+
+    const dr = f.discoveryResult;
+    const isExternalControlled = dr?.controlMode === 'external_controlled' || f.adapter === 'mcp';
+    const baseUrlChanged =
+      f.isEdit &&
+      f.hasSavedApiKey &&
+      f.originalApiBaseUrl &&
+      safeOriginHost(f.apiBaseUrl).toLowerCase() !== safeOriginHost(f.originalApiBaseUrl).toLowerCase();
+
+    const q = (f.modelSearch || '').trim().toLowerCase();
+    const visibleModels = (f.models || []).filter((m) => {
+      if (f.onlyFavorites && !m.favorite) return false;
+      if (!q) return true;
+      return (
+        m.id.toLowerCase().includes(q) ||
+        (m.displayName || '').toLowerCase().includes(q) ||
+        (m.customDisplayName || '').toLowerCase().includes(q) ||
+        (m.description || '').toLowerCase().includes(q)
+      );
+    });
+
+    // Channel-specific config section (hides all irrelevant fields!)
+    let channelSectionHtml = '';
+    if (f.adapter === 'cli') {
+      const activeClient = f.cliPreset === 'codex' ? codexClient : f.cliPreset === 'dsh' ? dshClient : null;
+      const detectedPath =
+        f.cliPreset === 'codex'
+          ? codexClient?.executablePath || ''
+          : f.cliPreset === 'dsh'
+            ? dshClient?.entryPath || ''
+            : '';
+      const authDotCls = activeClient?.installed
+        ? activeClient.authStatus === 'authenticated'
+          ? 'dot-success'
+          : 'dot-warning'
+        : 'dot-error';
+      const authText = activeClient
+        ? activeClient.installed
+          ? activeClient.authStatus === 'authenticated'
+            ? `已检测到登录信息（${activeClient.authMethod || '本机客户端授权'}）`
+            : '已安装客户端，尚未检测到登录态'
+          : '未检测到本机安装，请先安装对应客户端'
+        : '本地自定义命令行通道';
+
+      channelSectionHtml = `
+        <div class="form-row-2">
+          <div class="field-group">
+            <label class="field-label">客户端类型</label>
+            <select class="select select-sm" onchange="window.appUI.updateAgentForm('cliPreset', this.value, true)">
+              <option value="codex" ${f.cliPreset === 'codex' ? 'selected' : ''}>OpenAI Codex (codex)</option>
+              <option value="dsh" ${f.cliPreset === 'dsh' ? 'selected' : ''}>DeepSeek Harness (dsh)</option>
+              <option value="generic" ${f.cliPreset === 'generic' ? 'selected' : ''}>自定义命令行 CLI</option>
+            </select>
+          </div>
+          ${
+            f.cliPreset === 'dsh'
+              ? `
             <div class="field-group">
-              <label class="field-label">成员 ID</label>
-              <input id="agId" class="input input-sm mono" value="${escapeHtml(ag.id)}" ${existing ? 'disabled' : ''} placeholder="例如：claude-reviewer" />
-            </div>
-            <div class="field-group">
-              <label class="field-label">显示名称</label>
-              <input id="agName" class="input input-sm" value="${escapeHtml(ag.name)}" placeholder="例如：DeepSeek-V4.1-Flash" />
-            </div>
-            <div class="field-group">
-              <label class="field-label">角色定位</label>
-              <input id="agRole" class="input input-sm" value="${escapeHtml(ag.role)}" placeholder="开发工程师 / 代码审计员" />
-            </div>
-            <div class="field-group">
-              <label class="field-label">连接通道</label>
-              <select id="agAdapter" class="select select-sm">
-                ${['cli', 'mcp', 'api', 'web_bridge', 'clipboard_relay', 'folder_bridge', 'desktop_ui']
-                  .map((t) => `<option value="${t}" ${ag.adapter === t ? 'selected' : ''}>${escapeHtml(adapterChannelLabel(t))}</option>`)
+              <label class="field-label">DeepSeek Provider</label>
+              <select class="select select-sm" onchange="window.appUI.updateAgentForm('dshProvider', this.value, true)">
+                ${dshProviders
+                  .map(
+                    (p) =>
+                      `<option value="${escapeHtml(p.id)}" ${f.dshProvider === p.id ? 'selected' : ''}>${escapeHtml(p.label)}</option>`
+                  )
                   .join('')}
               </select>
             </div>
+          `
+              : f.cliPreset === 'codex'
+                ? `
             <div class="field-group">
-              <label class="field-label">CLI 预设（CLI 通道生效）</label>
-              <select id="agCliPreset" class="select select-sm">
-                <option value="dsh" ${cfg.cliPreset === 'dsh' ? 'selected' : ''}>DeepSeek Harness (dsh)</option>
-                <option value="codex" ${cfg.cliPreset === 'codex' ? 'selected' : ''}>Codex (codex exec)</option>
-                <option value="generic" ${!cfg.cliPreset || cfg.cliPreset === 'generic' ? 'selected' : ''}>自定义命令行</option>
+              <label class="field-label">工作权限</label>
+              <select class="select select-sm" onchange="window.appUI.updateAgentForm('codexSandbox', this.value, false)">
+                <option value="read-only" ${f.codexSandbox === 'read-only' ? 'selected' : ''}>只读审查 (read-only)</option>
+                <option value="workspace-write" ${f.codexSandbox === 'workspace-write' ? 'selected' : ''}>工作区读写 (workspace-write)</option>
+                <option value="danger-full-access" ${f.codexSandbox === 'danger-full-access' ? 'selected' : ''}>完全访问 (danger-full-access)</option>
               </select>
             </div>
+          `
+                : `
             <div class="field-group">
-              <label class="field-label">模型名称（CLI / API）</label>
-              <input id="agModel" class="input input-sm mono" value="${escapeHtml(cfg.cliModel || cfg.model || '')}" placeholder="deepseek-flash / gpt-6.3-astra" />
+              <label class="field-label">可执行命令</label>
+              <input class="input input-sm mono" value="${escapeHtml(f.cliPath)}" placeholder="例如：claude / gemini / node" oninput="window.appUI.updateAgentForm('cliPath', this.value, false)" />
             </div>
+          `
+          }
+        </div>
+
+        ${
+          f.cliPreset === 'codex' || f.cliPreset === 'dsh'
+            ? `
+          <div class="detect-status-bar">
+            <div style="min-width:0;flex:1;">
+              <div style="display:flex;align-items:center;gap:7px;">
+                <span class="dot ${authDotCls}"></span>
+                <strong>${escapeHtml(authText)}</strong>
+                ${activeClient?.version ? `<span class="mono subtle">${escapeHtml(activeClient.version)}</span>` : ''}
+              </div>
+              <div class="mono muted truncate" style="font-size:11.5px;margin-top:3px;" title="${escapeHtml(f.cliPath || detectedPath || '自动检测')}">
+                可执行路径：${escapeHtml(f.cliPath || detectedPath || '自动检测路径')}
+              </div>
+            </div>
+            <button class="btn btn-secondary btn-xs" onclick="window.appUI.redetectInAgentModal()">${icon('refresh', 'svg-icon-sm')}<span>重新检测</span></button>
+          </div>
+        `
+            : ''
+        }
+      `;
+    } else if (f.adapter === 'api') {
+      const targetHostLabel = safeOriginHost(f.apiBaseUrl) || '尚未填写服务地址';
+      channelSectionHtml = `
+        <div class="form-row-2">
+          <div class="field-group">
+            <label class="field-label">服务提供商</label>
+            <select class="select select-sm" onchange="window.appUI.selectApiProviderPreset(this.value)">
+              <option value="">— 选择服务商预设或已保存配置 —</option>
+              ${savedProviders.length > 0 ? `<optgroup label="已保存的服务商">${savedProviders.map((p) => `<option value="saved:${escapeHtml(p.id)}" ${f.apiProviderId === p.id ? 'selected' : ''}>${escapeHtml(p.name)} (${escapeHtml(p.apiFormat)})</option>`).join('')}</optgroup>` : ''}
+              <optgroup label="常用服务商预设">
+                ${API_PROVIDER_PRESETS.map((p) => `<option value="${escapeHtml(p.id)}">${escapeHtml(p.name)}</option>`).join('')}
+              </optgroup>
+            </select>
+          </div>
+          <div class="field-group">
+            <label class="field-label">API 协议</label>
+            <select class="select select-sm" onchange="window.appUI.updateAgentForm('apiFormat', this.value, true)">
+              <option value="openai" ${f.apiFormat === 'openai' ? 'selected' : ''}>OpenAI Compatible</option>
+              <option value="gemini" ${f.apiFormat === 'gemini' ? 'selected' : ''}>Google Gemini API</option>
+              <option value="ollama" ${f.apiFormat === 'ollama' ? 'selected' : ''}>Ollama 本地 API</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="field-group">
+          <label class="field-label">Base URL（自动规范化，不会重复拼接 /v1 或 /models）</label>
+          <input class="input input-sm mono" value="${escapeHtml(f.apiBaseUrl)}" placeholder="https://api.openai.com/v1" oninput="window.appUI.updateAgentForm('apiBaseUrl', this.value, false)" onblur="window.appUI.renderAgentModalOnly()" />
+        </div>
+
+        ${
+          f.apiFormat !== 'ollama'
+            ? `
+          <div class="field-group">
+            <label class="field-label">API Key（后端安全保存，前端脱敏展示）</label>
+            <input type="password" class="input input-sm mono" value="${escapeHtml(f.apiKey)}" placeholder="${
+              baseUrlChanged
+                ? 'Base URL 已变更，请重新填写新服务商 API Key'
+                : f.hasSavedApiKey
+                  ? `已保存密钥 (${f.apiKeyMasked})，留空则继续复用`
+                  : '请输入 API Key（本地网关可留空）'
+            }" oninput="window.appUI.updateAgentForm('apiKey', this.value, false)" />
+            ${
+              baseUrlChanged
+                ? `<div class="effort-hint-box" style="margin-top:4px;">安全提示：您修改了 Base URL，系统不会将原有密钥发送至新地址 <code>${escapeHtml(targetHostLabel)}</code>，请重新填写对应密钥。</div>`
+                : ''
+            }
+          </div>
+        `
+            : ''
+        }
+      `;
+    } else if (f.adapter === 'mcp') {
+      channelSectionHtml = `
+        <div class="detect-status-bar">
+          <div>
+            <div style="display:flex;align-items:center;gap:7px;">
+              <span class="dot ${agClient?.installed ? 'dot-success' : 'dot-warning'}"></span>
+              <strong>Antigravity MCP 通道（模型由外部客户端控制）</strong>
+            </div>
+            <div class="muted" style="font-size:12px;margin-top:3px;">MCP 模式下实际推理模型由 Antigravity IDE 当前会话决定，Hub 仅展示公开模型信息，不提供强制模型切换。</div>
+          </div>
+        </div>
+      `;
+    } else {
+      channelSectionHtml = `
+        <div class="detect-status-bar">
+          <div class="muted" style="font-size:12.5px;">当前为「${escapeHtml(adapterChannelLabel(f.adapter))}」通道，不支持自动拉取远程模型目录，可在下方手动填写备注模型名称。</div>
+        </div>
+      `;
+    }
+
+    const fetchTargetHint =
+      f.adapter === 'cli' && f.cliPreset === 'codex'
+        ? 'Codex CLI (app-server)'
+        : f.adapter === 'cli' && f.cliPreset === 'dsh'
+          ? `DeepSeek Harness (${f.dshProvider})`
+          : f.adapter === 'api'
+            ? safeOriginHost(f.apiBaseUrl) || '目标服务商'
+            : adapterChannelLabel(f.adapter);
+
+    const bodyHtml = `
+      <div style="display:flex;flex-direction:column;gap:12px;">
+        <div class="form-row-2">
+          <div class="field-group">
+            <label class="field-label">成员名称</label>
+            <input class="input input-sm" value="${escapeHtml(f.name)}" placeholder="例如：GPT 代码审计官 / DeepSeek 架构师" oninput="window.appUI.updateAgentForm('name', this.value, false)" />
+          </div>
+          <div class="field-group">
+            <label class="field-label">接入方式</label>
+            <select class="select select-sm" onchange="window.appUI.updateAgentForm('adapter', this.value, true)">
+              <option value="cli" ${f.adapter === 'cli' ? 'selected' : ''}>原生 CLI（Codex / DeepSeek Harness）</option>
+              <option value="api" ${f.adapter === 'api' ? 'selected' : ''}>REST API（OpenAI / DeepSeek / Gemini / Ollama）</option>
+              <option value="mcp" ${f.adapter === 'mcp' ? 'selected' : ''}>MCP 协议（Antigravity）</option>
+              <option value="web_bridge" ${f.adapter === 'web_bridge' ? 'selected' : ''}>浏览器桥接</option>
+              <option value="folder_bridge" ${f.adapter === 'folder_bridge' ? 'selected' : ''}>文件夹桥接</option>
+              <option value="clipboard_relay" ${f.adapter === 'clipboard_relay' ? 'selected' : ''}>剪贴板中继</option>
+            </select>
+          </div>
+        </div>
+
+        ${channelSectionHtml}
+
+        <!-- MODEL SELECTION & AUTO DISCOVERY -->
+        <div class="model-picker-box">
+          <div class="model-picker-head">
+            <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap;">
+              <strong style="font-size:13px;">模型选择</strong>
+              ${dr?.source ? modelSourceBadge(dr.source, dr.sourceLabel) : ''}
+              ${dr?.fetchedAt ? `<span class="subtle" style="font-size:11.5px;">更新于 ${escapeHtml(formatRelativeTime(dr.fetchedAt))}</span>` : ''}
+            </div>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;">
+              ${
+                !isExternalControlled
+                  ? `<button class="btn btn-primary btn-xs" ${f.discovering ? 'disabled' : ''} onclick="window.appUI.discoverModelsInAgentModal()" title="向 ${escapeHtml(fetchTargetHint)} 查询模型目录（不触发推理）">
+                      ${icon('refresh', 'svg-icon-sm')}<span>${f.discovering ? '正在获取模型...' : '获取可用模型'}</span>
+                    </button>`
+                  : ''
+              }
+              <button class="btn btn-secondary btn-xs" onclick="window.appUI.toggleAgentManualModel()">${f.manualModelMode ? '返回列表选择' : '手动输入 ID'}</button>
+              ${f.models.some((m) => m.isDefault) ? `<button class="btn btn-ghost btn-xs" onclick="window.appUI.restoreDefaultModelInForm()">恢复默认</button>` : ''}
+            </div>
+          </div>
+
+          ${
+            dr && !dr.ok && dr.error
+              ? `<div class="effort-hint-box" style="background:var(--error-soft);border-color:rgba(239,68,68,0.4);">
+                  <strong>获取失败：</strong>${escapeHtml(dr.error)}
+                  ${dr.suggestion ? `<div style="margin-top:3px;">建议：${escapeHtml(dr.suggestion)}</div>` : ''}
+                </div>`
+              : ''
+          }
+          ${dr?.warning ? `<div class="muted" style="font-size:12px;">${escapeHtml(dr.warning)}</div>` : ''}
+
+          ${
+            f.manualModelMode || isExternalControlled || f.models.length === 0
+              ? `
+            <div class="form-row-2">
+              <div class="field-group">
+                <label class="field-label">模型 ID${isExternalControlled ? '（仅展示备注，外部控制）' : ''}</label>
+                <input class="input input-sm mono" value="${escapeHtml(f.model)}" placeholder="${f.cliPreset === 'codex' ? 'gpt-6.3-astra' : f.cliPreset === 'dsh' ? 'deepseek-flash' : '输入模型 ID'}" oninput="window.appUI.updateAgentForm('model', this.value, false)" />
+              </div>
+              <div class="field-group">
+                <label class="field-label">自定义显示名称（可选）</label>
+                <input class="input input-sm" value="${escapeHtml(f.modelDisplayName)}" placeholder="留空则使用默认名称" oninput="window.appUI.updateAgentForm('modelDisplayName', this.value, false)" />
+              </div>
+            </div>
+          `
+              : `
+            <div style="display:flex;gap:6px;align-items:center;">
+              <input class="input input-sm" style="flex:1;" value="${escapeHtml(f.modelSearch)}" placeholder="搜索模型名称或 ID（共 ${f.models.length} 个）..." oninput="window.appUI.updateAgentForm('modelSearch', this.value, true)" />
+              <button class="btn ${f.onlyFavorites ? 'btn-primary' : 'btn-secondary'} btn-xs" onclick="window.appUI.toggleAgentFavFilter()">★ 收藏</button>
+            </div>
+            <div class="model-list-scroll" role="listbox" aria-label="可用模型列表">
+              ${
+                visibleModels.length > 0
+                  ? visibleModels
+                      .map((m) => {
+                        const isSel = m.id === f.model;
+                        const label = m.customDisplayName || m.displayName || m.id;
+                        const effCnt = m.supportedReasoningEfforts?.length || 0;
+                        return `
+                          <button type="button" class="model-option-item ${isSel ? 'selected' : ''}" onclick="window.appUI.selectModelInAgentModal(${jsArg(m.id)})">
+                            <div style="min-width:0;flex:1;">
+                              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                                <strong style="font-size:13px;">${escapeHtml(label)}</strong>
+                                <code class="mono subtle" style="font-size:11.5px;">${escapeHtml(m.id)}</code>
+                                ${m.isDefault ? `<span class="badge badge-primary" style="font-size:10.5px;">默认</span>` : ''}
+                                ${m.favorite ? `<span style="color:#f59e0b;font-size:12px;">★</span>` : ''}
+                                ${m.verified ? `<span class="badge badge-success" style="font-size:10.5px;">已验证</span>` : ''}
+                              </div>
+                              ${m.description ? `<div class="subtle truncate" style="font-size:11.5px;margin-top:2px;">${escapeHtml(m.description)}</div>` : ''}
+                            </div>
+                            <div style="display:flex;align-items:center;gap:5px;flex-shrink:0;">
+                              ${effCnt > 0 ? `<span class="badge badge-muted" style="font-size:10.5px;">${effCnt} 档推理</span>` : ''}
+                              ${m.contextWindow ? `<span class="badge badge-muted" style="font-size:10.5px;">${Math.round(m.contextWindow / 1000)}K</span>` : ''}
+                            </div>
+                          </button>
+                        `;
+                      })
+                      .join('')
+                  : `<div class="muted" style="padding:10px;font-size:12.5px;">没有匹配“${escapeHtml(f.modelSearch)}”的模型，可点击右上角“手动输入 ID”。</div>`
+              }
+            </div>
+            ${
+              f.model
+                ? `<div class="subtle" style="font-size:12px;display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+                    <span>当前已选：<strong>${escapeHtml(f.modelDisplayName || selectedModelObj?.displayName || f.model)}</strong>（<code>${escapeHtml(f.model)}</code>）</span>
+                    ${selectedModelObj?.inputModalities?.length ? `<span>输入能力：${escapeHtml(selectedModelObj.inputModalities.join(' / '))}</span>` : ''}
+                  </div>`
+                : ''
+            }
+          `
+          }
+        </div>
+
+        <!-- DYNAMIC REASONING EFFORT (Linked to Selected Model!) + ROLE -->
+        <div class="form-row-2">
+          ${
+            showEffortRow
+              ? `
             <div class="field-group">
-              <label class="field-label">Codex 沙箱权限</label>
-              <select id="agSandbox" class="select select-sm">
-                <option value="read-only" ${cfg.codexSandbox === 'read-only' ? 'selected' : ''}>只读沙箱 (read-only)</option>
-                <option value="workspace-write" ${cfg.codexSandbox === 'workspace-write' ? 'selected' : ''}>工作区读写 (workspace-write)</option>
-                <option value="danger-full-access" ${cfg.codexSandbox === 'danger-full-access' ? 'selected' : ''}>完全访问 (danger-full-access)</option>
+              <label class="field-label">推理等级（按当前模型动态联动）</label>
+              <select id="agReasoningEffort" class="select select-sm" onchange="window.appUI.updateAgentForm('reasoningEffort', this.value, false)">
+                ${effectiveEfforts
+                  .map(
+                    (e) =>
+                      `<option value="${escapeHtml(e.value)}" ${f.reasoningEffort === e.value ? 'selected' : ''}>${escapeHtml(e.label)}${e.value === selectedModelObj?.defaultReasoningEffort ? '（推荐）' : ''}</option>`
+                  )
+                  .join('')}
               </select>
+            </div>
+          `
+              : ''
+          }
+          <div class="field-group" ${showEffortRow ? '' : 'style="grid-column:span 2;"'}>
+            <label class="field-label">成员角色</label>
+            <select class="select select-sm" onchange="window.appUI.updateAgentForm('role', this.value, false)">
+              ${presetRoles.includes(f.role) ? '' : `<option value="${escapeHtml(f.role)}" selected>${escapeHtml(f.role || '自定义角色')}</option>`}
+              ${presetRoles.map((r) => `<option value="${r}" ${f.role === r ? 'selected' : ''}>${r}</option>`).join('')}
+            </select>
+          </div>
+        </div>
+
+        ${f.effortNotice ? `<div class="effort-hint-box">${escapeHtml(f.effortNotice)}</div>` : ''}
+
+        <div class="field-group">
+          <label class="field-label">系统提示词（决定该成员的专业职责与风格）</label>
+          <textarea class="textarea" rows="3" placeholder="例如：你是严谨的高级代码审计员，重点检查边界条件、安全隐患与测试覆盖..." oninput="window.appUI.updateAgentForm('systemPrompt', this.value, false)">${escapeHtml(f.systemPrompt)}</textarea>
+        </div>
+
+        <details class="collapsible-tech" ${f.showAdvanced ? 'open' : ''} ontoggle="window.appUI.updateAgentForm('showAdvanced', this.open, false)">
+          <summary>高级设置（成员 ID、超时、会话复用、自定义路径）</summary>
+          <div class="form-row-2" style="margin-top:10px;">
+            <div class="field-group">
+              <label class="field-label">成员 ID（留空自动生成唯一 ID）</label>
+              <input class="input input-sm mono" value="${escapeHtml(f.id)}" ${f.isEdit ? 'disabled' : ''} placeholder="自动生成（如 gpt-architect）" oninput="window.appUI.updateAgentForm('id', this.value, false)" />
             </div>
             <div class="field-group">
               <label class="field-label">单步超时（秒）</label>
-              <input id="agTimeout" type="number" class="input input-sm" value="${Number(cfg.cliTimeoutSec || cfg.apiTimeoutSec || 900)}" />
+              <input type="number" class="input input-sm" value="${Number(f.timeoutSec) || 900}" oninput="window.appUI.updateAgentForm('timeoutSec', Number(this.value) || 900, false)" />
             </div>
+            ${
+              f.adapter === 'cli'
+                ? `
+              <div class="field-group">
+                <label class="field-label">可执行程序 / 入口路径覆盖（可选）</label>
+                <input class="input input-sm mono" value="${escapeHtml(f.cliPath)}" placeholder="留空自动检测" oninput="window.appUI.updateAgentForm('cliPath', this.value, false)" />
+              </div>
+              <div class="field-group">
+                <label class="field-label">自定义模型查询命令（仅自定义 CLI）</label>
+                <input class="input input-sm mono" value="${escapeHtml(f.customDiscoveryCommand)}" placeholder="例如：my-cli models --json" oninput="window.appUI.updateAgentForm('customDiscoveryCommand', this.value, false)" />
+              </div>
+            `
+                : ''
+            }
           </div>
+          ${
+            f.adapter === 'cli'
+              ? `<label style="display:inline-flex;align-items:center;gap:7px;font-size:12.5px;margin-top:8px;cursor:pointer;">
+                  <input type="checkbox" ${f.cliReuseSession ? 'checked' : ''} onchange="window.appUI.updateAgentForm('cliReuseSession', this.checked, false)" />
+                  <span>允许在同一任务多轮返工中复用 CLI 会话上下文</span>
+                </label>`
+              : ''
+          }
+        </details>
+      </div>
+    `;
 
-          <div class="field-group">
-            <label class="field-label">CLI 可执行命令 / DSH 入口路径（可选）</label>
-            <input id="agCliPath" class="input input-sm mono" value="${escapeHtml(cfg.cliPreset === 'dsh' ? cfg.dshBinPath || '' : cfg.cliCommand || '')}" placeholder="留空自动检测本机安装路径" />
-          </div>
+    const footerHtml = `
+      <div style="display:flex;gap:6px;margin-right:auto;flex-wrap:wrap;">
+        ${
+          f.adapter === 'cli' || f.adapter === 'api'
+            ? `<button class="btn btn-secondary btn-sm" ${f.testingModel ? 'disabled' : ''} onclick="window.appUI.testModelInAgentModal()" title="将发送一条最小化测试请求验证当前模型可用性（可能产生少量额度消耗）">
+                ${icon('zap', 'svg-icon-sm')}<span>${f.testingModel ? '测试中...' : '测试当前模型'}</span>
+              </button>`
+            : ''
+        }
+      </div>
+      <button class="btn btn-secondary btn-sm" onclick="window.appUI.closeModal()">取消</button>
+      <button class="btn btn-primary btn-sm" onclick="window.appUI.saveAgentModal()">保存成员</button>
+    `;
 
-          <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
-            <div class="field-group">
-              <label class="field-label">API Base URL（API 通道）</label>
-              <input id="agApiUrl" class="input input-sm mono" value="${escapeHtml(cfg.apiBaseUrl || '')}" placeholder="https://api.openai.com/v1" />
-            </div>
-            <div class="field-group">
-              <label class="field-label">API Key（本地 CLI 登录授权无需填写）</label>
-              <input id="agApiKey" type="password" class="input input-sm mono" value="${escapeHtml(cfg.apiKey || '')}" placeholder="无需密钥时留空" />
-            </div>
-          </div>
-
-          <div class="field-group">
-            <label class="field-label">角色系统提示词</label>
-            <textarea id="agSysPrompt" class="textarea" rows="3">${escapeHtml(ag.systemPrompt || '')}</textarea>
-          </div>
-        </div>
-      `,
-      `
-        <button class="btn btn-secondary btn-sm" onclick="window.appUI.closeModal()">取消</button>
-        <button class="btn btn-primary btn-sm" onclick="window.appUI.saveAgentModal(${jsArg(Boolean(existing))})">保存配置</button>
-      `
-    );
+    openModal(f.isEdit ? `编辑 AI 成员：${f.name}` : '添加 AI 成员', bodyHtml, footerHtml);
   }
 
   // ------------------------------------------------------------------------
@@ -4308,55 +5040,701 @@
       }
     },
 
-    async saveAgentModal(isEdit) {
-      const id = document.getElementById('agId')?.value?.trim();
-      const name = document.getElementById('agName')?.value?.trim();
-      const role = document.getElementById('agRole')?.value?.trim();
-      const adapter = document.getElementById('agAdapter')?.value;
-      const cliPreset = document.getElementById('agCliPreset')?.value;
-      const modelVal = document.getElementById('agModel')?.value?.trim();
-      const codexSandbox = document.getElementById('agSandbox')?.value;
-      const timeoutSec = Number(document.getElementById('agTimeout')?.value) || 900;
-      const cliPath = document.getElementById('agCliPath')?.value?.trim();
-      const apiBaseUrl = document.getElementById('agApiUrl')?.value?.trim();
-      const apiKey = document.getElementById('agApiKey')?.value?.trim();
-      const systemPrompt = document.getElementById('agSysPrompt')?.value || '';
+    setTeamTab(tab) {
+      state.teamTab = tab;
+      if (tab === 'models' || tab === 'providers') {
+        void fetchModelsOverview(true);
+      }
+      renderCurrentPage();
+    },
 
-      if (!id || !name) {
-        showToast('成员 ID 与显示名称不能为空', 'error');
+    setModelSearch(q) {
+      state.modelSearch = q || '';
+      renderCurrentPage();
+    },
+
+    setModelFilter(f) {
+      state.modelFilter = f;
+      renderCurrentPage();
+    },
+
+    async refreshAllModels() {
+      state.refreshingModels = true;
+      renderCurrentPage();
+      try {
+        const res = await api('/api/models/refresh', {
+          method: 'POST',
+          body: JSON.stringify({ all: true }),
+        });
+        if (res.overview) {
+          state.modelsOverview = res.overview;
+          state.modelsLoaded = true;
+        }
+        const total = (state.modelsOverview.groups || []).reduce((s, g) => s + (g.models?.length || 0), 0);
+        showToast(`模型目录已刷新，共发现 ${total} 个可用模型`, 'success');
+      } catch (err) {
+        showToast(`刷新模型目录失败：${err.message}`, 'error');
+      } finally {
+        state.refreshingModels = false;
+        renderCurrentPage();
+      }
+    },
+
+    async refreshSingleProvider(adapter, cliPreset, provider) {
+      state.refreshingModels = true;
+      renderCurrentPage();
+      try {
+        const res = await api('/api/models/refresh', {
+          method: 'POST',
+          body: JSON.stringify({
+            adapter,
+            cliPreset: cliPreset || undefined,
+            provider: provider || undefined,
+            providerId: adapter === 'api' && provider.startsWith('prov_') ? provider : undefined,
+          }),
+        });
+        if (res.overview) {
+          state.modelsOverview = res.overview;
+          state.modelsLoaded = true;
+        }
+        const count = res.result?.models?.length || 0;
+        showToast(
+          res.result?.ok
+            ? `已刷新「${res.result.providerLabel}」：发现 ${count} 个模型`
+            : res.result?.error || '刷新失败',
+          res.result?.ok ? 'success' : 'error'
+        );
+      } catch (err) {
+        showToast(err.message, 'error');
+      } finally {
+        state.refreshingModels = false;
+        renderCurrentPage();
+      }
+    },
+
+    async toggleModelFavorite(provider, modelId, favorite) {
+      try {
+        const res = await api('/api/models/prefs', {
+          method: 'PUT',
+          body: JSON.stringify({ provider, modelId, favorite }),
+        });
+        if (res.overview) state.modelsOverview = res.overview;
+        renderCurrentPage();
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+    },
+
+    async setModelDefault(provider, modelId) {
+      try {
+        const res = await api('/api/models/prefs', {
+          method: 'PUT',
+          body: JSON.stringify({ provider, modelId, isUserDefault: true }),
+        });
+        if (res.overview) state.modelsOverview = res.overview;
+        showToast(`已将 ${modelId} 设为该服务商默认模型`, 'success');
+        renderCurrentPage();
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+    },
+
+    openRenameModelModal(provider, modelId, currentName) {
+      openModal(
+        '自定义模型显示名称',
+        `
+          <div class="field-group">
+            <label class="field-label">模型 ID：<code>${escapeHtml(modelId)}</code>（服务商：${escapeHtml(provider)}）</label>
+            <input id="renameModelInput" class="input" value="${escapeHtml(currentName)}" placeholder="输入便于记忆的显示名称" />
+          </div>
+        `,
+        `
+          <button class="btn btn-secondary btn-sm" onclick="window.appUI.closeModal()">取消</button>
+          <button class="btn btn-primary btn-sm" onclick="window.appUI.confirmRenameModel(${jsArg(provider)}, ${jsArg(modelId)})">保存</button>
+        `
+      );
+    },
+
+    async confirmRenameModel(provider, modelId) {
+      const customDisplayName = document.getElementById('renameModelInput')?.value?.trim() || '';
+      try {
+        const res = await api('/api/models/prefs', {
+          method: 'PUT',
+          body: JSON.stringify({ provider, modelId, customDisplayName }),
+        });
+        if (res.overview) state.modelsOverview = res.overview;
+        closeModal();
+        showToast('已更新模型显示名称', 'success');
+        renderCurrentPage();
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+    },
+
+    openManualModelModal() {
+      openModal(
+        '手动添加模型',
+        `
+          <div style="display:flex;flex-direction:column;gap:10px;">
+            <div class="form-row-2">
+              <div class="field-group">
+                <label class="field-label">通道类型</label>
+                <select id="manModAdapter" class="select select-sm">
+                  <option value="cli">原生 CLI</option>
+                  <option value="api">REST API</option>
+                </select>
+              </div>
+              <div class="field-group">
+                <label class="field-label">所属 Provider</label>
+                <input id="manModProvider" class="input input-sm mono" value="codex" placeholder="codex / deepseek-account / custom-api" />
+              </div>
+            </div>
+            <div class="form-row-2">
+              <div class="field-group">
+                <label class="field-label">模型 ID</label>
+                <input id="manModId" class="input input-sm mono" placeholder="例如：gpt-6.3-astra" />
+              </div>
+              <div class="field-group">
+                <label class="field-label">显示名称</label>
+                <input id="manModName" class="input input-sm" placeholder="例如：GPT-6.3 Astra" />
+              </div>
+            </div>
+            <div class="field-group">
+              <label class="field-label">简介说明（可选）</label>
+              <input id="manModDesc" class="input input-sm" placeholder="适用场景说明" />
+            </div>
+          </div>
+        `,
+        `
+          <button class="btn btn-secondary btn-sm" onclick="window.appUI.closeModal()">取消</button>
+          <button class="btn btn-primary btn-sm" onclick="window.appUI.submitManualModel()">添加</button>
+        `
+      );
+    },
+
+    async submitManualModel() {
+      const adapter = document.getElementById('manModAdapter')?.value || 'api';
+      const provider = document.getElementById('manModProvider')?.value?.trim() || 'manual';
+      const id = document.getElementById('manModId')?.value?.trim();
+      const displayName = document.getElementById('manModName')?.value?.trim() || id;
+      const description = document.getElementById('manModDesc')?.value?.trim() || '';
+      if (!id) {
+        showToast('模型 ID 不能为空', 'error');
         return;
       }
+      const cliPreset =
+        adapter === 'cli'
+          ? provider === 'codex'
+            ? 'codex'
+            : provider.startsWith('deepseek')
+              ? 'dsh'
+              : 'generic'
+          : undefined;
+      try {
+        const res = await api('/api/models/manual', {
+          method: 'POST',
+          body: JSON.stringify({ adapter, cliPreset, provider, id, displayName, description }),
+        });
+        if (res.overview) state.modelsOverview = res.overview;
+        closeModal();
+        showToast(`已手动添加模型「${displayName}」`, 'success');
+        renderCurrentPage();
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+    },
+
+    async testSpecificModel(adapter, cliPreset, provider, modelId, reasoningEffort) {
+      showToast(`正在向 ${modelId} 发送最小化验证请求（可能产生少量额度消耗）...`, 'info');
+      try {
+        const provObj = (state.modelsOverview.providers || []).find((p) => p.id === provider);
+        const res = await api('/api/models/test', {
+          method: 'POST',
+          body: JSON.stringify({
+            adapter,
+            cliPreset: cliPreset || undefined,
+            provider,
+            providerId: provObj ? provObj.id : undefined,
+            apiFormat: provObj?.apiFormat,
+            apiBaseUrl: provObj?.apiBaseUrl,
+            modelId,
+            reasoningEffort: reasoningEffort || undefined,
+          }),
+        });
+        await fetchModelsOverview(true);
+        showToast(`模型「${modelId}」调用验证通过（耗时 ${res.latencyMs}ms）`, 'success');
+      } catch (err) {
+        await fetchModelsOverview(true);
+        showToast(`模型「${modelId}」测试失败：${err.message}`, 'error');
+      }
+    },
+
+    createAgentFromModel(adapter, cliPreset, provider, modelId, displayName, defaultEffort) {
+      const provObj = (state.modelsOverview.providers || []).find((p) => p.id === provider);
+      openAgentModal(null, {
+        name: `${displayName} 助手`,
+        adapter,
+        cliPreset: cliPreset || (adapter === 'cli' ? 'generic' : undefined),
+        dshProvider: cliPreset === 'dsh' ? provider : undefined,
+        apiProviderId: provObj?.id || '',
+        apiFormat: provObj?.apiFormat || 'openai',
+        apiBaseUrl: provObj?.apiBaseUrl || '',
+        model: modelId,
+        modelDisplayName: displayName,
+        reasoningEffort: defaultEffort || '',
+      });
+    },
+
+    cloneAgentAsNewRole(agentId) {
+      const src = getAgent(agentId);
+      if (!src) return;
+      const cfg = src.config || {};
+      openAgentModal(null, {
+        name: `${src.name}（新角色）`,
+        role: src.role === '代码审计员' ? '架构师' : '代码审计员',
+        adapter: src.adapter,
+        cliPreset: cfg.cliPreset,
+        dshProvider: cfg.dshProvider,
+        codexSandbox: cfg.codexSandbox,
+        apiProviderId: cfg.apiProviderId,
+        apiFormat: cfg.apiFormat,
+        apiBaseUrl: cfg.apiBaseUrl,
+        model: cfg.cliModel || cfg.model || '',
+        modelDisplayName: cfg.modelDisplayName || '',
+        reasoningEffort: cfg.codexReasoningEffort || cfg.dshReasoningEffort || cfg.reasoningEffort || '',
+      });
+    },
+
+    async deleteAgent(agentId) {
+      try {
+        await api(`/api/agents/${encodeURIComponent(agentId)}`, { method: 'DELETE' });
+        await refreshStateSilent();
+        await fetchModelsOverview(true);
+        showToast('已删除 AI 成员', 'info');
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+    },
+
+    // --- Saved API Provider Management ---
+    openProviderModal(providerId) {
+      const existing = providerId
+        ? (state.modelsOverview.providers || []).find((p) => p.id === providerId)
+        : null;
+      openModal(
+        existing ? `编辑服务商：${existing.name}` : '添加 REST API 服务商',
+        `
+          <div style="display:flex;flex-direction:column;gap:10px;">
+            <div class="form-row-2">
+              <div class="field-group">
+                <label class="field-label">服务商名称</label>
+                <input id="provName" class="input input-sm" value="${escapeHtml(existing?.name || '')}" placeholder="例如：公司中转站 / OpenAI / DeepSeek" />
+              </div>
+              <div class="field-group">
+                <label class="field-label">API 协议</label>
+                <select id="provFormat" class="select select-sm">
+                  <option value="openai" ${!existing || existing.apiFormat === 'openai' ? 'selected' : ''}>OpenAI Compatible</option>
+                  <option value="gemini" ${existing?.apiFormat === 'gemini' ? 'selected' : ''}>Google Gemini API</option>
+                  <option value="ollama" ${existing?.apiFormat === 'ollama' ? 'selected' : ''}>Ollama 本地 API</option>
+                </select>
+              </div>
+            </div>
+            <div class="field-group">
+              <label class="field-label">Base URL</label>
+              <input id="provUrl" class="input input-sm mono" value="${escapeHtml(existing?.apiBaseUrl || 'https://api.openai.com/v1')}" placeholder="https://api.openai.com/v1" />
+            </div>
+            <div class="field-group">
+              <label class="field-label">API Key（后端安全管理，前端仅脱敏）</label>
+              <input id="provKey" type="password" class="input input-sm mono" placeholder="${existing?.hasApiKey ? `已保存 (${existing.apiKeyMasked})，留空保留（变更 Base URL 需重填）` : '请输入 API Key（Ollama 可留空）'}" />
+            </div>
+          </div>
+        `,
+        `
+          <button class="btn btn-secondary btn-sm" onclick="window.appUI.closeModal()">取消</button>
+          <button class="btn btn-primary btn-sm" onclick="window.appUI.submitProviderModal(${jsArg(existing?.id || '')})">保存服务商</button>
+        `
+      );
+    },
+
+    async submitProviderModal(existingId) {
+      const name = document.getElementById('provName')?.value?.trim();
+      const apiFormat = document.getElementById('provFormat')?.value || 'openai';
+      const apiBaseUrl = document.getElementById('provUrl')?.value?.trim();
+      const apiKey = document.getElementById('provKey')?.value?.trim() || undefined;
+      if (!name || !apiBaseUrl) {
+        showToast('服务商名称与 Base URL 不能为空', 'error');
+        return;
+      }
+      try {
+        const res = await api('/api/providers', {
+          method: 'POST',
+          body: JSON.stringify({ id: existingId || undefined, name, apiFormat, apiBaseUrl, apiKey }),
+        });
+        state.modelsOverview.providers = res.providers || [];
+        closeModal();
+        showToast(`服务商「${name}」已保存`, 'success');
+        renderCurrentPage();
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+    },
+
+    async deleteProvider(provId) {
+      try {
+        const res = await api(`/api/providers/${encodeURIComponent(provId)}`, { method: 'DELETE' });
+        state.modelsOverview.providers = res.providers || [];
+        showToast('已删除服务商', 'info');
+        renderCurrentPage();
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+    },
+
+    async refreshSavedProviderModels(provId) {
+      const p = (state.modelsOverview.providers || []).find((x) => x.id === provId);
+      if (!p) return;
+      state.teamTab = 'models';
+      await this.refreshSingleProvider('api', '', p.id);
+    },
+
+    // --- Interactive Add / Edit AI Member Form Handlers ---
+    renderAgentModalOnly() {
+      renderAgentModal();
+    },
+
+    updateAgentForm(key, value, rerender = false) {
+      if (!state.agentForm) return;
+      state.agentForm[key] = value;
+      if (key === 'adapter' || key === 'cliPreset' || key === 'dshProvider' || key === 'apiFormat') {
+        state.agentForm.effortNotice = '';
+        state.agentForm.discoveryResult = null;
+        state.agentForm.models = [];
+        if (key === 'cliPreset') {
+          const codexC = state.detectedClients.find((c) => c.id === 'codex');
+          const dshC = state.detectedClients.find((c) => c.id === 'deepseek-harness');
+          state.agentForm.cliPath =
+            value === 'codex'
+              ? codexC?.executablePath || ''
+              : value === 'dsh'
+                ? dshC?.entryPath || ''
+                : '';
+        }
+        const cached = findCachedModelsForForm(state.agentForm);
+        if (cached) {
+          state.agentForm.models = cached.models || [];
+          state.agentForm.discoveryResult = {
+            ok: true,
+            source: cached.source,
+            sourceLabel: cached.sourceLabel,
+            controlMode: cached.controlMode,
+            fetchedAt: cached.fetchedAt,
+            fromCache: true,
+            warning: cached.warning,
+            provider: cached.provider,
+            providerLabel: cached.providerLabel,
+          };
+        }
+      }
+      if (rerender) renderAgentModal();
+    },
+
+    selectApiProviderPreset(val) {
+      const f = state.agentForm;
+      if (!f || !val) return;
+      if (val.startsWith('saved:')) {
+        const pid = val.slice(6);
+        const prov = (state.modelsOverview.providers || []).find((p) => p.id === pid);
+        if (prov) {
+          f.apiProviderId = prov.id;
+          f.apiFormat = prov.apiFormat;
+          f.apiBaseUrl = prov.apiBaseUrl;
+          f.hasSavedApiKey = Boolean(prov.hasApiKey);
+          f.apiKeyMasked = prov.apiKeyMasked || '';
+          f.originalApiBaseUrl = prov.apiBaseUrl;
+          f.apiKey = '';
+          if (!f.name) f.name = `${prov.name} 成员`;
+        }
+      } else {
+        const preset = API_PROVIDER_PRESETS.find((p) => p.id === val);
+        if (preset) {
+          f.apiProviderId = '';
+          f.apiFormat = preset.apiFormat;
+          if (preset.apiBaseUrl) f.apiBaseUrl = preset.apiBaseUrl;
+        }
+      }
+      f.models = [];
+      f.discoveryResult = null;
+      const cached = findCachedModelsForForm(f);
+      if (cached) {
+        f.models = cached.models || [];
+        f.discoveryResult = {
+          ok: true,
+          source: cached.source,
+          sourceLabel: cached.sourceLabel,
+          controlMode: cached.controlMode,
+          fetchedAt: cached.fetchedAt,
+          fromCache: true,
+        };
+      }
+      renderAgentModal();
+    },
+
+    async redetectInAgentModal() {
+      try {
+        await api('/api/clients/detect', { method: 'POST', body: '{}' });
+        await refreshStateSilent();
+        const f = state.agentForm;
+        if (f) {
+          const codexC = state.detectedClients.find((c) => c.id === 'codex');
+          const dshC = state.detectedClients.find((c) => c.id === 'deepseek-harness');
+          if (f.cliPreset === 'codex' && codexC?.executablePath) f.cliPath = codexC.executablePath;
+          if (f.cliPreset === 'dsh' && dshC?.entryPath) f.cliPath = dshC.entryPath;
+          renderAgentModal();
+        }
+        showToast('已重新检测本机客户端路径与登录状态', 'success');
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+    },
+
+    toggleAgentManualModel() {
+      if (!state.agentForm) return;
+      state.agentForm.manualModelMode = !state.agentForm.manualModelMode;
+      renderAgentModal();
+    },
+
+    toggleAgentFavFilter() {
+      if (!state.agentForm) return;
+      state.agentForm.onlyFavorites = !state.agentForm.onlyFavorites;
+      renderAgentModal();
+    },
+
+    selectModelInAgentModal(modelId) {
+      const f = state.agentForm;
+      if (!f) return;
+      const picked = (f.models || []).find((m) => m.id === modelId);
+      const prevEffort = f.reasoningEffort;
+      f.model = modelId;
+      f.modelDisplayName = picked?.customDisplayName || picked?.displayName || modelId;
+      f.modelSource = picked?.source || f.modelSource;
+      f.effortNotice = '';
+
+      const supported = picked?.supportedReasoningEfforts || [];
+      if (supported.length === 0) {
+        if (prevEffort) {
+          f.effortNotice = `模型「${f.modelDisplayName}」未声明可调推理等级，已自动隐藏并清除原推理参数（${prevEffort}）。`;
+        }
+        f.reasoningEffort = '';
+      } else {
+        const validValues = supported.map((e) => e.value);
+        if (prevEffort && validValues.includes(prevEffort)) {
+          f.reasoningEffort = prevEffort;
+        } else {
+          const fallback = picked?.defaultReasoningEffort && validValues.includes(picked.defaultReasoningEffort)
+            ? picked.defaultReasoningEffort
+            : supported[0].value;
+          if (prevEffort && prevEffort !== fallback) {
+            f.effortNotice = `原推理等级「${prevEffort}」不兼容当前所选模型「${f.modelDisplayName}」，已自动恢复为有效默认值「${fallback}」。`;
+          }
+          f.reasoningEffort = fallback;
+        }
+      }
+      renderAgentModal();
+    },
+
+    restoreDefaultModelInForm() {
+      const f = state.agentForm;
+      if (!f || !f.models.length) return;
+      const def = f.models.find((m) => m.isDefault) || f.models[0];
+      if (def) this.selectModelInAgentModal(def.id);
+    },
+
+    async discoverModelsInAgentModal() {
+      const f = state.agentForm;
+      if (!f) return;
+      f.discovering = true;
+      f.effortNotice = '';
+      renderAgentModal();
+      try {
+        const res = await api('/api/models/discover', {
+          method: 'POST',
+          body: JSON.stringify({
+            adapter: f.adapter,
+            cliPreset: f.adapter === 'cli' ? f.cliPreset : undefined,
+            provider: f.adapter === 'cli' && f.cliPreset === 'dsh' ? f.dshProvider : undefined,
+            providerId: f.adapter === 'api' && f.apiProviderId ? f.apiProviderId : undefined,
+            apiFormat: f.adapter === 'api' ? f.apiFormat : undefined,
+            apiBaseUrl: f.adapter === 'api' ? f.apiBaseUrl : undefined,
+            apiKey: f.adapter === 'api' && f.apiKey ? f.apiKey : undefined,
+            agentId: f.isEdit ? f.id : undefined,
+            cliCommand: f.adapter === 'cli' && f.cliPreset !== 'dsh' ? f.cliPath || undefined : undefined,
+            dshBinPath: f.adapter === 'cli' && f.cliPreset === 'dsh' ? f.cliPath || undefined : undefined,
+            customDiscoveryCommand: f.adapter === 'cli' && f.cliPreset === 'generic' ? f.customDiscoveryCommand || undefined : undefined,
+            forceRefresh: true,
+          }),
+        });
+        f.discoveryResult = res;
+        if (Array.isArray(res.models) && res.models.length > 0) {
+          f.models = res.models;
+          f.manualModelMode = false;
+          // Auto-select default model if none chosen yet, or validate existing effort compatibility
+          if (!f.model) {
+            const def = res.models.find((m) => m.isDefault) || res.models[0];
+            if (def) this.selectModelInAgentModal(def.id);
+          } else {
+            const matched = res.models.find((m) => m.id === f.model);
+            if (matched) {
+              const effs = (matched.supportedReasoningEfforts || []).map((e) => e.value);
+              if (effs.length > 0 && (!f.reasoningEffort || !effs.includes(f.reasoningEffort))) {
+                f.reasoningEffort = matched.defaultReasoningEffort || effs[0];
+              }
+            }
+          }
+          void fetchModelsOverview(true);
+          showToast(
+            `已获取 ${res.models.length} 个可用模型（来源：${res.sourceLabel}）`,
+            res.fromCache ? 'info' : 'success'
+          );
+        } else if (!res.ok) {
+          showToast(res.error || '获取模型列表失败，可手动输入模型 ID', 'error');
+        } else {
+          showToast(res.warning || '未发现可切换模型，可手动输入模型 ID', 'info');
+        }
+      } catch (err) {
+        f.discoveryResult = { ok: false, error: err.message, suggestion: '请重试或切换至手动输入模型 ID。' };
+        showToast(`获取可用模型失败：${err.message}`, 'error');
+      } finally {
+        if (state.agentForm) {
+          state.agentForm.discovering = false;
+          renderAgentModal();
+        }
+      }
+    },
+
+    async testModelInAgentModal() {
+      const f = state.agentForm;
+      if (!f) return;
+      if (!f.model?.trim()) {
+        showToast('请先选择或输入一个模型 ID 再测试', 'error');
+        return;
+      }
+      f.testingModel = true;
+      renderAgentModal();
+      showToast(`正在发送最小化测试请求验证模型 ${f.model}（可能产生少量额度消耗）...`, 'info');
+      try {
+        const res = await api('/api/models/test', {
+          method: 'POST',
+          body: JSON.stringify({
+            adapter: f.adapter,
+            cliPreset: f.adapter === 'cli' ? f.cliPreset : undefined,
+            provider: f.adapter === 'cli' && f.cliPreset === 'dsh' ? f.dshProvider : f.adapter === 'cli' && f.cliPreset === 'codex' ? 'codex' : f.apiProviderId || undefined,
+            providerId: f.adapter === 'api' && f.apiProviderId ? f.apiProviderId : undefined,
+            modelId: f.model.trim(),
+            reasoningEffort: f.reasoningEffort || undefined,
+            apiFormat: f.adapter === 'api' ? f.apiFormat : undefined,
+            apiBaseUrl: f.adapter === 'api' ? f.apiBaseUrl : undefined,
+            apiKey: f.adapter === 'api' && f.apiKey ? f.apiKey : undefined,
+            agentId: f.isEdit ? f.id : undefined,
+            cliCommand: f.adapter === 'cli' && f.cliPreset !== 'dsh' ? f.cliPath || undefined : undefined,
+            dshBinPath: f.adapter === 'cli' && f.cliPreset === 'dsh' ? f.cliPath || undefined : undefined,
+          }),
+        });
+        showToast(`模型验证通过（${res.model || f.model}，耗时 ${res.latencyMs}ms）：${(res.reply || 'OK').slice(0, 50)}`, 'success');
+        void fetchModelsOverview(true);
+      } catch (err) {
+        showToast(`模型测试失败：${err.message}`, 'error');
+      } finally {
+        if (state.agentForm) {
+          state.agentForm.testingModel = false;
+          renderAgentModal();
+        }
+      }
+    },
+
+    async saveAgentModal() {
+      const f = state.agentForm;
+      if (!f) return;
+      const name = (f.name || '').trim();
+      if (!name) {
+        showToast('请填写成员名称', 'error');
+        return;
+      }
+      const id = f.isEdit
+        ? f.id
+        : (f.id || '').trim() || slugifyAgentId(name, f.adapter === 'cli' ? f.cliPreset || 'cli' : f.adapter);
+      const modelVal = (f.model || '').trim();
+      const timeoutSec = Math.max(30, Number(f.timeoutSec) || 900);
 
       const config = {
-        cliPreset,
-        codexSandbox,
         cliTimeoutSec: timeoutSec,
         apiTimeoutSec: timeoutSec,
-        cliModel: modelVal || undefined,
-        model: modelVal || undefined,
-        apiBaseUrl: apiBaseUrl || undefined,
-        apiKey: apiKey || undefined,
+        modelDisplayName: (f.modelDisplayName || '').trim() || undefined,
+        modelSource: f.modelSource || undefined,
       };
-      if (cliPath) {
-        if (cliPreset === 'dsh') config.dshBinPath = cliPath;
-        else config.cliCommand = cliPath;
+
+      if (f.adapter === 'cli') {
+        config.cliPreset = f.cliPreset || 'generic';
+        config.cliModel = modelVal || undefined;
+        config.cliReuseSession = Boolean(f.cliReuseSession);
+        config.cliUseJsonEvents = true;
+        if (f.cliPreset === 'codex') {
+          config.codexSandbox = f.codexSandbox || 'read-only';
+          config.codexReasoningEffort = f.reasoningEffort || undefined;
+          config.reasoningEffort = f.reasoningEffort || undefined;
+          if (f.cliPath?.trim()) config.cliCommand = f.cliPath.trim();
+        } else if (f.cliPreset === 'dsh') {
+          config.dshProvider = f.dshProvider || 'deepseek-account';
+          config.dshReasoningEffort = f.reasoningEffort || undefined;
+          config.reasoningEffort = f.reasoningEffort || undefined;
+          if (f.cliPath?.trim()) config.dshBinPath = f.cliPath.trim();
+        } else {
+          if (f.cliPath?.trim()) config.cliCommand = f.cliPath.trim();
+          if (f.customDiscoveryCommand?.trim()) config.customDiscoveryCommand = f.customDiscoveryCommand.trim();
+          config.reasoningEffort = f.reasoningEffort || undefined;
+        }
+      } else if (f.adapter === 'api') {
+        config.apiFormat = f.apiFormat || 'openai';
+        config.apiBaseUrl = (f.apiBaseUrl || '').trim() || undefined;
+        config.apiProviderId = f.apiProviderId || undefined;
+        config.apiKey = (f.apiKey || '').trim() || undefined;
+        config.model = modelVal || undefined;
+        config.reasoningEffort = f.reasoningEffort || undefined;
+      } else {
+        config.model = modelVal || undefined;
       }
 
       try {
-        if (isEdit) {
+        if (f.isEdit) {
           await api(`/api/agents/${encodeURIComponent(id)}`, {
             method: 'PUT',
-            body: JSON.stringify({ name, role, adapter, systemPrompt, config }),
+            body: JSON.stringify({
+              name,
+              role: f.role,
+              color: f.color,
+              adapter: f.adapter,
+              systemPrompt: f.systemPrompt || '',
+              config,
+            }),
           });
         } else {
           await api('/api/agents', {
             method: 'POST',
-            body: JSON.stringify({ id, name, role, adapter, systemPrompt, config }),
+            body: JSON.stringify({
+              id,
+              name,
+              role: f.role,
+              color: f.color,
+              adapter: f.adapter,
+              systemPrompt: f.systemPrompt || '',
+              config,
+            }),
           });
         }
+        state.agentForm = null;
         closeModal();
         await refreshStateSilent();
-        showToast('AI 成员配置已保存', 'success');
+        await fetchModelsOverview(true);
+        showToast(f.isEdit ? `已保存「${name}」配置` : `已添加 AI 成员「${name}」`, 'success');
       } catch (err) {
         showToast(err.message, 'error');
       }

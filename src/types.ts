@@ -160,10 +160,17 @@ export interface FinalizationRoundRecord {
 
 export interface AgentAdapterConfig {
   // API adapter
-  apiFormat?: 'openai' | 'gemini';
+  apiFormat?: 'openai' | 'gemini' | 'ollama';
   apiBaseUrl?: string;
   apiKey?: string;
+  hasApiKey?: boolean;
+  apiKeyMasked?: string;
+  apiProviderId?: string;
+  apiProviderName?: string;
   model?: string;
+  modelDisplayName?: string;
+  modelSource?: string;
+  reasoningEffort?: string;
   apiTimeoutSec?: number;
 
   // CLI adapter (generic + native dsh/codex)
@@ -173,11 +180,13 @@ export interface AgentAdapterConfig {
   cliInputMode?: 'stdin' | 'arg';
   cliCwd?: string;
   cliTimeoutSec?: number;
+  customDiscoveryCommand?: string;
   nodePath?: string;
   dshBinPath?: string;
   dshProvider?: string;
   dshReasoningEffort?: string;
   codexSandbox?: CodexSandboxMode;
+  codexReasoningEffort?: string;
   cliModel?: string;
   cliSessionId?: string;
   cliReuseSession?: boolean;
@@ -292,6 +301,7 @@ export interface RoundSnapshot {
   testOutput?: string;
   verdict?: AuditVerdict;
   model?: string;
+  reasoningEffort?: string;
   authSource?: string;
   billingSource?: string;
   durationMs?: number;
@@ -305,6 +315,7 @@ export interface DeliveryProvenance {
   cliPreset?: CliPreset;
   executablePath?: string;
   model?: string;
+  reasoningEffort?: string;
   authSource?: string;
   billingSource?: string;
   sessionId?: string;

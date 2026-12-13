@@ -5,6 +5,7 @@ import type { WebSocket } from 'ws';
 import { ClipboardWatcher, hashText } from './clipboard';
 import { detectAllClients } from './detector';
 import { evaluateAgentReadOnlyCapability } from './diagnostics';
+import { ModelDiscoveryService } from './model-discovery';
 import { Store } from './store';
 import type {
   AdapterType,
@@ -43,6 +44,7 @@ export interface RunControl {
 export class Hub extends EventEmitter {
   readonly store: Store;
   readonly clipboardWatcher: ClipboardWatcher;
+  readonly modelDiscovery: ModelDiscoveryService;
   private bridgeClients: Map<string, BridgeClientInfo> = new Map();
   private mcpHeartbeats: Map<string, string> = new Map();
   private pendingTasks: Map<string, PendingTaskEntry> = new Map();
@@ -74,6 +76,7 @@ export class Hub extends EventEmitter {
     this.store = store;
     this.detectedClients = initialDetectedClients;
     this.clipboardWatcher = new ClipboardWatcher();
+    this.modelDiscovery = new ModelDiscoveryService(store.dataDir);
 
     this.clipboardWatcher.on('change', (payload: { text: string; hash: string }) => {
       this.handleClipboardChange(payload.text, payload.hash);
@@ -434,6 +437,8 @@ export class Hub extends EventEmitter {
             const hasBin = Boolean(agent.config.cliCommand || codexDetected?.installed);
             const sandbox = agent.config.codexSandbox || 'read-only';
             actualModel = agent.config.cliModel || codexDetected?.defaultModel || 'gpt-6.3-astra';
+            reasoningEffort =
+              agent.config.codexReasoningEffort || agent.config.reasoningEffort || undefined;
             version = codexDetected?.version;
             installPath = agent.config.cliCommand || codexDetected?.executablePath;
             authSummary = codexDetected?.authMethod || '未检测到 Codex 登录态';
@@ -485,7 +490,8 @@ export class Hub extends EventEmitter {
         case 'api': {
           const configured = Boolean(agent.config.apiKey?.trim() || agent.config.apiBaseUrl?.trim());
           actualModel = agent.config.model || '未指定模型';
-          authSummary = agent.config.apiKey?.trim() ? '已配置 API Key' : '无 API Key（自定义网关）';
+          reasoningEffort = agent.config.reasoningEffort || undefined;
+          authSummary = agent.config.apiKey?.trim() ? '已配置 API Key（后端加密脱敏管理）' : '无 API Key（自定义网关 / 本地）';
           permissionLabel = '远程 API 文本推理';
           if (!configured) {
             state = 'not_installed';

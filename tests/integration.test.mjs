@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
@@ -1031,6 +1032,266 @@ async function runTests() {
       fs.rmSync(cpDir, { recursive: true, force: true });
       console.log('[test] PASS Scenarios 13 & 14: Code checkpoints, impact preview, safe rollback & task duplicate');
     }
+
+    // Scenario 15: Real Codex CLI Auto-Discovery (codex app-server model/list) & Per-Model Reasoning Effort Linkage
+    {
+      const runsBefore = (await apiJson(baseUrl, '/api/runs')).data.runs.length;
+      const codexDisc = await apiJson(baseUrl, '/api/models/discover', {
+        method: 'POST',
+        body: JSON.stringify({ adapter: 'cli', cliPreset: 'codex', forceRefresh: true }),
+      });
+      assert.equal(codexDisc.status, 200);
+      assert.equal(codexDisc.data.ok, true, `Codex discovery failed: ${codexDisc.data.error}`);
+      assert.equal(codexDisc.data.source, 'account_catalog');
+      assert.ok(codexDisc.data.models.length >= 5, `Expected >=5 real Codex models, got ${codexDisc.data.models.length}`);
+      const astra = codexDisc.data.models.find((m) => m.id === 'gpt-6.3-astra');
+      const luna = codexDisc.data.models.find((m) => m.id === 'gpt-6-luna');
+      assert.ok(astra, 'Real Codex catalog should include gpt-6.3-astra');
+      assert.ok(
+        astra.supportedReasoningEfforts.some((e) => e.value === 'persistent'),
+        'gpt-6.3-astra must include persistent effort'
+      );
+      if (luna) {
+        assert.ok(
+          !luna.supportedReasoningEfforts.some((e) => e.value === 'persistent'),
+          'gpt-6-luna should NOT falsely claim persistent effort'
+        );
+      }
+      // Discovery must NOT spawn any inference run
+      const runsAfter = (await apiJson(baseUrl, '/api/runs')).data.runs.length;
+      assert.equal(runsAfter, runsBefore, 'Model discovery must never trigger inference runs');
+      console.log(`[test] PASS Scenario 15: Real Codex CLI auto-discovery (${codexDisc.data.models.length} models, distinct reasoning efforts, 0 inference runs)`);
+    }
+
+    // Scenario 16: Real DeepSeek Harness CLI Catalog Discovery & Capabilities Endpoint
+    {
+      const dshDisc = await apiJson(baseUrl, '/api/models/discover', {
+        method: 'POST',
+        body: JSON.stringify({
+          adapter: 'cli',
+          cliPreset: 'dsh',
+          provider: 'deepseek-account',
+          forceRefresh: true,
+        }),
+      });
+      assert.equal(dshDisc.status, 200);
+      assert.equal(dshDisc.data.ok, true, `DSH discovery failed: ${dshDisc.data.error}`);
+      assert.ok(
+        dshDisc.data.source === 'bundled_preset' || dshDisc.data.source === 'local_config',
+        `DSH source must be honest (got ${dshDisc.data.source})`
+      );
+      const flash = dshDisc.data.models.find((m) => m.id === 'deepseek-flash');
+      const pro = dshDisc.data.models.find((m) => m.id === 'deepseek-v4-pro');
+      assert.ok(flash && pro, 'DSH package catalog should contain deepseek-flash and deepseek-v4-pro');
+      assert.equal(flash.contextWindow, 1000000);
+      assert.ok(flash.supportedReasoningEfforts.length >= 4);
+
+      const capRes = await apiJson(baseUrl, '/api/models/capabilities?provider=deepseek-account&modelId=deepseek-flash');
+      assert.equal(capRes.status, 200);
+      assert.equal(capRes.data.model?.id, 'deepseek-flash');
+      console.log(`[test] PASS Scenario 16: Real DeepSeek Harness catalog discovery (${dshDisc.data.models.length} models, source=${dshDisc.data.source})`);
+    }
+
+    // Scenario 17: OpenAI-Compatible API Auto-Discovery, Cache Fallback, Secret Redaction & Reasoning Param Forwarding
+    {
+      const secretKey = 'sk-super-secret-test-key-987654321';
+      let lastChatReqBody = null;
+      const mockApi = http.createServer((req, res) => {
+        if (req.headers.authorization !== `Bearer ${secretKey}`) {
+          res.writeHead(401, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: `Unauthorized token ${secretKey}` }));
+          return;
+        }
+        if (req.url?.startsWith('/v1/models')) {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              data: [
+                { id: 'text-embedding-3-small', owned_by: 'mock' },
+                { id: 'mock-chat-pro', display_name: 'Mock Chat Pro', context_length: 128000 },
+                { id: 'dall-e-3', owned_by: 'mock' },
+              ],
+            })
+          );
+          return;
+        }
+        if (req.url?.startsWith('/v1/chat/completions')) {
+          let body = '';
+          req.on('data', (c) => (body += c));
+          req.on('end', () => {
+            lastChatReqBody = JSON.parse(body || '{}');
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(
+              JSON.stringify({
+                model: lastChatReqBody.model,
+                choices: [{ message: { content: 'API_EXEC_OK' } }],
+                usage: { prompt_tokens: 12, completion_tokens: 4, total_tokens: 16 },
+              })
+            );
+          });
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      });
+      await new Promise((resolve) => mockApi.listen(0, '127.0.0.1', resolve));
+      const mockPort = mockApi.address().port;
+      const mockBase = `http://127.0.0.1:${mockPort}`;
+
+      // 17a. Discover via bare URL (auto-normalizes to /v1/models, sorts chat models first)
+      const apiDisc = await apiJson(baseUrl, '/api/models/discover', {
+        method: 'POST',
+        body: JSON.stringify({
+          adapter: 'api',
+          apiFormat: 'openai',
+          apiBaseUrl: mockBase,
+          apiKey: secretKey,
+        }),
+      });
+      assert.equal(apiDisc.status, 200);
+      assert.equal(apiDisc.data.ok, true);
+      assert.equal(apiDisc.data.source, 'provider_live');
+      assert.equal(apiDisc.data.models.length, 3);
+      assert.equal(apiDisc.data.models[0].id, 'mock-chat-pro', 'Chat model must sort before embedding/image models');
+
+      // 17b. Save API agent, verify key is NEVER leaked in /api/agents or /api/state
+      const createApiAg = await apiJson(baseUrl, '/api/agents', {
+        method: 'POST',
+        body: JSON.stringify({
+          id: 'custom-api-dev',
+          name: '自定义 API 工程师',
+          role: '前端工程师',
+          adapter: 'api',
+          config: {
+            apiFormat: 'openai',
+            apiBaseUrl: `${mockBase}/v1`,
+            apiKey: secretKey,
+            model: 'mock-chat-pro',
+            reasoningEffort: 'high',
+          },
+        }),
+      });
+      assert.equal(createApiAg.status, 200);
+      assert.equal(createApiAg.data.agent.config.apiKey, '', 'API key must NEVER be returned in POST /api/agents');
+      assert.equal(createApiAg.data.agent.config.hasApiKey, true);
+      assert.ok(createApiAg.data.agent.config.apiKeyMasked.includes('••••'));
+
+      const stateText = JSON.stringify((await apiJson(baseUrl, '/api/state')).data);
+      assert.ok(!stateText.includes(secretKey), 'API key must NEVER appear in /api/state');
+
+      // 17c. Real execution forwards chosen model & reasoning_effort, and export report never leaks key
+      const apiRunStart = await apiJson(baseUrl, '/api/runs', {
+        method: 'POST',
+        body: JSON.stringify({
+          pipelineId: 'direct-relay',
+          input: '验证 API 模型和推理参数传递',
+          targetAgentOverride: 'custom-api-dev',
+        }),
+      });
+      const apiRun = await waitForRunEnd(baseUrl, apiRunStart.data.run.id);
+      assert.equal(apiRun.status, 'completed');
+      assert.equal(lastChatReqBody?.model, 'mock-chat-pro');
+      assert.equal(lastChatReqBody?.reasoning_effort, 'high');
+      const expMd = await (await fetch(`${baseUrl}/api/runs/${apiRun.id}/export`)).text();
+      assert.ok(!expMd.includes(secretKey), 'Exported Markdown must NEVER leak API key');
+
+      // 17d. Changing Base URL blocks forwarding saved API key to new host!
+      const blockedDisc = await apiJson(baseUrl, '/api/models/discover', {
+        method: 'POST',
+        body: JSON.stringify({
+          adapter: 'api',
+          apiFormat: 'openai',
+          agentId: 'custom-api-dev',
+          apiBaseUrl: 'http://127.0.0.1:1/v1',
+        }),
+      });
+      assert.equal(blockedDisc.data.ok, false);
+      assert.equal(blockedDisc.data.errorCode, 'base_url_changed_key_blocked');
+
+      // 17e. Stop mock server -> discovery gracefully falls back to cache!
+      await new Promise((resolve) => mockApi.close(resolve));
+      const cachedFallback = await apiJson(baseUrl, '/api/models/discover', {
+        method: 'POST',
+        body: JSON.stringify({
+          adapter: 'api',
+          apiFormat: 'openai',
+          apiBaseUrl: mockBase,
+          apiKey: secretKey,
+        }),
+      });
+      assert.equal(cachedFallback.status, 200);
+      assert.equal(cachedFallback.data.ok, true);
+      assert.equal(cachedFallback.data.fromCache, true);
+      assert.equal(cachedFallback.data.source, 'cached');
+      assert.equal(cachedFallback.data.models.length, 3);
+      console.log('[test] PASS Scenario 17: OpenAI-compatible API discovery, cache fallback, key protection & reasoning_effort forwarding');
+    }
+
+    // Scenario 18 & 19: Same-Client Multi-Members, Model Prefs/Manual/Providers & MCP Control Policy
+    {
+      // Create 2 additional Codex members with different models & roles
+      await apiJson(baseUrl, '/api/agents', {
+        method: 'POST',
+        body: JSON.stringify({
+          id: 'codex-architect',
+          name: 'GPT-6.2 Sol 架构师',
+          role: '系统架构师',
+          adapter: 'cli',
+          config: { cliPreset: 'codex', cliModel: 'gpt-6.2-sol', codexReasoningEffort: 'high', codexSandbox: 'read-only' },
+        }),
+      });
+      await apiJson(baseUrl, '/api/agents', {
+        method: 'POST',
+        body: JSON.stringify({
+          id: 'codex-senior-dev',
+          name: 'GPT-6.3 Astra 高级开发',
+          role: '高级开发工程师',
+          adapter: 'cli',
+          config: { cliPreset: 'codex', cliModel: 'gpt-6.3-astra', codexReasoningEffort: 'xhigh', codexSandbox: 'workspace-write' },
+        }),
+      });
+      const ags = (await apiJson(baseUrl, '/api/agents')).data.agents;
+      const arch = ags.find((a) => a.id === 'codex-architect');
+      const sdev = ags.find((a) => a.id === 'codex-senior-dev');
+      assert.equal(arch?.config.cliModel, 'gpt-6.2-sol');
+      assert.equal(sdev?.config.cliModel, 'gpt-6.3-astra');
+      assert.equal(sdev?.config.codexReasoningEffort, 'xhigh');
+
+      // Prefs (favorite + custom display name) & manual model & saved provider
+      const prefRes = await apiJson(baseUrl, '/api/models/prefs', {
+        method: 'PUT',
+        body: JSON.stringify({
+          provider: 'codex',
+          modelId: 'gpt-6.3-astra',
+          favorite: true,
+          customDisplayName: '主力审计模型 Astra',
+        }),
+      });
+      assert.equal(prefRes.status, 200);
+      assert.equal(prefRes.data.pref.favorite, true);
+
+      const provRes = await apiJson(baseUrl, '/api/providers', {
+        method: 'POST',
+        body: JSON.stringify({
+          name: '测试中转站',
+          apiFormat: 'openai',
+          apiBaseUrl: 'https://relay.example.com/v1',
+          apiKey: 'sk-provider-secret-000111222',
+        }),
+      });
+      assert.equal(provRes.status, 200);
+      assert.equal(provRes.data.provider.apiKey, '');
+      assert.equal(provRes.data.provider.hasApiKey, true);
+
+      // Scenario 19: Antigravity MCP reports external_controlled (never misleading forced switch)
+      const mcpDisc = await apiJson(baseUrl, '/api/models/discover', {
+        method: 'POST',
+        body: JSON.stringify({ adapter: 'mcp' }),
+      });
+      assert.equal(mcpDisc.status, 200);
+      assert.equal(mcpDisc.data.controlMode, 'external_controlled');
+      console.log('[test] PASS Scenarios 18 & 19: Multi-member same client, model prefs/providers & MCP external-control policy');
+    }
   } finally {
     hubProc.kill();
   }
@@ -1075,7 +1336,7 @@ async function runTests() {
     }
   }
 
-  console.log('\nALL 14 P0+P1 REGRESSION SCENARIOS + V2 BINARY SMOKE TESTS PASSED!');
+  console.log('\nALL 19 REGRESSION SCENARIOS + MODEL DISCOVERY + V2 BINARY SMOKE TESTS PASSED!');
 }
 
 runTests().catch((err) => {

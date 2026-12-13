@@ -23,6 +23,13 @@ import {
 import type { Hub } from './hub';
 import { handleMcpRequest, type JsonRpcRequest } from './mcp/protocol';
 import {
+  listDshProviders,
+  maskApiKey,
+  redactSecrets,
+  safeUrlOrigin,
+  type ModelDiscoveryRequest,
+} from './model-discovery';
+import {
   collectRoundEvidence,
   duplicateRun,
   formatRunAsMarkdown,
@@ -108,7 +115,62 @@ function sendText(
 }
 
 function sanitizeAgentForClient(agent: AgentConfig): AgentConfig {
-  return agent;
+  const copy = structuredClone(agent);
+  const rawKey = copy.config?.apiKey?.trim() || '';
+  if (copy.config) {
+    copy.config.hasApiKey = Boolean(rawKey);
+    copy.config.apiKeyMasked = maskApiKey(rawKey);
+    copy.config.apiKey = '';
+  }
+  return copy;
+}
+
+function resolveProtectedAgentConfig(
+  hub: Hub,
+  incoming: AgentConfig['config'] | undefined,
+  existing?: AgentConfig
+): AgentConfig['config'] {
+  const next: AgentConfig['config'] = {
+    ...(existing?.config ?? {}),
+    ...(incoming ?? {}),
+  };
+  delete next.hasApiKey;
+  delete next.apiKeyMasked;
+
+  const submittedKey = incoming?.apiKey?.trim() || '';
+  if (submittedKey) {
+    next.apiKey = submittedKey;
+    return next;
+  }
+
+  // No new key entered: check if reusing existing agent key (ONLY when Base URL origin did not change)
+  if (existing?.config.apiKey?.trim()) {
+    const oldOrigin = safeUrlOrigin(existing.config.apiBaseUrl);
+    const newOrigin = safeUrlOrigin(next.apiBaseUrl);
+    if (!oldOrigin || !newOrigin || oldOrigin === newOrigin) {
+      next.apiKey = existing.config.apiKey;
+      return next;
+    }
+    // Base URL origin changed: NEVER forward old key to new host!
+    next.apiKey = '';
+    return next;
+  }
+
+  // Or reuse saved provider key if apiProviderId matches same Base URL origin
+  if (next.apiProviderId?.trim()) {
+    const prov = hub.modelDiscovery.registry.getProviderRaw(next.apiProviderId.trim());
+    if (prov?.apiKey?.trim()) {
+      const provOrigin = safeUrlOrigin(prov.apiBaseUrl);
+      const newOrigin = safeUrlOrigin(next.apiBaseUrl);
+      if (!newOrigin || provOrigin === newOrigin) {
+        next.apiKey = prov.apiKey;
+        return next;
+      }
+    }
+  }
+
+  next.apiKey = '';
+  return next;
 }
 
 const PREVIEW_MIME_MAP: Record<string, string> = {
@@ -661,10 +723,10 @@ export async function startServer(
         return sendJson(res, 404, { error: `Unknown client: ${clientId}` });
       }
 
-      // Agents CRUD
+      // Agents CRUD (API keys strictly protected on backend!)
       if (method === 'GET' && pathname === '/api/agents') {
         return sendJson(res, 200, {
-          agents: hub.store.listAgents(),
+          agents: hub.store.listAgents().map(sanitizeAgentForClient),
           statuses: hub.getAgentStatuses(),
         });
       }
@@ -674,6 +736,7 @@ export async function startServer(
         if (!body.id || !body.name || !body.adapter) {
           return sendJson(res, 400, { error: 'id, name, and adapter are required' });
         }
+        const existing = hub.store.getAgent(body.id.trim());
         const saved = hub.store.upsertAgent({
           id: body.id.trim(),
           name: body.name.trim(),
@@ -682,10 +745,10 @@ export async function startServer(
           avatar: body.avatar || body.name.slice(0, 2).toUpperCase(),
           adapter: body.adapter,
           systemPrompt: body.systemPrompt || '',
-          config: body.config || {},
+          config: resolveProtectedAgentConfig(hub, body.config || {}, existing),
         });
         broadcastUi('state:snapshot', buildStateSnapshot(req.headers.host));
-        return sendJson(res, 200, { agent: saved });
+        return sendJson(res, 200, { agent: sanitizeAgentForClient(saved) });
       }
 
       const agentMatch = pathname.match(/^\/api\/agents\/([^/]+)$/);
@@ -699,19 +762,192 @@ export async function startServer(
             ...existing,
             ...body,
             id: agentId,
-            config: {
-              ...existing.config,
-              ...(body.config ?? {}),
-            },
+            config: resolveProtectedAgentConfig(hub, body.config ?? {}, existing),
           });
           broadcastUi('state:snapshot', buildStateSnapshot(req.headers.host));
-          return sendJson(res, 200, { agent: updated });
+          return sendJson(res, 200, { agent: sanitizeAgentForClient(updated) });
         }
         if (method === 'DELETE') {
           const deleted = hub.store.deleteAgent(agentId);
           broadcastUi('state:snapshot', buildStateSnapshot(req.headers.host));
           return sendJson(res, deleted ? 200 : 404, { ok: deleted });
         }
+      }
+
+      // Unified Model Discovery & Management APIs
+      if (method === 'GET' && pathname === '/api/models') {
+        const overview = hub.modelDiscovery.getOverview(hub);
+        const dshProviders = await listDshProviders();
+        return sendJson(res, 200, { ...overview, dshProviders });
+      }
+
+      if (method === 'POST' && pathname === '/api/models/discover') {
+        const body = await readJsonBody<ModelDiscoveryRequest>(req);
+        if (!body.adapter) {
+          return sendJson(res, 400, { error: 'adapter is required' });
+        }
+        const result = await hub.modelDiscovery.discover(hub, body);
+        return sendJson(res, 200, result);
+      }
+
+      if (method === 'POST' && pathname === '/api/models/refresh') {
+        const body = await readJsonBody<Partial<ModelDiscoveryRequest> & { all?: boolean }>(req);
+        if (body.all || !body.adapter) {
+          const refreshed = await hub.modelDiscovery.refreshAll(hub);
+          return sendJson(res, 200, refreshed);
+        }
+        const result = await hub.modelDiscovery.discover(hub, {
+          ...(body as ModelDiscoveryRequest),
+          forceRefresh: true,
+        });
+        return sendJson(res, 200, {
+          result,
+          overview: hub.modelDiscovery.getOverview(hub),
+        });
+      }
+
+      if (method === 'POST' && pathname === '/api/models/test') {
+        const body = await readJsonBody<{
+          adapter?: 'cli' | 'api';
+          cliPreset?: 'codex' | 'dsh' | 'generic';
+          provider?: string;
+          providerId?: string;
+          modelId?: string;
+          reasoningEffort?: string;
+          apiFormat?: 'openai' | 'gemini' | 'ollama';
+          apiBaseUrl?: string;
+          apiKey?: string;
+          agentId?: string;
+          cliCommand?: string;
+          dshBinPath?: string;
+        }>(req);
+        if (!body.adapter || !body.modelId?.trim()) {
+          return sendJson(res, 400, { error: 'adapter and modelId are required' });
+        }
+        const testResult = await hub.modelDiscovery.testModel(hub, {
+          adapter: body.adapter,
+          cliPreset: body.cliPreset,
+          provider: body.provider,
+          providerId: body.providerId,
+          modelId: body.modelId.trim(),
+          reasoningEffort: body.reasoningEffort,
+          apiFormat: body.apiFormat,
+          apiBaseUrl: body.apiBaseUrl,
+          apiKey: body.apiKey,
+          agentId: body.agentId,
+          cliCommand: body.cliCommand,
+          dshBinPath: body.dshBinPath,
+        });
+        return sendJson(res, testResult.ok ? 200 : 500, testResult);
+      }
+
+      if (method === 'GET' && pathname === '/api/models/capabilities') {
+        const provider = reqUrl.searchParams.get('provider')?.trim() || '';
+        const modelId = reqUrl.searchParams.get('modelId')?.trim() || '';
+        if (!provider || !modelId) {
+          return sendJson(res, 400, { error: 'provider and modelId query params are required' });
+        }
+        const model = hub.modelDiscovery.getModelCapabilities(provider, modelId);
+        return sendJson(res, 200, { model });
+      }
+
+      if (method === 'PUT' && pathname === '/api/models/prefs') {
+        const body = await readJsonBody<{
+          provider?: string;
+          modelId?: string;
+          customDisplayName?: string;
+          favorite?: boolean;
+          isUserDefault?: boolean;
+        }>(req);
+        if (!body.provider?.trim() || !body.modelId?.trim()) {
+          return sendJson(res, 400, { error: 'provider and modelId are required' });
+        }
+        const pref = hub.modelDiscovery.registry.upsertPref({
+          provider: body.provider.trim(),
+          modelId: body.modelId.trim(),
+          customDisplayName: body.customDisplayName,
+          favorite: body.favorite,
+          isUserDefault: body.isUserDefault,
+        });
+        return sendJson(res, 200, { pref, overview: hub.modelDiscovery.getOverview(hub) });
+      }
+
+      if (method === 'POST' && pathname === '/api/models/manual') {
+        const body = await readJsonBody<{
+          provider?: string;
+          providerLabel?: string;
+          adapter?: AgentConfig['adapter'];
+          cliPreset?: AgentConfig['config']['cliPreset'];
+          id?: string;
+          displayName?: string;
+          description?: string;
+          defaultReasoningEffort?: string | null;
+          contextWindow?: number | null;
+        }>(req);
+        if (!body.provider?.trim() || !body.id?.trim()) {
+          return sendJson(res, 400, { error: 'provider and id are required' });
+        }
+        const saved = hub.modelDiscovery.registry.addManualModel({
+          provider: body.provider.trim(),
+          providerLabel: body.providerLabel?.trim() || body.provider.trim(),
+          adapter: body.adapter || 'api',
+          cliPreset: body.cliPreset,
+          id: body.id.trim(),
+          displayName: body.displayName?.trim() || body.id.trim(),
+          description: body.description?.trim() || undefined,
+          defaultReasoningEffort: body.defaultReasoningEffort ?? null,
+          contextWindow: typeof body.contextWindow === 'number' ? body.contextWindow : null,
+        });
+        return sendJson(res, 201, { model: saved, overview: hub.modelDiscovery.getOverview(hub) });
+      }
+
+      if (method === 'DELETE' && pathname === '/api/models/manual') {
+        const provider = reqUrl.searchParams.get('provider')?.trim() || '';
+        const modelId = reqUrl.searchParams.get('modelId')?.trim() || '';
+        if (!provider || !modelId) {
+          return sendJson(res, 400, { error: 'provider and modelId are required' });
+        }
+        const ok = hub.modelDiscovery.registry.deleteManualModel(provider, modelId);
+        return sendJson(res, ok ? 200 : 404, { ok, overview: hub.modelDiscovery.getOverview(hub) });
+      }
+
+      // Saved API Providers CRUD (backend-only key storage)
+      if (method === 'GET' && pathname === '/api/providers') {
+        return sendJson(res, 200, { providers: hub.modelDiscovery.registry.listProviders(true) });
+      }
+
+      if (method === 'POST' && pathname === '/api/providers') {
+        const body = await readJsonBody<{
+          id?: string;
+          name?: string;
+          apiFormat?: 'openai' | 'gemini' | 'ollama';
+          apiBaseUrl?: string;
+          apiKey?: string;
+        }>(req);
+        if (!body.name?.trim() || !body.apiBaseUrl?.trim()) {
+          return sendJson(res, 400, { error: '服务商名称与 Base URL 不能为空' });
+        }
+        const saved = hub.modelDiscovery.registry.upsertProvider({
+          id: body.id,
+          name: body.name.trim(),
+          apiFormat: body.apiFormat || 'openai',
+          apiBaseUrl: body.apiBaseUrl.trim(),
+          apiKey: body.apiKey,
+        });
+        return sendJson(res, 200, {
+          provider: saved,
+          providers: hub.modelDiscovery.registry.listProviders(true),
+        });
+      }
+
+      const providerDelMatch = pathname.match(/^\/api\/providers\/([^/]+)$/);
+      if (providerDelMatch && method === 'DELETE') {
+        const provId = decodeURIComponent(providerDelMatch[1]);
+        const ok = hub.modelDiscovery.registry.deleteProvider(provId);
+        return sendJson(res, ok ? 200 : 404, {
+          ok,
+          providers: hub.modelDiscovery.registry.listProviders(true),
+        });
       }
 
       const agentTestMatch = pathname.match(/^\/api\/agents\/([^/]+)\/test$/);
@@ -1454,7 +1690,8 @@ export async function startServer(
 
       sendJson(res, 404, { error: `Not found: ${method} ${pathname}` });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
+      const knownKeys = hub.store.listAgents().map((a) => a.config.apiKey);
+      const msg = redactSecrets(err instanceof Error ? err.message : String(err), knownKeys);
       const statusCode = err instanceof ValidationError ? err.statusCode : 500;
       sendJson(res, statusCode, { error: msg });
     }
