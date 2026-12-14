@@ -82,6 +82,8 @@ export interface StartPipelineParams {
   stepOverrides?: Record<string, StepRunOverride>;
   customTitle?: string;
   sourceRunId?: string;
+  executionScopeId?: string;
+  runOrigin?: RunRecord['runOrigin'];
   finalFixByAuditor?: boolean;
   maxFinalFixRoundsOverride?: number;
   finalReviewerAgentId?: string;
@@ -824,6 +826,7 @@ function ensureContinuationState(run: RunRecord): RunContinuationState {
 function recordStepContinuationOutput(run: RunRecord, entry: PersistedStepOutput): void {
   const cont = ensureContinuationState(run);
   const copy: PersistedStepOutput = { ...entry };
+  cont.stepPhase = 'completed';
   cont.stepOutputs[copy.stepId] = copy;
   const roundKey = String(copy.round || 1);
   if (!cont.byRound) cont.byRound = {};
@@ -846,6 +849,32 @@ function recordStepContinuationOutput(run: RunRecord, entry: PersistedStepOutput
       recordedAt: copy.recordedAt,
     };
   }
+}
+
+function commitStepEntry(
+  hub: Hub,
+  run: RunRecord,
+  step: PipelineStep,
+  opts: {
+    round?: number;
+    entryTransition: 'start' | 'linear' | 'loop_back';
+    actualPrevStepId?: string;
+    stepRetryCount: number;
+  }
+): void {
+  if (typeof opts.round === 'number' && opts.round >= 1) {
+    run.round = opts.round;
+  }
+  run.currentStepId = step.id;
+  run.status = hub.isRunPaused(run.id) ? 'paused' : 'running';
+  const cont = ensureContinuationState(run);
+  cont.currentRound = run.round;
+  cont.currentStepId = step.id;
+  cont.entryTransition = opts.entryTransition;
+  cont.actualPrevStepId = opts.actualPrevStepId;
+  cont.stepRetryCount = opts.stepRetryCount;
+  cont.stepPhase = 'preparing';
+  syncAndSaveRun(hub, run);
 }
 
 function resolveUpstreamContinuationForRetry(
@@ -871,12 +900,51 @@ function resolveUpstreamContinuationForRetry(
     };
   }
 
+  if (orig.currentStepId && !resolvedSteps.some((s) => s.id === orig.currentStepId)) {
+    throw new ValidationError(
+      `无法继续任务「${orig.id}」：失败节点「${orig.currentStepId}」不存在于当前工作流步骤中，请改用「保留改动从头重试」。`,
+      400
+    );
+  }
+  const origContCheck = orig.continuationState;
+  if (origContCheck) {
+    if (origContCheck.currentStepId && orig.currentStepId && origContCheck.currentStepId !== orig.currentStepId) {
+      throw new ValidationError(
+        `任务「${orig.id}」当前节点（${orig.currentStepId}）与执行游标（${origContCheck.currentStepId}）不一致，无法安全从失败阶段继续；请改用「保留改动从头重试」。`,
+        400
+      );
+    }
+    if (
+      typeof origContCheck.currentRound === 'number' &&
+      typeof orig.round === 'number' &&
+      origContCheck.currentRound !== orig.round
+    ) {
+      throw new ValidationError(
+        `任务「${orig.id}」当前轮次（第 ${orig.round} 轮）与执行游标（第 ${origContCheck.currentRound} 轮）不一致，无法安全从失败阶段继续；请改用「保留改动从头重试」。`,
+        400
+      );
+    }
+    if (origContCheck.actualPrevStepId && !resolvedSteps.some((s) => s.id === origContCheck.actualPrevStepId)) {
+      throw new ValidationError(
+        `任务「${orig.id}」的执行游标前驱节点「${origContCheck.actualPrevStepId}」无效，无法安全继续；请改用「保留改动从头重试」。`,
+        400
+      );
+    }
+  }
+
   const MAX_ANCESTOR_DEPTH = 32;
   const chain: RunRecord[] = [];
   const visited = new Set<string>();
   let cursor: RunRecord | undefined = orig;
   let missingAncestorRunId: string | undefined;
   let cycleDetected = false;
+
+  const isIsolatedScopeRoot = (r: RunRecord): boolean =>
+    r.runOrigin === 'fresh' ||
+    r.runOrigin === 'duplicate' ||
+    r.runOrigin === 'keep_changes' ||
+    r.runOrigin === 'extend_timeout' ||
+    (Boolean(r.executionScopeId) && r.executionScopeId === r.id);
 
   while (cursor) {
     if (visited.has(cursor.id)) {
@@ -885,6 +953,9 @@ function resolveUpstreamContinuationForRetry(
     }
     visited.add(cursor.id);
     chain.push(cursor);
+    if (isIsolatedScopeRoot(cursor)) {
+      break;
+    }
     const parentId = cursor.sourceRunId?.trim();
     if (!parentId) break;
     if (visited.has(parentId)) {
@@ -897,6 +968,13 @@ function resolveUpstreamContinuationForRetry(
     const parent = hub.store.getRun(parentId);
     if (!parent) {
       missingAncestorRunId = parentId;
+      break;
+    }
+    if (
+      cursor.executionScopeId &&
+      parent.executionScopeId &&
+      parent.executionScopeId !== cursor.executionScopeId
+    ) {
       break;
     }
     cursor = parent;
@@ -1128,7 +1206,10 @@ function resolveUpstreamContinuationForRetry(
     }
   }
 
-  const nextStepRetryCount = (origCont?.stepRetryCount ?? 0) + 1;
+  const nextStepRetryCount =
+    origCont?.stepPhase === 'preparing'
+      ? origCont.stepRetryCount ?? 0
+      : (origCont?.stepRetryCount ?? 0) + 1;
 
   // Validate that all required upstream outputs referenced by remaining steps are present (distinguishing "" from missing)
   const missingReasons: string[] = [];
@@ -1218,6 +1299,7 @@ function resolveUpstreamContinuationForRetry(
     entryTransition,
     actualPrevStepId,
     stepRetryCount: nextStepRetryCount,
+    stepPhase: 'preparing',
     stepOutputs,
     byRound,
     prevOutput,
@@ -1677,6 +1759,7 @@ export function startPipelineRun(
     ? params.collabMode || mapPurposeToCollabMode(caps.purpose, true, pipeline.id)
     : 'custom_workflow';
 
+  const initialRoundNum = Math.max(1, params.initialRound ?? 1);
   const run: RunRecord = {
     id: runId,
     projectId: resolvedProject?.id,
@@ -1686,6 +1769,8 @@ export function startPipelineRun(
     reviewTargetFiles: params.reviewTargetFiles,
     roleAssignments: params.roleAssignments,
     sourceRunId: params.sourceRunId,
+    executionScopeId: params.executionScopeId || runId,
+    runOrigin: params.runOrigin || 'fresh',
     checkpoints: [],
     finalFixByAuditor,
     finalFixRound: 0,
@@ -1700,7 +1785,17 @@ export function startPipelineRun(
     nodeExecutions: [],
     continuationState: params.initialContinuationState
       ? structuredClone(params.initialContinuationState)
-      : undefined,
+      : {
+          schemaVersion: 1,
+          currentRound: initialRoundNum,
+          currentStepId: resolvedSteps[initialStepIdx].id,
+          entryTransition: initialStepIdx > 0 ? 'linear' : 'start',
+          actualPrevStepId: initialStepIdx > 0 ? resolvedSteps[initialStepIdx - 1]?.id : undefined,
+          stepRetryCount: 0,
+          stepPhase: 'preparing',
+          stepOutputs: {},
+          byRound: {},
+        },
     isLegacyCompat: false,
     initiatorAgentId,
     input: params.input,
@@ -1709,7 +1804,7 @@ export function startPipelineRun(
     testCommand: effectiveTestCommand,
     status: 'running',
     currentStepId: resolvedSteps[initialStepIdx].id,
-    round: Math.max(1, params.initialRound ?? 1),
+    round: initialRoundNum,
     maxRounds,
     messages: [],
     logs: [],
@@ -1913,6 +2008,14 @@ async function executePipeline(
       }
 
       const step = pipeline.steps[stepIdx];
+      // Persist target node, round, entry transition and actual predecessor BEFORE any check/checkpoint/evidence that may fail
+      commitStepEntry(hub, run, step, {
+        round: run.round,
+        entryTransition: currentEntryTransition,
+        actualPrevStepId: currentActualPrevStepId,
+        stepRetryCount: currentStepRetryCount,
+      });
+
       const effectiveAgentId = resolveStepAgentId(pipeline, step, params);
       const effectiveAgent = resolveFrozenStepAgent(
         hub,
@@ -1984,6 +2087,7 @@ async function executePipeline(
       activeCont.entryTransition = currentEntryTransition;
       activeCont.actualPrevStepId = currentActualPrevStepId;
       activeCont.stepRetryCount = currentStepRetryCount;
+      activeCont.stepPhase = 'dispatched';
       run.nodeExecutions = Array.isArray(run.nodeExecutions) ? run.nodeExecutions : [];
       const localAttemptCount = run.nodeExecutions.filter(
         (e) => e.stepId === step.id && e.round === run.round
@@ -2453,7 +2557,14 @@ async function executePipeline(
                 return structuredClone(run);
               }
               if (run.round < run.maxRounds) {
-                run.round += 1;
+                const nextRound = run.round + 1;
+                const nextTargetStep = pipeline.steps[targetIdx];
+                commitStepEntry(hub, run, nextTargetStep, {
+                  round: nextRound,
+                  entryTransition: 'loop_back',
+                  actualPrevStepId: step.id,
+                  stepRetryCount: 0,
+                });
                 stepIdx = targetIdx;
                 currentEntryTransition = 'loop_back';
                 currentActualPrevStepId = step.id;
@@ -3402,6 +3513,7 @@ export function takeoverRun(
   takeoverCont.actualPrevStepId =
     takeoverCont.lastAudit?.stepId ?? takeoverCont.prevOutput?.stepId;
   takeoverCont.stepRetryCount = 0;
+  takeoverCont.stepPhase = 'preparing';
   run.status = 'running';
   run.error = undefined;
   run.errorInfo = undefined;
@@ -3488,7 +3600,13 @@ export function retryRun(
     let initialStepIndex = 0;
     if (isContinueStage && orig.currentStepId) {
       const idx = resolvedSteps.findIndex((s) => s.id === orig.currentStepId);
-      if (idx >= 0) initialStepIndex = idx;
+      if (idx < 0) {
+        throw new ValidationError(
+          `无法继续任务「${orig.id}」：失败节点「${orig.currentStepId}」不存在于冻结快照步骤中，请改用「保留改动从头重试」。`,
+          400
+        );
+      }
+      initialStepIndex = idx;
     }
 
     const nextRoles: Record<string, string> = { ...(orig.roleAssignments || {}) };
@@ -3594,9 +3712,12 @@ export function retryRun(
     );
 
     const now = new Date().toISOString();
+    const newRunId = `run_${crypto.randomBytes(6).toString('hex')}`;
+    const newRunOrigin: RunRecord['runOrigin'] = isContinueStage ? 'continue_stage' : options.mode;
+    const newExecutionScopeId = isContinueStage ? (orig.executionScopeId || orig.id) : newRunId;
     const newInput = options.editedInput?.trim() || orig.input;
     const newRun: RunRecord = {
-      id: `run_${crypto.randomBytes(6).toString('hex')}`,
+      id: newRunId,
       projectId: orig.projectId,
       title: options.editedInput?.trim()
         ? generateConciseTitle(options.editedInput.trim(), snap.pipelineName)
@@ -3606,6 +3727,8 @@ export function retryRun(
       reviewTargetFiles: orig.reviewTargetFiles,
       roleAssignments: Object.keys(nextRoles).length > 0 ? nextRoles : undefined,
       sourceRunId: orig.id,
+      executionScopeId: newExecutionScopeId,
+      runOrigin: newRunOrigin,
       checkpoints: [],
       finalFixByAuditor: orig.finalFixByAuditor ?? snap.policy.finalFixByAuditor,
       finalFixRound: 0,
@@ -3618,7 +3741,17 @@ export function retryRun(
       pipelineVersion: snap.pipelineVersion,
       pipelineSnapshot: snap,
       nodeExecutions: [],
-      continuationState: inheritedContinuationState,
+      continuationState: inheritedContinuationState ?? {
+        schemaVersion: 1,
+        currentRound: resumeRound,
+        currentStepId: resolvedSteps[initialStepIndex].id,
+        entryTransition: initialStepIndex > 0 ? 'linear' : 'start',
+        actualPrevStepId: initialStepIndex > 0 ? resolvedSteps[initialStepIndex - 1]?.id : undefined,
+        stepRetryCount: 0,
+        stepPhase: 'preparing',
+        stepOutputs: {},
+        byRound: {},
+      },
       isLegacyCompat: false,
       initiatorAgentId: orig.initiatorAgentId || 'human',
       input: newInput,
@@ -3701,7 +3834,13 @@ export function retryRun(
   let initialStepIndex = 0;
   if (isContinueStage && orig.currentStepId) {
     const idx = pipeline.steps.findIndex((s) => s.id === orig.currentStepId);
-    if (idx >= 0) initialStepIndex = idx;
+    if (idx < 0) {
+      throw new ValidationError(
+        `无法继续任务「${orig.id}」：失败节点「${orig.currentStepId}」不存在于当前工作流步骤中，请改用「保留改动从头重试」。`,
+        400
+      );
+    }
+    initialStepIndex = idx;
   }
 
   const {
@@ -3733,6 +3872,8 @@ export function retryRun(
       ? generateConciseTitle(options.editedInput.trim(), orig.pipelineName)
       : orig.title,
     sourceRunId: orig.id,
+    executionScopeId: isContinueStage ? (orig.executionScopeId || orig.id) : undefined,
+    runOrigin: isContinueStage ? 'continue_stage' : options.mode,
     initialStepIndex,
     initialRound: resumeRound,
     initialStepOutputs,
@@ -4487,6 +4628,7 @@ export function duplicateRun(hub: Hub, runId: string): { run: RunRecord; complet
     roleAssignments: orig.roleAssignments,
     customTitle: `${orig.title || orig.pipelineName}（副本）`,
     sourceRunId: orig.id,
+    runOrigin: 'duplicate',
     finalFixByAuditor: orig.finalFixByAuditor,
     maxFinalFixRoundsOverride: orig.finalFixMaxRounds,
     finalReviewerAgentId: orig.finalReviewerAgentId,

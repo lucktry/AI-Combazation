@@ -492,6 +492,7 @@ export interface RunContinuationState {
   entryTransition?: 'start' | 'linear' | 'loop_back';
   actualPrevStepId?: string;
   stepRetryCount?: number;
+  stepPhase?: 'preparing' | 'dispatched' | 'completed';
   stepOutputs: Record<string, PersistedStepOutput>;
   byRound?: Record<string, Record<string, PersistedStepOutput>>;
   prevOutput?: {
@@ -522,6 +523,8 @@ export interface RunRecord {
   reviewTargetFiles?: string[];
   roleAssignments?: Record<string, string>;
   sourceRunId?: string;
+  executionScopeId?: string;
+  runOrigin?: 'fresh' | 'duplicate' | 'keep_changes' | 'extend_timeout' | 'continue_stage';
   checkpoints?: CheckpointMeta[];
   deletedAt?: string;
   controlRevision?: number;

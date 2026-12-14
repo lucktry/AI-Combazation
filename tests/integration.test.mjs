@@ -3874,6 +3874,382 @@ process.stdin.on('end', () => {
       fs.rmSync(ws30, { recursive: true, force: true });
       console.log('[test] PASS Scenario 30: P2.0.3 Audit Loop-Back Continuation, Actual Predecessor & Round Budget');
     }
+
+    // =========================================================================
+    // Scenario 31: P2.0.4 Pre-Step Guard Recovery, Context Scope Isolation & Cursor Consistency
+    // =========================================================================
+    {
+      const ws31 = makeTempDir('combazation-ws31-');
+
+      // 31A: Pre-step member-guard failure recovery (linear & audit loop-back)
+      const holdHelper = [
+        "const fs=require('fs'),inp=fs.readFileSync(0,'utf8');",
+        "const trace=s=>fs.appendFileSync('trace.txt',s+'\\n');",
+        "const hold=()=>{fs.writeFileSync('ready','1');const end=Date.now()+12000;while(!fs.existsSync('go')){if(Date.now()>end)process.exit(8);Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,30);}}; ",
+      ].join('');
+
+      for (const kind of ['linear', 'loop']) {
+        const isLoop = kind === 'loop';
+        const devCode =
+          holdHelper +
+          (isLoop
+            ? "const fix=inp.includes('LAST=[VERDICT: REJECT] FIX_117');trace(fix?'dev-fixed':'dev-first');console.log(fix?'NEW_DEV':'ORIGINAL_DEV')"
+            : "trace('dev');hold();console.log('ORIGINAL_DEV')");
+        const qaCode =
+          holdHelper +
+          (isLoop
+            ? "const first=!fs.existsSync('ready');trace(inp.includes('Check: NEW_DEV')?'qa-new':'qa-original');if(first)hold();console.log(first?'[VERDICT: REJECT] FIX_117':'[VERDICT: APPROVE] OK')"
+            : "trace(inp.includes('Check: ORIGINAL_DEV')?'qa-original':'qa-empty');console.log('[VERDICT: APPROVE] OK')");
+
+        await setMockCliAgent(baseUrl, 'p31-dev', 'P31 Dev', 'dev', devCode);
+        await setMockCliAgent(baseUrl, 'p31-qa', 'P31 QA', 'qa', qaCode);
+        await apiJson(baseUrl, '/api/pipelines', {
+          method: 'POST',
+          body: JSON.stringify({
+            id: `p31-guard-${kind}`,
+            name: `P31 Guard ${kind}`,
+            purpose: 'custom',
+            requiresDeliverableFiles: false,
+            defaultMaxRounds: 2,
+            defaultAutoFinalFix: false,
+            steps: [
+              { id: 'dev', name: 'Dev', stepType: 'work', agentId: 'p31-dev', promptTemplate: 'R={{round}} LAST={{last_audit}}' },
+              { id: 'qa', name: 'QA', stepType: 'audit', agentId: 'p31-qa', promptTemplate: 'Check: {{prev_output}}', loopTargetStepId: 'dev', maxRounds: 2 },
+            ],
+          }),
+        });
+
+        const wsKind = path.join(ws31, `guard-${kind}`);
+        fs.mkdirSync(wsKind, { recursive: true });
+        const startRes = await apiJson(baseUrl, '/api/runs', {
+          method: 'POST',
+          body: JSON.stringify({ pipelineId: `p31-guard-${kind}`, workspaceDir: wsKind, input: 'guard-qa' }),
+        });
+        assert.equal(startRes.status, 201);
+        const runId = startRes.data.run.id;
+
+        const readyDeadline = Date.now() + 12000;
+        while (!fs.existsSync(path.join(wsKind, 'ready'))) {
+          if (Date.now() > readyDeadline) throw new Error(`31A ${kind}: timed out waiting for ready`);
+          await new Promise((r) => setTimeout(r, 30));
+        }
+
+        await apiJson(baseUrl, `/api/runs/${runId}/pause`, { method: 'POST' });
+        const targetAgent = isLoop ? 'p31-dev' : 'p31-qa';
+        await apiJson(baseUrl, `/api/agents/${targetAgent}`, {
+          method: 'PUT',
+          body: JSON.stringify({ adapter: 'clipboard_relay' }),
+        });
+        fs.writeFileSync(path.join(wsKind, 'go'), '1');
+        await new Promise((r) => setTimeout(r, 300));
+        await apiJson(baseUrl, `/api/runs/${runId}/resume`, { method: 'POST' });
+        const blocked = await waitForRunEnd(baseUrl, runId);
+        const blockedTrace = fs.readFileSync(path.join(wsKind, 'trace.txt'), 'utf8').trim().split(/\r?\n/);
+
+        assert.equal(blocked.status, 'failed');
+        assert.deepEqual(blockedTrace, isLoop ? ['dev-first', 'qa-original'] : ['dev']);
+        assert.equal(blocked.currentStepId, isLoop ? 'dev' : 'qa');
+        assert.equal(blocked.round, isLoop ? 2 : 1);
+        assert.equal(blocked.continuationState?.currentStepId, isLoop ? 'dev' : 'qa');
+        assert.equal(blocked.continuationState?.currentRound, isLoop ? 2 : 1);
+        assert.equal(blocked.continuationState?.actualPrevStepId, isLoop ? 'qa' : 'dev');
+        assert.equal(blocked.continuationState?.stepPhase, 'preparing');
+
+        // Restore agent and continue_stage -> must resume exact blocked target step without repeating/skipping
+        await setMockCliAgent(baseUrl, targetAgent, targetAgent, targetAgent, isLoop ? devCode : qaCode);
+        const retRes = await apiJson(baseUrl, `/api/runs/${blocked.id}/retry`, {
+          method: 'POST',
+          body: JSON.stringify({ mode: 'continue_stage' }),
+        });
+        assert.equal(retRes.status, 201);
+        const done = await waitForRunEnd(baseUrl, retRes.data.run.id);
+        assert.equal(done.status, 'completed');
+        assert.equal(done.round, isLoop ? 2 : 1);
+        const finalTrace = fs.readFileSync(path.join(wsKind, 'trace.txt'), 'utf8').trim().split(/\r?\n/);
+        assert.deepEqual(
+          finalTrace,
+          isLoop ? ['dev-first', 'qa-original', 'dev-fixed', 'qa-new'] : ['dev', 'qa-original']
+        );
+      }
+
+      // 31B: Isolated execution scope across duplicate, keep_changes, extend_timeout (+ inner scope multi-hop)
+      await setMockCliAgent(
+        baseUrl,
+        'p31-scope-dev',
+        'P31 Scope Dev',
+        'dev',
+        [
+          "const fs=require('fs'),txt=fs.readFileSync(0,'utf8');",
+          "const m=txt.match(/TRACE_LAST=([\\s\\S]*?)\\|END_TRACE/);",
+          "const last=m?m[1]:'';",
+          "fs.appendFileSync('dev.log',JSON.stringify({last})+'\\n');",
+          "const n=fs.readFileSync('dev.log','utf8').trim().split('\\n').length;",
+          "if(n===2)process.exit(4);",
+          "console.log('SCOPE_DEV_'+n);",
+        ].join('')
+      );
+      await setMockCliAgent(
+        baseUrl,
+        'p31-scope-qa',
+        'P31 Scope QA',
+        'qa',
+        "const fs=require('fs');fs.appendFileSync('qa.log','x');const n=fs.readFileSync('qa.log','utf8').length;console.log('[VERDICT: APPROVE] AUDIT_'+n);"
+      );
+      await setMockCliAgent(
+        baseUrl,
+        'p31-scope-tail',
+        'P31 Scope Tail',
+        'tail',
+        "if(require('fs').readFileSync('qa.log','utf8').length===1)process.exit(5);console.log('TAIL_DONE');"
+      );
+
+      for (const mode of ['duplicate', 'keep_changes', 'extend_timeout']) {
+        const steps = [
+          { id: 'dev', name: 'Dev', stepType: 'work', agentId: 'p31-scope-dev', promptTemplate: 'TRACE_LAST={{last_audit}}|END_TRACE' },
+          { id: 'qa', name: 'QA', stepType: 'audit', agentId: 'p31-scope-qa', promptTemplate: 'Check: {{prev_output}}', loopTargetStepId: 'dev', maxRounds: 1 },
+        ];
+        if (mode !== 'duplicate') {
+          steps.push({ id: 'tail', name: 'Tail', stepType: 'work', agentId: 'p31-scope-tail', promptTemplate: 'TAIL {{prev_output}}' });
+        }
+        await apiJson(baseUrl, '/api/pipelines', {
+          method: 'POST',
+          body: JSON.stringify({
+            id: `p31-scope-${mode}`,
+            name: `P31 Scope ${mode}`,
+            purpose: 'custom',
+            requiresDeliverableFiles: false,
+            defaultMaxRounds: 1,
+            steps,
+          }),
+        });
+        const wsMode = path.join(ws31, `scope-${mode}`);
+        fs.mkdirSync(wsMode, { recursive: true });
+        const origStart = await apiJson(baseUrl, '/api/runs', {
+          method: 'POST',
+          body: JSON.stringify({ pipelineId: `p31-scope-${mode}`, workspaceDir: wsMode, input: 'scope-qa' }),
+        });
+        const origDone = await waitForRunEnd(baseUrl, origStart.data.run.id);
+        assert.equal(origDone.status, mode === 'duplicate' ? 'completed' : 'failed');
+        assert.ok(origDone.continuationState?.lastAudit?.content?.includes('AUDIT_1'));
+
+        const freshStart =
+          mode === 'duplicate'
+            ? await apiJson(baseUrl, `/api/runs/${origDone.id}/duplicate`, { method: 'POST', body: JSON.stringify({}) })
+            : await apiJson(baseUrl, `/api/runs/${origDone.id}/retry`, { method: 'POST', body: JSON.stringify({ mode }) });
+        assert.equal(freshStart.status, 201);
+        const freshDone = await waitForRunEnd(baseUrl, freshStart.data.run.id);
+        assert.equal(freshDone.status, 'failed');
+        assert.equal(freshDone.currentStepId, 'dev');
+        assert.equal(freshDone.round, 1);
+        assert.notEqual(freshDone.executionScopeId, origDone.executionScopeId);
+
+        const contStart = await apiJson(baseUrl, `/api/runs/${freshDone.id}/retry`, {
+          method: 'POST',
+          body: JSON.stringify({ mode: 'continue_stage' }),
+        });
+        assert.equal(contStart.status, 201);
+        const contDone = await waitForRunEnd(baseUrl, contStart.data.run.id);
+        assert.equal(contDone.status, 'completed');
+        assert.equal(contDone.executionScopeId, freshDone.executionScopeId);
+
+        const devTraces = fs.readFileSync(path.join(wsMode, 'dev.log'), 'utf8').trim().split(/\r?\n/).map((l) => JSON.parse(l).last);
+        assert.deepEqual(devTraces, ['', '', '']);
+      }
+
+      // Also verify multi-hop continue_stage inside a duplicated scope DOES inherit its OWN scope's AUDIT_2, not orig AUDIT_1
+      await setMockCliAgent(
+        baseUrl,
+        'p31-inner-dev',
+        'P31 Inner Dev',
+        'dev',
+        [
+          "const fs=require('fs'),txt=fs.readFileSync(0,'utf8');",
+          "const m=txt.match(/TRACE_LAST=([\\s\\S]*?)\\|END_TRACE/);",
+          "fs.appendFileSync('inner.log',JSON.stringify({last:m?m[1]:''})+'\\n');",
+          "const n=fs.readFileSync('inner.log','utf8').trim().split('\\n').length;",
+          "if(n===3)process.exit(4);",
+          "console.log('INNER_'+n);",
+        ].join('')
+      );
+      await setMockCliAgent(
+        baseUrl,
+        'p31-inner-qa',
+        'P31 Inner QA',
+        'qa',
+        [
+          "const fs=require('fs');",
+          "fs.appendFileSync('qa.log','x');",
+          "const n=fs.readFileSync('qa.log','utf8').length;",
+          "console.log(n===1?'[VERDICT: APPROVE] AUDIT_1':n===2?'[VERDICT: REJECT] AUDIT_2':'[VERDICT: APPROVE] AUDIT_3');",
+        ].join('')
+      );
+      await apiJson(baseUrl, '/api/pipelines', {
+        method: 'POST',
+        body: JSON.stringify({
+          id: 'p31-inner-scope',
+          name: 'P31 Inner Scope',
+          purpose: 'custom',
+          requiresDeliverableFiles: false,
+          defaultMaxRounds: 2,
+          defaultAutoFinalFix: false,
+          steps: [
+            { id: 'dev', name: 'Dev', stepType: 'work', agentId: 'p31-inner-dev', promptTemplate: 'TRACE_LAST={{last_audit}}|END_TRACE' },
+            { id: 'qa', name: 'QA', stepType: 'audit', agentId: 'p31-inner-qa', promptTemplate: 'Check: {{prev_output}}', loopTargetStepId: 'dev', maxRounds: 2 },
+          ],
+        }),
+      });
+      const wsInner = path.join(ws31, 'inner-scope');
+      fs.mkdirSync(wsInner, { recursive: true });
+      const rOrigInner = await waitForRunEnd(
+        baseUrl,
+        (await apiJson(baseUrl, '/api/runs', { method: 'POST', body: JSON.stringify({ pipelineId: 'p31-inner-scope', workspaceDir: wsInner, input: 'inner' }) })).data.run.id
+      );
+      assert.equal(rOrigInner.status, 'completed');
+      const rDupInner = await waitForRunEnd(
+        baseUrl,
+        (await apiJson(baseUrl, `/api/runs/${rOrigInner.id}/duplicate`, { method: 'POST', body: JSON.stringify({}) })).data.run.id
+      );
+      assert.equal(rDupInner.status, 'failed');
+      assert.equal(rDupInner.round, 2);
+      const rDupCont = await waitForRunEnd(
+        baseUrl,
+        (await apiJson(baseUrl, `/api/runs/${rDupInner.id}/retry`, { method: 'POST', body: JSON.stringify({ mode: 'continue_stage' }) })).data.run.id
+      );
+      assert.equal(rDupCont.status, 'completed');
+      const innerLogs = fs.readFileSync(path.join(wsInner, 'inner.log'), 'utf8').trim().split(/\r?\n/).map((l) => JSON.parse(l).last);
+      assert.equal(innerLogs[0], '');
+      assert.equal(innerLogs[1], '');
+      assert.ok(innerLogs[2].includes('AUDIT_2') && !innerLogs[2].includes('AUDIT_1'));
+      assert.ok(innerLogs[3].includes('AUDIT_2') && !innerLogs[3].includes('AUDIT_1'));
+
+      // 31C: Restart after pre-step preparation failure + corrupted cursor mismatch 400 rejection
+      const p31RestartDir = makeTempDir('combazation-p31-restart-');
+      const ws31c = path.join(ws31, 'restart-guard');
+      fs.mkdirSync(ws31c, { recursive: true });
+      let blockedRunId31;
+      const hub31R1 = spawn(process.execPath, [bundlePath, '--port', '0', '--data-dir', p31RestartDir, '--no-open'], {
+        cwd: rootDir,
+        windowsHide: true,
+      });
+      const dev31c =
+        holdHelper +
+        "const fix=inp.includes('LAST=[VERDICT: REJECT] FIX_117');trace(fix?'dev-fixed':'dev-first');console.log(fix?'NEW_DEV':'ORIGINAL_DEV')";
+      const qa31c =
+        holdHelper +
+        "const first=!fs.existsSync('ready');trace(inp.includes('Check: NEW_DEV')?'qa-new':'qa-original');if(first)hold();console.log(first?'[VERDICT: REJECT] FIX_117':'[VERDICT: APPROVE] OK')";
+      try {
+        const u1 = await waitForUrl(hub31R1);
+        await setMockCliAgent(u1, 'p31c-dev', 'P31C Dev', 'dev', dev31c);
+        await setMockCliAgent(u1, 'p31c-qa', 'P31C QA', 'qa', qa31c);
+        await apiJson(u1, '/api/pipelines', {
+          method: 'POST',
+          body: JSON.stringify({
+            id: 'p31c-pipe',
+            name: 'P31C Pipe',
+            purpose: 'custom',
+            requiresDeliverableFiles: false,
+            defaultMaxRounds: 2,
+            defaultAutoFinalFix: false,
+            steps: [
+              { id: 'dev', name: 'Dev', stepType: 'work', agentId: 'p31c-dev', promptTemplate: 'R={{round}} LAST={{last_audit}}' },
+              { id: 'qa', name: 'QA', stepType: 'audit', agentId: 'p31c-qa', promptTemplate: 'Check: {{prev_output}}', loopTargetStepId: 'dev', maxRounds: 2 },
+            ],
+          }),
+        });
+        const s31c = await apiJson(u1, '/api/runs', {
+          method: 'POST',
+          body: JSON.stringify({ pipelineId: 'p31c-pipe', workspaceDir: ws31c, input: 'restart-guard' }),
+        });
+        const readyDeadline = Date.now() + 12000;
+        while (!fs.existsSync(path.join(ws31c, 'ready'))) {
+          if (Date.now() > readyDeadline) throw new Error('31C: timed out waiting for ready');
+          await new Promise((r) => setTimeout(r, 30));
+        }
+        await apiJson(u1, `/api/runs/${s31c.data.run.id}/pause`, { method: 'POST' });
+        await apiJson(u1, '/api/agents/p31c-dev', { method: 'PUT', body: JSON.stringify({ adapter: 'clipboard_relay' }) });
+        fs.writeFileSync(path.join(ws31c, 'go'), '1');
+        await new Promise((r) => setTimeout(r, 300));
+        await apiJson(u1, `/api/runs/${s31c.data.run.id}/resume`, { method: 'POST' });
+        const blocked31c = await waitForRunEnd(u1, s31c.data.run.id);
+        assert.equal(blocked31c.status, 'failed');
+        assert.equal(blocked31c.currentStepId, 'dev');
+        assert.equal(blocked31c.round, 2);
+        blockedRunId31 = blocked31c.id;
+        await setMockCliAgent(u1, 'p31c-dev', 'P31C Dev', 'dev', dev31c);
+      } finally {
+        hub31R1.kill();
+        await new Promise((res) => hub31R1.once('exit', () => res()));
+      }
+
+      // Seed corrupted cursor mismatch & unknown currentStepId runs while Hub is stopped
+      const runsDir31 = path.join(p31RestartDir, 'runs');
+      const blockedJson31 = JSON.parse(fs.readFileSync(path.join(runsDir31, `${blockedRunId31}.json`), 'utf8'));
+      const mismatchRunId = 'run_p31_cursor_mismatch';
+      const unknownStepRunId = 'run_p31_unknown_step';
+      fs.writeFileSync(
+        path.join(runsDir31, `${mismatchRunId}.json`),
+        JSON.stringify({
+          ...structuredClone(blockedJson31),
+          id: mismatchRunId,
+          currentStepId: 'dev',
+          continuationState: {
+            ...structuredClone(blockedJson31.continuationState),
+            currentStepId: 'qa',
+          },
+        })
+      );
+      fs.writeFileSync(
+        path.join(runsDir31, `${unknownStepRunId}.json`),
+        JSON.stringify({
+          ...structuredClone(blockedJson31),
+          id: unknownStepRunId,
+          currentStepId: 'non_existent_step_31',
+        })
+      );
+
+      const hub31R2 = spawn(process.execPath, [bundlePath, '--port', '0', '--data-dir', p31RestartDir, '--no-open'], {
+        cwd: rootDir,
+        windowsHide: true,
+      });
+      try {
+        const u2 = await waitForUrl(hub31R2);
+        const resumed31c = await waitForRunEnd(
+          u2,
+          (await apiJson(u2, `/api/runs/${blockedRunId31}/retry`, { method: 'POST', body: JSON.stringify({ mode: 'continue_stage' }) })).data.run.id
+        );
+        assert.equal(resumed31c.status, 'completed');
+        assert.equal(resumed31c.round, 2);
+        assert.deepEqual(
+          fs.readFileSync(path.join(ws31c, 'trace.txt'), 'utf8').trim().split(/\r?\n/),
+          ['dev-first', 'qa-original', 'dev-fixed', 'qa-new']
+        );
+
+        const misRes = await apiJson(u2, `/api/runs/${mismatchRunId}/retry`, {
+          method: 'POST',
+          body: JSON.stringify({ mode: 'continue_stage' }),
+        });
+        assert.equal(misRes.status, 400);
+        assert.ok((misRes.data?.error || '').includes('不一致'));
+
+        const unkRes = await apiJson(u2, `/api/runs/${unknownStepRunId}/retry`, {
+          method: 'POST',
+          body: JSON.stringify({ mode: 'continue_stage' }),
+        });
+        assert.equal(unkRes.status, 400);
+        assert.ok((unkRes.data?.error || '').includes('non_existent_step_31'));
+      } finally {
+        hub31R2.kill();
+        await new Promise((res) => hub31R2.once('exit', () => res()));
+        try {
+          fs.rmSync(p31RestartDir, { recursive: true, force: true });
+        } catch {
+          // Ignore Windows cleanup locks
+        }
+      }
+
+      fs.rmSync(ws31, { recursive: true, force: true });
+      console.log('[test] PASS Scenario 31: P2.0.4 Pre-Step Guard Recovery, Context Scope Isolation & Cursor Consistency');
+    }
   } finally {
     hubProc.kill();
   }
@@ -3927,7 +4303,7 @@ process.stdin.on('end', () => {
     }
   }
 
-  console.log('\nALL 30 REGRESSION SCENARIOS + P2.0.3 LOOP-BACK + P2.0.2 RETRY + P2.0.1 EDGE/GATE + P1.6.2 STABILITY + V2 BINARY SMOKE TESTS PASSED!');
+  console.log('\nALL 31 REGRESSION SCENARIOS + P2.0.4 GUARD/SCOPE + P2.0.3 LOOP-BACK + P2.0.2 RETRY + P2.0.1 EDGE/GATE + P1.6.2 STABILITY + V2 BINARY SMOKE TESTS PASSED!');
 }
 
 runTests().catch((err) => {
