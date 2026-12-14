@@ -18,6 +18,7 @@ import {
   createNodeExecutionId,
   getRunCapabilities,
   getSnapshotAsPipeline,
+  inspectPromptTemplate,
   isBuiltinPipeline,
   mapPurposeToCollabMode,
   renderTemplateString,
@@ -34,11 +35,13 @@ import type {
   FinalizationRoundRecord,
   MessageRecord,
   NodeExecutionRecord,
+  PersistedStepOutput,
   PipelineCapabilities,
   PipelineConfig,
   PipelineStep,
   ReviewScope,
   RoundSnapshot,
+  RunContinuationState,
   RunRecord,
   SnapshotAgentBinding,
   StepRunOverride,
@@ -86,6 +89,7 @@ export interface StartPipelineParams {
   initialStepOutputs?: Record<string, string>;
   initialPrevOutput?: string;
   initialLastAudit?: string;
+  initialContinuationState?: RunContinuationState;
   extraContextNote?: string;
 }
 
@@ -799,6 +803,322 @@ function appendMessage(
   return full;
 }
 
+function ensureContinuationState(run: RunRecord): RunContinuationState {
+  if (!run.continuationState || run.continuationState.schemaVersion !== 1) {
+    run.continuationState = {
+      schemaVersion: 1,
+      stepOutputs: {},
+      byRound: {},
+    };
+  }
+  if (!run.continuationState.stepOutputs) {
+    run.continuationState.stepOutputs = {};
+  }
+  if (!run.continuationState.byRound) {
+    run.continuationState.byRound = {};
+  }
+  return run.continuationState;
+}
+
+function recordStepContinuationOutput(run: RunRecord, entry: PersistedStepOutput): void {
+  const cont = ensureContinuationState(run);
+  const copy: PersistedStepOutput = { ...entry };
+  cont.stepOutputs[copy.stepId] = copy;
+  const roundKey = String(copy.round || 1);
+  if (!cont.byRound) cont.byRound = {};
+  if (!cont.byRound[roundKey]) cont.byRound[roundKey] = {};
+  cont.byRound[roundKey][copy.stepId] = { ...copy };
+  cont.prevOutput = {
+    stepId: copy.stepId,
+    round: copy.round,
+    content: copy.content,
+    sourceRunId: copy.sourceRunId,
+    recordedAt: copy.recordedAt,
+  };
+  if (copy.role === 'audit') {
+    cont.lastAudit = {
+      stepId: copy.stepId,
+      round: copy.round,
+      verdict: copy.verdict,
+      content: copy.content,
+      sourceRunId: copy.sourceRunId,
+      recordedAt: copy.recordedAt,
+    };
+  }
+}
+
+function resolveUpstreamContinuationForRetry(
+  hub: Hub,
+  orig: RunRecord,
+  resolvedSteps: PipelineStep[],
+  initialStepIndex: number
+): {
+  continuationState?: RunContinuationState;
+  initialStepOutputs: Record<string, string>;
+  initialPrevOutput: string;
+  initialLastAudit: string;
+} {
+  if (initialStepIndex <= 0) {
+    if ((orig.round || 1) > 1 && orig.continuationState?.lastAudit) {
+      const preservedAudit = structuredClone(orig.continuationState.lastAudit);
+      const preservedPrev = orig.continuationState.prevOutput
+        ? structuredClone(orig.continuationState.prevOutput)
+        : undefined;
+      return {
+        continuationState: {
+          schemaVersion: 1,
+          stepOutputs: {},
+          byRound: {},
+          prevOutput: preservedPrev,
+          lastAudit: preservedAudit,
+        },
+        initialStepOutputs: {},
+        initialPrevOutput: preservedPrev?.content ?? '',
+        initialLastAudit: preservedAudit.content,
+      };
+    }
+    return {
+      continuationState: undefined,
+      initialStepOutputs: {},
+      initialPrevOutput: '',
+      initialLastAudit: '',
+    };
+  }
+
+  const MAX_ANCESTOR_DEPTH = 32;
+  const chain: RunRecord[] = [];
+  const visited = new Set<string>();
+  let cursor: RunRecord | undefined = orig;
+  let missingAncestorRunId: string | undefined;
+  let cycleDetected = false;
+
+  while (cursor) {
+    if (visited.has(cursor.id)) {
+      cycleDetected = true;
+      break;
+    }
+    visited.add(cursor.id);
+    chain.push(cursor);
+    const parentId = cursor.sourceRunId?.trim();
+    if (!parentId) break;
+    if (visited.has(parentId)) {
+      cycleDetected = true;
+      break;
+    }
+    if (chain.length >= MAX_ANCESTOR_DEPTH) {
+      break;
+    }
+    const parent = hub.store.getRun(parentId);
+    if (!parent) {
+      missingAncestorRunId = parentId;
+      break;
+    }
+    cursor = parent;
+  }
+
+  const orderedChain = chain.reverse();
+  const priorSteps = resolvedSteps.slice(0, initialStepIndex);
+  const priorStepIds = new Set(priorSteps.map((s) => s.id));
+  const allStepIds = new Set(resolvedSteps.map((s) => s.id));
+  const allStepIdList = resolvedSteps.map((s) => s.id);
+
+  const stepOutputs: Record<string, PersistedStepOutput> = {};
+  const byRound: Record<string, Record<string, PersistedStepOutput>> = {};
+  let prevOutput: RunContinuationState['prevOutput'] | undefined;
+  let lastAudit: RunContinuationState['lastAudit'] | undefined;
+
+  for (const anc of orderedChain) {
+    const ancCont = anc.continuationState;
+    if (ancCont) {
+      for (const [sid, entry] of Object.entries(ancCont.stepOutputs || {})) {
+        if (priorStepIds.has(sid) && entry && typeof entry.content === 'string') {
+          stepOutputs[sid] = { ...entry };
+        }
+      }
+      for (const [rk, roundMap] of Object.entries(ancCont.byRound || {})) {
+        if (!roundMap || typeof roundMap !== 'object') continue;
+        for (const [sid, entry] of Object.entries(roundMap)) {
+          if (priorStepIds.has(sid) && entry && typeof entry.content === 'string') {
+            if (!byRound[rk]) byRound[rk] = {};
+            byRound[rk][sid] = { ...entry };
+          }
+        }
+      }
+      if (
+        ancCont.prevOutput &&
+        priorStepIds.has(ancCont.prevOutput.stepId) &&
+        typeof ancCont.prevOutput.content === 'string'
+      ) {
+        prevOutput = { ...ancCont.prevOutput };
+      }
+      if (
+        ancCont.lastAudit &&
+        allStepIds.has(ancCont.lastAudit.stepId) &&
+        typeof ancCont.lastAudit.content === 'string'
+      ) {
+        lastAudit = { ...ancCont.lastAudit };
+      }
+    }
+
+    for (const m of anc.messages || []) {
+      if (m.role !== 'assistant' && m.role !== 'audit') continue;
+      if (typeof m.content !== 'string') continue;
+      if (m.content.startsWith('[格式未识别，自动重试审计')) continue;
+
+      if (m.metadata?.kind === 'gate_block') {
+        if (!(ancCont?.lastAudit && ancCont.lastAudit.sourceRunId === anc.id)) {
+          lastAudit = {
+            stepId: m.stepId,
+            round: m.round || 1,
+            verdict: 'REJECT',
+            content: m.content,
+            sourceRunId: anc.id,
+            recordedAt: m.timestamp,
+          };
+        }
+        continue;
+      }
+
+      if (priorStepIds.has(m.stepId)) {
+        const existingFromAnc = ancCont?.stepOutputs?.[m.stepId];
+        if (!existingFromAnc || existingFromAnc.sourceRunId !== anc.id) {
+          const roundNum = m.round || 1;
+          const entry: PersistedStepOutput = {
+            stepId: m.stepId,
+            round: roundNum,
+            role: m.role === 'audit' ? 'audit' : 'assistant',
+            content: m.content,
+            verdict: m.verdict,
+            sourceRunId: anc.id,
+            recordedAt: m.timestamp,
+          };
+          stepOutputs[m.stepId] = entry;
+          const rk = String(roundNum);
+          if (!byRound[rk]) byRound[rk] = {};
+          byRound[rk][m.stepId] = { ...entry };
+          prevOutput = {
+            stepId: m.stepId,
+            round: roundNum,
+            content: m.content,
+            sourceRunId: anc.id,
+            recordedAt: m.timestamp,
+          };
+        }
+      }
+
+      if (m.role === 'audit' && allStepIds.has(m.stepId)) {
+        const existingAuditFromAnc = ancCont?.lastAudit;
+        if (!existingAuditFromAnc || existingAuditFromAnc.sourceRunId !== anc.id) {
+          lastAudit = {
+            stepId: m.stepId,
+            round: m.round || 1,
+            verdict: m.verdict,
+            content: m.content,
+            sourceRunId: anc.id,
+            recordedAt: m.timestamp,
+          };
+        }
+      }
+    }
+  }
+
+  // Ensure prevOutput strictly aligns with the immediate predecessor step when continuing
+  const immediatePrevStep = resolvedSteps[initialStepIndex - 1];
+  if (immediatePrevStep && Object.prototype.hasOwnProperty.call(stepOutputs, immediatePrevStep.id)) {
+    const prevEntry = stepOutputs[immediatePrevStep.id];
+    prevOutput = {
+      stepId: prevEntry.stepId,
+      round: prevEntry.round,
+      content: prevEntry.content,
+      sourceRunId: prevEntry.sourceRunId,
+      recordedAt: prevEntry.recordedAt,
+    };
+  } else {
+    prevOutput = undefined;
+  }
+
+  // Validate that all required upstream outputs referenced by remaining steps are present (distinguishing "" from missing)
+  const missingReasons: string[] = [];
+  const stepNameById = new Map(resolvedSteps.map((s) => [s.id, s.name || s.id]));
+  const remainingSteps = resolvedSteps.slice(initialStepIndex);
+  const firstResumeStep = remainingSteps[0];
+
+  if (firstResumeStep) {
+    const firstVars = new Set(inspectPromptTemplate(firstResumeStep.promptTemplate, allStepIdList).variables);
+    if (firstVars.has('prev_output') && !prevOutput) {
+      missingReasons.push(
+        `前置步骤「${immediatePrevStep.name || immediatePrevStep.id}」的输出（{{prev_output}}）`
+      );
+    }
+  }
+
+  const missingStepRefs = new Set<string>();
+  let needsLastAuditFromHistory = false;
+  let reachedNewAudit = false;
+
+  for (const remStep of remainingSteps) {
+    const vars = inspectPromptTemplate(remStep.promptTemplate, allStepIdList).variables;
+    for (const v of vars) {
+      if (v === 'last_audit' && !reachedNewAudit) {
+        needsLastAuditFromHistory = true;
+      }
+      const m = v.match(/^step\.([a-zA-Z0-9_.-]+)\.output$/);
+      if (m) {
+        const refId = m[1];
+        if (priorStepIds.has(refId) && !Object.prototype.hasOwnProperty.call(stepOutputs, refId)) {
+          missingStepRefs.add(refId);
+        }
+      }
+    }
+    if (remStep.stepType === 'audit') {
+      reachedNewAudit = true;
+    }
+  }
+
+  for (const refId of missingStepRefs) {
+    missingReasons.push(`上游步骤「${stepNameById.get(refId) || refId}」的输出（{{step.${refId}.output}}）`);
+  }
+
+  if (needsLastAuditFromHistory && priorSteps.some((s) => s.stepType === 'audit') && !lastAudit) {
+    missingReasons.push('上游审计步骤的输出（{{last_audit}}）');
+  }
+
+  if (missingReasons.length > 0) {
+    const causeHints: string[] = [];
+    if (missingAncestorRunId) {
+      causeHints.push(`来源任务「${missingAncestorRunId}」已不存在`);
+    }
+    if (cycleDetected) {
+      causeHints.push('检测到任务来源链存在循环引用');
+    }
+    const hintSuffix = causeHints.length > 0 ? `（${causeHints.join('，')}）` : '';
+    throw new ValidationError(
+      `无法从步骤「${firstResumeStep?.name || orig.currentStepId || ''}」继续执行：缺少必要的历史上下文：${missingReasons.join('、')}${hintSuffix}。请改用「保留改动从头重试」或从更早阶段重新执行。`,
+      400
+    );
+  }
+
+  const initialStepOutputs: Record<string, string> = {};
+  for (const [sid, entry] of Object.entries(stepOutputs)) {
+    initialStepOutputs[sid] = entry.content;
+  }
+
+  const continuationState: RunContinuationState = {
+    schemaVersion: 1,
+    stepOutputs,
+    byRound,
+    prevOutput,
+    lastAudit,
+  };
+
+  return {
+    continuationState,
+    initialStepOutputs,
+    initialPrevOutput: prevOutput?.content ?? '',
+    initialLastAudit: lastAudit?.content ?? '',
+  };
+}
+
 function buildDeliverySummary(hub: Hub, run: RunRecord): DeliverySummary {
   const workMessages = run.messages.filter((m) => m.role === 'assistant');
   const auditMessages = run.messages.filter((m) => m.role === 'audit');
@@ -1264,6 +1584,9 @@ export function startPipelineRun(
     pipelineVersion,
     pipelineSnapshot,
     nodeExecutions: [],
+    continuationState: params.initialContinuationState
+      ? structuredClone(params.initialContinuationState)
+      : undefined,
     isLegacyCompat: false,
     initiatorAgentId,
     input: params.input,
@@ -1319,13 +1642,37 @@ async function executePipeline(
   defaultTimeoutSec: number,
   initialStepIdx: number
 ): Promise<RunRecord> {
-  const stepOutputs: Record<string, string> = { ...(params.initialStepOutputs || {}) };
-  let prevOutput = params.initialPrevOutput || '';
-  let lastAudit = params.initialLastAudit || '';
+  const stepOutputs: Record<string, string> = {};
+  if (run.continuationState?.stepOutputs) {
+    for (const [sid, entry] of Object.entries(run.continuationState.stepOutputs)) {
+      if (entry && typeof entry.content === 'string') {
+        stepOutputs[sid] = entry.content;
+      }
+    }
+  }
+  if (params.initialStepOutputs) {
+    for (const [sid, val] of Object.entries(params.initialStepOutputs)) {
+      if (!Object.prototype.hasOwnProperty.call(stepOutputs, sid)) {
+        stepOutputs[sid] = val;
+      }
+    }
+  }
+  let prevOutput =
+    run.continuationState?.prevOutput?.content ?? params.initialPrevOutput ?? '';
+  let lastAudit =
+    run.continuationState?.lastAudit?.content ?? params.initialLastAudit ?? '';
 
-  // Restore previous outputs if resuming an extra round
+  // Restore previous outputs if resuming an extra round on a run with messages
   for (const m of run.messages) {
+    if (typeof m.content !== 'string') continue;
+    if (m.content.startsWith('[格式未识别，自动重试审计')) continue;
     if (m.role === 'assistant' || m.role === 'audit') {
+      if (m.metadata?.kind === 'gate_block') {
+        if (!run.continuationState?.lastAudit) {
+          lastAudit = m.content;
+        }
+        continue;
+      }
       stepOutputs[m.stepId] = m.content;
       prevOutput = m.content;
       if (m.role === 'audit') lastAudit = m.content;
@@ -1762,6 +2109,21 @@ async function executePipeline(
         run.fileChanges = latestEvidence.fileChanges;
       }
 
+      const recordedAt = new Date().toISOString();
+      stepOutputs[step.id] = result.content;
+      prevOutput = result.content;
+      prevSenderId = effectiveAgent.id;
+
+      recordStepContinuationOutput(run, {
+        stepId: step.id,
+        round: run.round,
+        role: step.stepType === 'audit' ? 'audit' : 'assistant',
+        content: result.content,
+        verdict,
+        sourceRunId: run.id,
+        recordedAt,
+      });
+
       appendMessage(hub, run, {
         runId: run.id,
         stepId: step.id,
@@ -1804,10 +2166,6 @@ async function executePipeline(
         timestamp: new Date().toISOString(),
       });
 
-      stepOutputs[step.id] = result.content;
-      prevOutput = result.content;
-      prevSenderId = effectiveAgent.id;
-
       if (step.stepType === 'audit') {
         lastAudit = result.content;
 
@@ -1833,6 +2191,16 @@ async function executePipeline(
         });
 
         if (verdict === 'APPROVE' && !gate.passed) {
+          lastAudit = `${result.content}\n\n【自动放行门禁拦截】${gate.reason}`;
+          const cont = ensureContinuationState(run);
+          cont.lastAudit = {
+            stepId: step.id,
+            round: run.round,
+            verdict: 'REJECT',
+            content: lastAudit,
+            sourceRunId: run.id,
+            recordedAt: new Date().toISOString(),
+          };
           hub.appendRunLog(run.id, {
             stepId: step.id,
             round: run.round,
@@ -1851,7 +2219,6 @@ async function executePipeline(
             content: `[VERDICT: REJECT]\n【自动放行门禁拦截】${gate.reason}\n\n请先修复上述阻断性问题并确认所有必要测试通过、交付文件真实存在。`,
             metadata: { kind: 'gate_block', gateReason: gate.reason },
           });
-          lastAudit = `${result.content}\n\n【自动放行门禁拦截】${gate.reason}`;
         }
 
         if (!gate.passed) {
@@ -3068,20 +3435,13 @@ export function retryRun(
       frozenPipeline.defaultTimeoutSec = undefined;
     }
 
-    // Preserve outputs of steps that already completed prior to initialStepIndex when continuing from failed stage
-    const initialStepOutputs: Record<string, string> = {};
-    let initialPrevOutput = '';
-    let initialLastAudit = '';
-    if (initialStepIndex > 0) {
-      const priorStepIds = new Set(resolvedSteps.slice(0, initialStepIndex).map((s) => s.id));
-      for (const m of orig.messages || []) {
-        if ((m.role === 'assistant' || m.role === 'audit') && priorStepIds.has(m.stepId)) {
-          initialStepOutputs[m.stepId] = m.content;
-          initialPrevOutput = m.content;
-          if (m.role === 'audit') initialLastAudit = m.content;
-        }
-      }
-    }
+    // Preserve and validate upstream outputs across arbitrary consecutive retries (persisted in continuationState)
+    const {
+      continuationState: inheritedContinuationState,
+      initialStepOutputs,
+      initialPrevOutput,
+      initialLastAudit,
+    } = resolveUpstreamContinuationForRetry(hub, orig, resolvedSteps, initialStepIndex);
 
     const now = new Date().toISOString();
     const newInput = options.editedInput?.trim() || orig.input;
@@ -3108,6 +3468,7 @@ export function retryRun(
       pipelineVersion: snap.pipelineVersion,
       pipelineSnapshot: snap,
       nodeExecutions: [],
+      continuationState: inheritedContinuationState,
       isLegacyCompat: false,
       initiatorAgentId: orig.initiatorAgentId || 'human',
       input: newInput,
@@ -3192,6 +3553,13 @@ export function retryRun(
     if (idx >= 0) initialStepIndex = idx;
   }
 
+  const {
+    continuationState: inheritedContinuationState,
+    initialStepOutputs,
+    initialPrevOutput,
+    initialLastAudit,
+  } = resolveUpstreamContinuationForRetry(hub, orig, pipeline.steps, initialStepIndex);
+
   extraNotes.push(
     '### 历史兼容恢复说明\n原任务创建于快照冻结机制之前（无冻结快照），本次已按当前工作流最新配置兼容恢复执行。'
   );
@@ -3214,6 +3582,10 @@ export function retryRun(
       : orig.title,
     sourceRunId: orig.id,
     initialStepIndex,
+    initialStepOutputs,
+    initialPrevOutput,
+    initialLastAudit,
+    initialContinuationState: inheritedContinuationState,
     extraContextNote: extraNotes.join('\n\n'),
   });
 }

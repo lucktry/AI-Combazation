@@ -3003,6 +3003,565 @@ process.stdin.on('end', () => {
       fs.rmSync(ws28, { recursive: true, force: true });
       console.log('[test] PASS Scenario 28: P2.0.1 Step Test Gate, Frozen Snapshot Retry, Pause Model Drift Lock & RO Guard');
     }
+
+    // =========================================================================
+    // Scenario 29: P2.0.2 Consecutive continue_stage Recovery Persistence & Safety
+    // =========================================================================
+    {
+      const ws29 = makeTempDir('combazation-ws29-');
+
+      // 29A: 3 consecutive retries (4 executions total) on same failed node
+      await setMockCliAgent(
+        baseUrl,
+        'p29-source',
+        'P29 Source',
+        'source',
+        "require('fs').appendFileSync('source.calls','x');console.log('CHAIN_TOKEN_941')"
+      );
+      await setMockCliAgent(
+        baseUrl,
+        'p29-second',
+        'P29 Second',
+        'second',
+        [
+          "const fs=require('fs');",
+          "const inp=fs.readFileSync(0,'utf8');",
+          "const matches=(inp.match(/CHAIN_TOKEN_941/g)||[]).length;",
+          "const line=JSON.stringify({prev:inp.includes('PREV=CHAIN_TOKEN_941'),ref:inp.includes('REF=CHAIN_TOKEN_941'),matches});",
+          "fs.appendFileSync('second.calls',line+'\\n');",
+          "const n=fs.readFileSync('second.calls','utf8').trim().split('\\n').length;",
+          "if(n<4)process.exit(4);",
+          "console.log('SECOND_DONE_941');",
+        ].join('')
+      );
+      await apiJson(baseUrl, '/api/pipelines', {
+        method: 'POST',
+        body: JSON.stringify({
+          id: 'p29-chain-pipe',
+          name: 'P29 Chain Pipe',
+          purpose: 'custom',
+          defaultMaxRounds: 1,
+          steps: [
+            { id: 'source', name: 'Source', stepType: 'work', agentId: 'p29-source', promptTemplate: 'TOKEN_V1 {{input}}' },
+            { id: 'second', name: 'Second', stepType: 'work', agentId: 'p29-second', promptTemplate: 'PROMPT_V1 PREV={{prev_output}} REF={{step.source.output}}' },
+          ],
+        }),
+      });
+      const ws29a = path.join(ws29, 'case-a');
+      fs.mkdirSync(ws29a, { recursive: true });
+      const r29aStart = await apiJson(baseUrl, '/api/runs', {
+        method: 'POST',
+        body: JSON.stringify({ pipelineId: 'p29-chain-pipe', workspaceDir: ws29a, input: 'chain3' }),
+      });
+      assert.equal(r29aStart.status, 201);
+      let r29aCur = await waitForRunEnd(baseUrl, r29aStart.data.run.id);
+      assert.equal(r29aCur.status, 'failed');
+      for (let k = 0; k < 3; k += 1) {
+        const retryRes = await apiJson(baseUrl, `/api/runs/${r29aCur.id}/retry`, {
+          method: 'POST',
+          body: JSON.stringify({ mode: 'continue_stage' }),
+        });
+        assert.equal(retryRes.status, 201, `Retry #${k + 1} should start`);
+        r29aCur = await waitForRunEnd(baseUrl, retryRes.data.run.id);
+        assert.equal(r29aCur.status, k < 2 ? 'failed' : 'completed');
+        assert.equal(
+          r29aCur.messages.some((m) => m.stepId === 'source' && m.role === 'assistant'),
+          false,
+          'Retry run must NOT duplicate historical source messages or re-run source'
+        );
+        assert.equal(r29aCur.continuationState?.stepOutputs?.source?.content, 'CHAIN_TOKEN_941');
+      }
+      assert.equal(fs.readFileSync(path.join(ws29a, 'source.calls'), 'utf8').length, 1);
+      const calls29a = fs.readFileSync(path.join(ws29a, 'second.calls'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+      assert.equal(calls29a.length, 4);
+      for (const c of calls29a) {
+        assert.equal(c.prev, true);
+        assert.equal(c.ref, true);
+        assert.equal(c.matches, 2);
+      }
+
+      // 29B: Valid empty output ("") from upstream node survives consecutive retries (tested directly via true "" output in 29F below as CLI generic preset wraps empty stdout)
+
+      // 29C: Different stages failing sequentially (s1 -> s2 fails once -> s3 fails twice)
+      await setMockCliAgent(
+        baseUrl,
+        'p29-s1',
+        'P29 S1',
+        's1',
+        "require('fs').appendFileSync('s1.calls','x');console.log('S1_OUT_77')"
+      );
+      await setMockCliAgent(
+        baseUrl,
+        'p29-s2',
+        'P29 S2',
+        's2',
+        [
+          "const fs=require('fs');",
+          "const inp=fs.readFileSync(0,'utf8');",
+          "fs.appendFileSync('s2.calls',JSON.stringify({hasS1:inp.includes('S1_OUT_77')})+'\\n');",
+          "if(fs.readFileSync('s2.calls','utf8').trim().split('\\n').length<2)process.exit(2);",
+          "console.log('S2_OUT_88');",
+        ].join('')
+      );
+      await setMockCliAgent(
+        baseUrl,
+        'p29-s3',
+        'P29 S3',
+        's3',
+        [
+          "const fs=require('fs');",
+          "const inp=fs.readFileSync(0,'utf8');",
+          "fs.appendFileSync('s3.calls',JSON.stringify({prevS2:inp.includes('PREV=S2_OUT_88'),ref1:inp.includes('R1=S1_OUT_77'),ref2:inp.includes('R2=S2_OUT_88')})+'\\n');",
+          "if(fs.readFileSync('s3.calls','utf8').trim().split('\\n').length<3)process.exit(3);",
+          "console.log('S3_DONE');",
+        ].join('')
+      );
+      await apiJson(baseUrl, '/api/pipelines', {
+        method: 'POST',
+        body: JSON.stringify({
+          id: 'p29-multistage',
+          name: 'P29 MultiStage',
+          purpose: 'custom',
+          defaultMaxRounds: 1,
+          steps: [
+            { id: 's1', name: 'S1', stepType: 'work', agentId: 'p29-s1', promptTemplate: '{{input}}' },
+            { id: 's2', name: 'S2', stepType: 'work', agentId: 'p29-s2', promptTemplate: 'S2IN={{prev_output}}' },
+            { id: 's3', name: 'S3', stepType: 'work', agentId: 'p29-s3', promptTemplate: 'PREV={{prev_output}} R1={{step.s1.output}} R2={{step.s2.output}}' },
+          ],
+        }),
+      });
+      const ws29c = path.join(ws29, 'case-c');
+      fs.mkdirSync(ws29c, { recursive: true });
+      const r29cStart = await apiJson(baseUrl, '/api/runs', {
+        method: 'POST',
+        body: JSON.stringify({ pipelineId: 'p29-multistage', workspaceDir: ws29c, input: 'multi' }),
+      });
+      let r29cCur = await waitForRunEnd(baseUrl, r29cStart.data.run.id);
+      assert.equal(r29cCur.status, 'failed');
+      assert.equal(r29cCur.currentStepId, 's2');
+      // Retry 1: resumes at s2, s2 succeeds, then s3 fails
+      r29cCur = await waitForRunEnd(
+        baseUrl,
+        (await apiJson(baseUrl, `/api/runs/${r29cCur.id}/retry`, { method: 'POST', body: JSON.stringify({ mode: 'continue_stage' }) })).data.run.id
+      );
+      assert.equal(r29cCur.status, 'failed');
+      assert.equal(r29cCur.currentStepId, 's3');
+      // Retry 2: resumes at s3, s3 fails again
+      r29cCur = await waitForRunEnd(
+        baseUrl,
+        (await apiJson(baseUrl, `/api/runs/${r29cCur.id}/retry`, { method: 'POST', body: JSON.stringify({ mode: 'continue_stage' }) })).data.run.id
+      );
+      assert.equal(r29cCur.status, 'failed');
+      assert.equal(r29cCur.currentStepId, 's3');
+      // Retry 3: resumes at s3, succeeds
+      r29cCur = await waitForRunEnd(
+        baseUrl,
+        (await apiJson(baseUrl, `/api/runs/${r29cCur.id}/retry`, { method: 'POST', body: JSON.stringify({ mode: 'continue_stage' }) })).data.run.id
+      );
+      assert.equal(r29cCur.status, 'completed');
+      assert.equal(fs.readFileSync(path.join(ws29c, 's1.calls'), 'utf8').length, 1);
+      assert.equal(fs.readFileSync(path.join(ws29c, 's2.calls'), 'utf8').trim().split('\n').length, 2);
+      const s3Calls = fs.readFileSync(path.join(ws29c, 's3.calls'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+      assert.equal(s3Calls.length, 3);
+      assert.ok(s3Calls.every((x) => x.prevS2 && x.ref1 && x.ref2));
+
+      // 29D: Upstream audit output inheritance (dev -> audit -> summary)
+      await setMockCliAgent(
+        baseUrl,
+        'p29-dev',
+        'P29 Dev',
+        'dev',
+        "require('fs').appendFileSync('dev.calls','x');console.log('DEV_IMPL_55')"
+      );
+      await setMockCliAgent(
+        baseUrl,
+        'p29-audit',
+        'P29 Audit',
+        'audit',
+        "require('fs').appendFileSync('audit.calls','x');console.log('[VERDICT: APPROVE]\\nAUDIT_OK_55')"
+      );
+      await setMockCliAgent(
+        baseUrl,
+        'p29-sum',
+        'P29 Summary',
+        'summary',
+        [
+          "const fs=require('fs');",
+          "const inp=fs.readFileSync(0,'utf8');",
+          "fs.appendFileSync('sum.calls',JSON.stringify({dev:inp.includes('DEV=DEV_IMPL_55'),la:inp.includes('LA=[VERDICT: APPROVE]')&&inp.includes('AUDIT_OK_55'),prev:inp.includes('PREV=[VERDICT: APPROVE]'),refA:inp.includes('REFA=[VERDICT: APPROVE]')})+'\\n');",
+          "if(fs.readFileSync('sum.calls','utf8').trim().split('\\n').length<3)process.exit(6);",
+          "console.log('SUMMARY_DONE_55');",
+        ].join('')
+      );
+      await apiJson(baseUrl, '/api/pipelines', {
+        method: 'POST',
+        body: JSON.stringify({
+          id: 'p29-audit-chain',
+          name: 'P29 Audit Chain',
+          purpose: 'custom',
+          requiresDeliverableFiles: false,
+          defaultMaxRounds: 1,
+          steps: [
+            { id: 'dev', name: 'Dev', stepType: 'work', agentId: 'p29-dev', promptTemplate: '{{input}}' },
+            { id: 'audit', name: 'Audit', stepType: 'audit', agentId: 'p29-audit', promptTemplate: 'CHECK {{prev_output}}' },
+            { id: 'summary', name: 'Summary', stepType: 'work', agentId: 'p29-sum', promptTemplate: 'DEV={{step.dev.output}} LA={{last_audit}} PREV={{prev_output}} REFA={{step.audit.output}}' },
+          ],
+        }),
+      });
+      const ws29d = path.join(ws29, 'case-d');
+      fs.mkdirSync(ws29d, { recursive: true });
+      let r29dCur = await waitForRunEnd(
+        baseUrl,
+        (await apiJson(baseUrl, '/api/runs', { method: 'POST', body: JSON.stringify({ pipelineId: 'p29-audit-chain', workspaceDir: ws29d, input: 'audit-chain' }) })).data.run.id
+      );
+      assert.equal(r29dCur.status, 'failed');
+      assert.equal(r29dCur.currentStepId, 'summary');
+      for (let k = 0; k < 2; k += 1) {
+        r29dCur = await waitForRunEnd(
+          baseUrl,
+          (await apiJson(baseUrl, `/api/runs/${r29dCur.id}/retry`, { method: 'POST', body: JSON.stringify({ mode: 'continue_stage' }) })).data.run.id
+        );
+      }
+      assert.equal(r29dCur.status, 'completed');
+      assert.equal(fs.readFileSync(path.join(ws29d, 'dev.calls'), 'utf8').length, 1);
+      assert.equal(fs.readFileSync(path.join(ws29d, 'audit.calls'), 'utf8').length, 1);
+      const sumCalls = fs.readFileSync(path.join(ws29d, 'sum.calls'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+      assert.equal(sumCalls.length, 3);
+      assert.ok(sumCalls.every((x) => x.dev && x.la && x.prev && x.refA));
+
+      // 29E: Template edit + template delete during consecutive retries preserves v1 frozen snapshot & upstream output
+      await setMockCliAgent(
+        baseUrl,
+        'p29-tpl-second',
+        'P29 Tpl Second',
+        'second',
+        [
+          "const fs=require('fs');",
+          "const inp=fs.readFileSync(0,'utf8');",
+          "fs.appendFileSync('tpl.calls',JSON.stringify({model:process.env.AI_COMBAZATION_MODEL,v1:inp.includes('PROMPT_V1'),prev:inp.includes('CHAIN_TOKEN_941')})+'\\n');",
+          "if(fs.readFileSync('tpl.calls','utf8').trim().split('\\n').length<3)process.exit(4);",
+          "console.log('TPL_DONE');",
+        ].join(''),
+        { cliModel: 'model-A' }
+      );
+      const p29Tpl = await apiJson(baseUrl, '/api/pipelines', {
+        method: 'POST',
+        body: JSON.stringify({
+          id: 'p29-tpl-mut',
+          name: 'P29 Tpl Mut',
+          purpose: 'custom',
+          defaultMaxRounds: 1,
+          steps: [
+            { id: 'source', name: 'Source', stepType: 'work', agentId: 'p29-source', promptTemplate: 'TOKEN_V1 {{input}}' },
+            { id: 'second', name: 'Second', stepType: 'work', agentId: 'p29-tpl-second', promptTemplate: 'PROMPT_V1 PREV={{prev_output}} REF={{step.source.output}}' },
+          ],
+        }),
+      });
+      assert.equal(p29Tpl.status, 201);
+      const ws29e = path.join(ws29, 'case-e');
+      fs.mkdirSync(ws29e, { recursive: true });
+      let r29eCur = await waitForRunEnd(
+        baseUrl,
+        (await apiJson(baseUrl, '/api/runs', {
+          method: 'POST',
+          body: JSON.stringify({
+            pipelineId: 'p29-tpl-mut',
+            workspaceDir: ws29e,
+            input: 'tpl-mut',
+            stepOverrides: { second: { modelOverride: 'model-single-run-29' } },
+          }),
+        })).data.run.id
+      );
+      assert.equal(r29eCur.status, 'failed');
+      // Edit template to V2 before retry #1
+      await apiJson(baseUrl, '/api/pipelines/p29-tpl-mut', {
+        method: 'PUT',
+        body: JSON.stringify({
+          steps: [
+            { id: 'source', name: 'Source V2', stepType: 'work', agentId: 'p29-source', promptTemplate: 'V2 {{input}}' },
+            { id: 'second', name: 'Second V2', stepType: 'work', agentId: 'p29-tpl-second', promptTemplate: 'PROMPT_V2 {{prev_output}}' },
+          ],
+        }),
+      });
+      r29eCur = await waitForRunEnd(
+        baseUrl,
+        (await apiJson(baseUrl, `/api/runs/${r29eCur.id}/retry`, { method: 'POST', body: JSON.stringify({ mode: 'continue_stage' }) })).data.run.id
+      );
+      assert.equal(r29eCur.status, 'failed');
+      // Delete template completely before retry #2
+      await apiJson(baseUrl, '/api/pipelines/p29-tpl-mut', { method: 'DELETE' });
+      r29eCur = await waitForRunEnd(
+        baseUrl,
+        (await apiJson(baseUrl, `/api/runs/${r29eCur.id}/retry`, { method: 'POST', body: JSON.stringify({ mode: 'continue_stage' }) })).data.run.id
+      );
+      assert.equal(r29eCur.status, 'completed');
+      assert.equal(r29eCur.pipelineVersion, 1);
+      const tplCalls = fs.readFileSync(path.join(ws29e, 'tpl.calls'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+      assert.equal(tplCalls.length, 3);
+      assert.ok(tplCalls.every((x) => x.model === 'model-single-run-29' && x.v1 && x.prev));
+
+      // 29F: Hub restart + deleted root ancestor + legacy compatibility + missing/cyclic parent guard
+      const p29RestartDataDir = makeTempDir('combazation-p29-restart-');
+      const ws29f = path.join(ws29, 'case-f');
+      fs.mkdirSync(ws29f, { recursive: true });
+      let hubR1 = spawn(process.execPath, [bundlePath, '--port', '0', '--data-dir', p29RestartDataDir, '--no-open'], {
+        cwd: rootDir,
+        windowsHide: true,
+      });
+      let r1Id;
+      let r0Id;
+      let legacyChainChildId;
+      let legacyMissingId;
+      let legacyCycleId;
+      try {
+        const restartUrl1 = await waitForUrl(hubR1);
+        await setMockCliAgent(
+          restartUrl1,
+          'p29r-source',
+          'P29R Source',
+          'source',
+          "require('fs').appendFileSync('r-source.calls','x');console.log('RESTART_TOKEN_314')"
+        );
+        await setMockCliAgent(
+          restartUrl1,
+          'p29r-second',
+          'P29R Second',
+          'second',
+          [
+            "const fs=require('fs');",
+            "const inp=fs.readFileSync(0,'utf8');",
+            "fs.appendFileSync('r-second.calls',JSON.stringify({prev:inp.includes('PREV=RESTART_TOKEN_314'),ref:inp.includes('REF=RESTART_TOKEN_314')})+'\\n');",
+            "if(fs.readFileSync('r-second.calls','utf8').trim().split('\\n').length<3)process.exit(4);",
+            "console.log('RESTART_DONE_314');",
+          ].join('')
+        );
+        await apiJson(restartUrl1, '/api/pipelines', {
+          method: 'POST',
+          body: JSON.stringify({
+            id: 'p29r-pipe',
+            name: 'P29R Pipe',
+            purpose: 'custom',
+            defaultMaxRounds: 1,
+            steps: [
+              { id: 'source', name: 'Source', stepType: 'work', agentId: 'p29r-source', promptTemplate: '{{input}}' },
+              { id: 'second', name: 'Second', stepType: 'work', agentId: 'p29r-second', promptTemplate: 'PREV={{prev_output}} REF={{step.source.output}}' },
+            ],
+          }),
+        });
+        const r0 = await waitForRunEnd(
+          restartUrl1,
+          (await apiJson(restartUrl1, '/api/runs', { method: 'POST', body: JSON.stringify({ pipelineId: 'p29r-pipe', workspaceDir: ws29f, input: 'restart-test' }) })).data.run.id
+        );
+        assert.equal(r0.status, 'failed');
+        r0Id = r0.id;
+        const r1 = await waitForRunEnd(
+          restartUrl1,
+          (await apiJson(restartUrl1, `/api/runs/${r0.id}/retry`, { method: 'POST', body: JSON.stringify({ mode: 'continue_stage' }) })).data.run.id
+        );
+        assert.equal(r1.status, 'failed');
+        r1Id = r1.id;
+
+        // Permanently delete root ancestor r0 while r1 still exists
+        const delR0 = await apiJson(restartUrl1, `/api/runs/${r0Id}?permanent=true&confirmed=true`, { method: 'DELETE' });
+        assert.equal(delR0.status, 200);
+      } finally {
+        hubR1.kill();
+        await new Promise((res) => hubR1.once('exit', () => res()));
+      }
+
+      // While Hub is stopped, seed legacy run records & valid-empty-output run record into runs/*.json
+      const runsDir29 = path.join(p29RestartDataDir, 'runs');
+      const r1File = JSON.parse(fs.readFileSync(path.join(runsDir29, `${r1Id}.json`), 'utf8'));
+      const legacyRootId = 'run_p29_legacy_root';
+      legacyChainChildId = 'run_p29_legacy_child';
+      legacyMissingId = 'run_p29_legacy_missing';
+      legacyCycleId = 'run_p29_legacy_cycle_b';
+      const legacyCycleAId = 'run_p29_legacy_cycle_a';
+      const validEmptyRunId = 'run_p29_valid_empty';
+
+      const baseLegacy = {
+        ...structuredClone(r1File),
+        pipelineSnapshot: undefined,
+        continuationState: undefined,
+        isLegacyCompat: true,
+        status: 'failed',
+        currentStepId: 'second',
+      };
+      const emptySnap = structuredClone(r1File.pipelineSnapshot);
+      emptySnap.steps = [
+        { ...emptySnap.steps[0], id: 'source', name: 'Source' },
+        { ...emptySnap.steps[1], id: 'second', name: 'Second', promptTemplate: 'PREV=[{{prev_output}}] REF=[{{step.source.output}}]' },
+      ];
+      fs.writeFileSync(
+        path.join(runsDir29, `${validEmptyRunId}.json`),
+        JSON.stringify({
+          ...structuredClone(r1File),
+          id: validEmptyRunId,
+          sourceRunId: undefined,
+          pipelineSnapshot: emptySnap,
+          continuationState: {
+            schemaVersion: 1,
+            stepOutputs: {
+              source: {
+                stepId: 'source',
+                round: 1,
+                role: 'assistant',
+                content: '',
+                sourceRunId: validEmptyRunId,
+                recordedAt: new Date().toISOString(),
+              },
+            },
+            prevOutput: {
+              stepId: 'source',
+              round: 1,
+              content: '',
+              sourceRunId: validEmptyRunId,
+              recordedAt: new Date().toISOString(),
+            },
+          },
+          status: 'failed',
+          currentStepId: 'second',
+          messages: [],
+        })
+      );
+      fs.writeFileSync(
+        path.join(runsDir29, `${legacyRootId}.json`),
+        JSON.stringify({
+          ...baseLegacy,
+          id: legacyRootId,
+          sourceRunId: undefined,
+          messages: [
+            {
+              id: 'msg_leg_1',
+              runId: legacyRootId,
+              stepId: 'source',
+              round: 1,
+              fromAgentId: 'p29r-source',
+              toAgentId: 'hub',
+              role: 'assistant',
+              content: 'RESTART_TOKEN_314',
+              timestamp: new Date().toISOString(),
+            },
+          ],
+        })
+      );
+      fs.writeFileSync(
+        path.join(runsDir29, `${legacyChainChildId}.json`),
+        JSON.stringify({
+          ...baseLegacy,
+          id: legacyChainChildId,
+          sourceRunId: legacyRootId,
+          messages: [],
+        })
+      );
+      fs.writeFileSync(
+        path.join(runsDir29, `${legacyMissingId}.json`),
+        JSON.stringify({
+          ...baseLegacy,
+          id: legacyMissingId,
+          sourceRunId: 'run_does_not_exist_999',
+          messages: [],
+        })
+      );
+      fs.writeFileSync(
+        path.join(runsDir29, `${legacyCycleAId}.json`),
+        JSON.stringify({
+          ...baseLegacy,
+          id: legacyCycleAId,
+          sourceRunId: legacyCycleId,
+          messages: [],
+        })
+      );
+      fs.writeFileSync(
+        path.join(runsDir29, `${legacyCycleId}.json`),
+        JSON.stringify({
+          ...baseLegacy,
+          id: legacyCycleId,
+          sourceRunId: legacyCycleAId,
+          messages: [],
+        })
+      );
+
+      const hubR2 = spawn(process.execPath, [bundlePath, '--port', '0', '--data-dir', p29RestartDataDir, '--no-open'], {
+        cwd: rootDir,
+        windowsHide: true,
+      });
+      try {
+        const restartUrl2 = await waitForUrl(hubR2);
+        // Restarted Hub resumes r1 even though r0 was permanently deleted
+        const r2Res = await apiJson(restartUrl2, `/api/runs/${r1Id}/retry`, {
+          method: 'POST',
+          body: JSON.stringify({ mode: 'continue_stage' }),
+        });
+        assert.equal(r2Res.status, 201);
+        const r2Done = await waitForRunEnd(restartUrl2, r2Res.data.run.id);
+        assert.equal(r2Done.status, 'completed');
+        assert.equal(fs.readFileSync(path.join(ws29f, 'r-source.calls'), 'utf8').length, 1);
+        const rCalls = fs.readFileSync(path.join(ws29f, 'r-second.calls'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+        assert.equal(rCalls.length, 3);
+        assert.ok(rCalls.every((x) => x.prev && x.ref));
+
+        // Legacy run without continuationState recovers from existing sourceRunId ancestor
+        const legOkRes = await apiJson(restartUrl2, `/api/runs/${legacyChainChildId}/retry`, {
+          method: 'POST',
+          body: JSON.stringify({ mode: 'continue_stage' }),
+        });
+        assert.equal(legOkRes.status, 201);
+        const legOkDone = await waitForRunEnd(restartUrl2, legOkRes.data.run.id);
+        assert.equal(legOkDone.status, 'completed');
+        const rCallsAfterLeg = fs.readFileSync(path.join(ws29f, 'r-second.calls'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+        assert.equal(rCallsAfterLeg.length, 4);
+        assert.equal(rCallsAfterLeg[3].prev, true);
+        assert.equal(rCallsAfterLeg[3].ref, true);
+
+        // Missing sourceRunId ancestor must reject with 400 instead of silently passing empty string
+        const legMissingRes = await apiJson(restartUrl2, `/api/runs/${legacyMissingId}/retry`, {
+          method: 'POST',
+          body: JSON.stringify({ mode: 'continue_stage' }),
+        });
+        assert.equal(legMissingRes.status, 400, 'Missing upstream context must fail explicitly with 400');
+        assert.ok(
+          (legMissingRes.data?.error || '').includes('缺少必要的历史上下文') &&
+            (legMissingRes.data?.error || '').includes('run_does_not_exist_999')
+        );
+
+        // Cyclic sourceRunId (A <-> B) must terminate cleanly and reject with 400
+        const legCycleRes = await apiJson(restartUrl2, `/api/runs/${legacyCycleId}/retry`, {
+          method: 'POST',
+          body: JSON.stringify({ mode: 'continue_stage' }),
+        });
+        assert.equal(legCycleRes.status, 400, 'Cyclic sourceRunId with missing output must terminate and reject with 400');
+        assert.ok((legCycleRes.data?.error || '').includes('循环引用'));
+
+        // Valid empty string ("") upstream output must survive consecutive continue_stage retries without false missing-history error
+        let emptyCur = validEmptyRunId;
+        for (let k = 0; k < 2; k += 1) {
+          const emptyRetryRes = await apiJson(restartUrl2, `/api/runs/${emptyCur}/retry`, {
+            method: 'POST',
+            body: JSON.stringify({ mode: 'continue_stage' }),
+          });
+          assert.equal(emptyRetryRes.status, 201, 'Valid empty upstream output must not be rejected as missing history');
+          const emptyDone = await waitForRunEnd(restartUrl2, emptyRetryRes.data.run.id);
+          assert.equal(emptyDone.status, 'completed');
+          assert.equal(emptyDone.continuationState?.stepOutputs?.source?.content, '');
+          const dispatchMsg = emptyDone.messages.find((m) => m.role === 'system' && m.stepId === 'second');
+          assert.ok(dispatchMsg && dispatchMsg.content.includes('PREV=[] REF=[]'), 'Valid empty string must render cleanly across retries');
+          emptyCur = emptyDone.id;
+        }
+        assert.equal(fs.readFileSync(path.join(ws29f, 'r-source.calls'), 'utf8').length, 1);
+      } finally {
+        hubR2.kill();
+        await new Promise((res) => hubR2.once('exit', () => res()));
+        try {
+          fs.rmSync(p29RestartDataDir, { recursive: true, force: true });
+        } catch {
+          // Ignore Windows cleanup locks
+        }
+      }
+
+      fs.rmSync(ws29, { recursive: true, force: true });
+      console.log('[test] PASS Scenario 29: P2.0.2 Consecutive Retry Persistence, Audit Inheritance, Restart & Legacy Safety');
+    }
   } finally {
     hubProc.kill();
   }
@@ -3056,7 +3615,7 @@ process.stdin.on('end', () => {
     }
   }
 
-  console.log('\nALL 28 REGRESSION SCENARIOS + P2.0.1 EDGE/GATE + P1.6.2 STABILITY + V2 BINARY SMOKE TESTS PASSED!');
+  console.log('\nALL 29 REGRESSION SCENARIOS + P2.0.2 CONSECUTIVE RETRY + P2.0.1 EDGE/GATE + P1.6.2 STABILITY + V2 BINARY SMOKE TESTS PASSED!');
 }
 
 runTests().catch((err) => {

@@ -475,6 +475,37 @@ export interface DeliverySummary {
   reviewIssues?: CodeReviewIssue[];
 }
 
+export interface PersistedStepOutput {
+  stepId: string;
+  round: number;
+  role: 'assistant' | 'audit';
+  content: string;
+  verdict?: AuditVerdict;
+  sourceRunId: string;
+  recordedAt: string;
+}
+
+export interface RunContinuationState {
+  schemaVersion: 1;
+  stepOutputs: Record<string, PersistedStepOutput>;
+  byRound?: Record<string, Record<string, PersistedStepOutput>>;
+  prevOutput?: {
+    stepId: string;
+    round: number;
+    content: string;
+    sourceRunId: string;
+    recordedAt?: string;
+  };
+  lastAudit?: {
+    stepId: string;
+    round: number;
+    verdict?: AuditVerdict;
+    content: string;
+    sourceRunId: string;
+    recordedAt?: string;
+  };
+}
+
 export interface RunRecord {
   id: string;
   projectId?: string;
@@ -515,6 +546,7 @@ export interface RunRecord {
   pipelineVersion?: number;
   pipelineSnapshot?: PipelineRunSnapshot;
   nodeExecutions?: NodeExecutionRecord[];
+  continuationState?: RunContinuationState;
   isLegacyCompat?: boolean;
   initiatorAgentId: string;
   input: string;
