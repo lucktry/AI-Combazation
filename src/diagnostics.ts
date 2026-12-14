@@ -270,6 +270,28 @@ export function classifyRunError(
     );
   }
 
+  if (
+    run.status === 'review_failed' &&
+    (/自动化测试未通过|测试执行结果/.test(rawError) || run.delivery?.testStatus === 'failed')
+  ) {
+    const failedTest = run.delivery?.latestTestResult;
+    const detailLine = failedTest
+      ? `测试命令 \`${failedTest.command}\` 返回退出码 ${failedTest.exitCode}，门禁已拦截自动通过。`
+      : '自动化测试未通过或缺少测试结果，门禁已拦截自动通过。';
+    return make(
+      'test_failed',
+      '自动化测试未通过，已拦截自动放行。',
+      detailLine,
+      '请根据最新测试输出修复失败用例后重试，或交由审计官接管修复；若确认放行风险请人工明确确认。',
+      [
+        { id: 'continue_from_stage', label: '从失败阶段继续', primary: true },
+        { id: 'keep_changes_retry', label: '保留已有修改重新执行' },
+        { id: 'inspect_workspace', label: '检查工作目录' },
+        { id: 'view_logs', label: '查看详细日志' },
+      ]
+    );
+  }
+
   if (run.status === 'review_failed' || /review_failed|VERDICT|审计.*未通过/i.test(rawError)) {
     return make(
       'audit_rejected',

@@ -564,28 +564,28 @@ export function buildPipelineRunSnapshot(params: {
   policy: PipelineRunSnapshot['policy'];
 }): PipelineRunSnapshot {
   const agentMap = new Map(params.agents.map((a) => [a.id, a]));
-  const seenBindingIds = new Set<string>();
-  const agentBindings: SnapshotAgentBinding[] = [];
+  const knownSecrets = params.agents
+    .map((a) => a.config.apiKey)
+    .filter((k): k is string => Boolean(k && k.trim()));
 
-  for (const step of params.resolvedSteps) {
-    const ag = agentMap.get(step.agentId);
-    if (!ag || seenBindingIds.has(ag.id)) continue;
-    seenBindingIds.add(ag.id);
-
+  const makeBinding = (ag: AgentConfig, step?: PipelineStep): SnapshotAgentBinding => {
     const effectiveModel =
-      step.modelOverride?.trim() ||
+      step?.modelOverride?.trim() ||
       ag.config.model?.trim() ||
       ag.config.cliModel?.trim() ||
       undefined;
     const effectiveReasoningEffort =
-      step.reasoningEffortOverride?.trim() ||
+      step?.reasoningEffortOverride?.trim() ||
       ag.config.reasoningEffort?.trim() ||
       ag.config.codexReasoningEffort?.trim() ||
       ag.config.dshReasoningEffort?.trim() ||
       undefined;
+    const rawSysPrompt = step?.systemPromptOverride?.trim() || ag.systemPrompt?.trim() || '';
+    const effectiveSystemPrompt = rawSysPrompt ? redactSecrets(rawSysPrompt, knownSecrets) : undefined;
     const ro = evaluateAgentReadOnlyCapability(ag);
-
-    agentBindings.push({
+    return {
+      stepId: step?.id,
+      stepName: step?.name,
       agentId: ag.id,
       agentName: ag.name,
       role: ag.role,
@@ -594,14 +594,35 @@ export function buildPipelineRunSnapshot(params: {
       providerId: ag.config.apiProviderId || ag.config.dshProvider || ag.config.apiFormat,
       effectiveModel,
       effectiveReasoningEffort,
+      effectiveSystemPrompt,
       readOnlyCapability: ro.capability,
       credentialRef: sanitizeCredentialRef(ag),
-    });
+    };
+  };
+
+  // Record bindings per step (NO deduplication by agentId) so each node freezes its exact model/effort/systemPrompt
+  const agentBindings: SnapshotAgentBinding[] = [];
+  for (const step of params.resolvedSteps) {
+    const ag = agentMap.get(step.agentId);
+    if (!ag) continue;
+    agentBindings.push(makeBinding(ag, step));
   }
 
-  const knownSecrets = params.agents
-    .map((a) => a.config.apiKey)
-    .filter((k): k is string => Boolean(k && k.trim()));
+  let finalReviewerBinding: SnapshotAgentBinding | undefined;
+  const finalRevId = params.policy.finalReviewerAgentId?.trim();
+  if (finalRevId) {
+    const revAg = agentMap.get(finalRevId);
+    if (revAg) {
+      finalReviewerBinding = makeBinding(revAg, {
+        id: 'final-audit',
+        name: '独立最终复审',
+        agentId: revAg.id,
+        promptTemplate: '',
+        stepType: 'audit',
+        readOnly: true,
+      });
+    }
+  }
 
   const sanitizeStep = (step: PipelineStep): PipelineStep => ({
     ...structuredClone(step),
@@ -626,6 +647,7 @@ export function buildPipelineRunSnapshot(params: {
     capabilities: structuredClone(params.capabilities),
     steps: params.resolvedSteps.map(sanitizeStep),
     agentBindings,
+    finalReviewerBinding,
     policy: {
       ...params.policy,
       testCommand: params.policy.testCommand

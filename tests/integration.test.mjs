@@ -2592,6 +2592,416 @@ async function runTests() {
       assert.ok(!secMd.includes(secretKey), 'Markdown export must NEVER contain plain apiKey');
 
       console.log('[test] PASS Scenario 27: P2.0 Custom Workflows, Precedence, Capabilities, Snapshot Freeze & MCP Consistency');
+
+      // =========================================================================
+      // P2.0.1 Scenario 28: Node Test Gate, Frozen Snapshot Retry/Resume, Model Drift Lock & RO Guard
+      // =========================================================================
+      const ws28 = makeTempDir('combazation-s28-');
+      const trace28Path = path.join(ws28, 'invocations.jsonl');
+      const failOnce28Path = path.join(ws28, 'fail-once.flag');
+      const mock28Script = path.join(ws28, 'mock28.cjs');
+      fs.writeFileSync(
+        mock28Script,
+        `
+const fs = require('fs');
+const tracePath = ${JSON.stringify(trace28Path)};
+const failOncePath = ${JSON.stringify(failOnce28Path)};
+let input = '';
+process.stdin.setEncoding('utf8');
+process.stdin.on('data', (c) => { input += c; });
+process.stdin.on('end', () => {
+  const model = process.env.AI_COMBAZATION_MODEL || '';
+  const effort = process.env.AI_COMBAZATION_REASONING_EFFORT || '';
+  fs.appendFileSync(tracePath, JSON.stringify({ model, effort, inputHead: input.slice(0, 180) }) + '\\n', 'utf8');
+  if (input.includes('PAUSE_WAIT')) {
+    setTimeout(() => { console.log('SLOW_DONE model=' + model); process.exit(0); }, 1100);
+    return;
+  }
+  if (input.includes('V1_STEP2_FAIL') && !fs.existsSync(failOncePath)) {
+    fs.writeFileSync(failOncePath, '1', 'utf8');
+    console.error('Simulated step-2 transient failure');
+    process.exit(1);
+    return;
+  }
+  if (process.argv.includes('--approve')) {
+    console.log('[VERDICT: APPROVE]\\nLooks fine from auditor');
+    process.exit(0);
+    return;
+  }
+  console.log('OK model=' + model + ' effort=' + effort);
+  process.exit(0);
+});
+`.trimStart(),
+        'utf8'
+      );
+
+      await apiJson(baseUrl, '/api/agents', {
+        method: 'POST',
+        body: JSON.stringify({
+          id: 'p28-worker-cli',
+          name: 'P28 Worker',
+          role: '开发工程师',
+          adapter: 'cli',
+          config: {
+            cliPreset: 'custom',
+            cliCommand: process.execPath,
+            cliArgs: [mock28Script],
+            cliInputMode: 'stdin',
+            cliModel: 'model-A',
+            model: 'model-A',
+            reasoningEffort: 'medium',
+            cliTimeoutSec: 30,
+          },
+          systemPrompt: 'ORIG_WORKER_SYS',
+        }),
+      });
+      await apiJson(baseUrl, '/api/agents', {
+        method: 'POST',
+        body: JSON.stringify({
+          id: 'p28-audit-cli',
+          name: 'P28 Auditor',
+          role: '代码审计员',
+          adapter: 'cli',
+          config: {
+            cliPreset: 'custom',
+            cliCommand: process.execPath,
+            cliArgs: [mock28Script, '--approve'],
+            cliInputMode: 'stdin',
+            cliModel: 'audit-model-1',
+            model: 'audit-model-1',
+            reasoningEffort: 'high',
+            cliTimeoutSec: 30,
+          },
+          systemPrompt: 'ORIG_AUDIT_SYS',
+        }),
+      });
+      await apiJson(baseUrl, '/api/agents', {
+        method: 'POST',
+        body: JSON.stringify({
+          id: 'p28-ro-codex',
+          name: 'P28 RO Codex',
+          role: '只读审计',
+          adapter: 'cli',
+          config: {
+            cliPreset: 'codex',
+            codexSandbox: 'read-only',
+            codexBinPath: path.join(ws28, 'nonexistent-codex.exe'),
+            cliModel: 'gpt-6.3-astra',
+            cliTimeoutSec: 30,
+          },
+          systemPrompt: 'RO_CODEX_SYS',
+        }),
+      });
+
+      // 28A: Step-level testCommand failure (exit=7) blocks APPROVE in both regular audit & final-audit
+      await apiJson(baseUrl, '/api/pipelines', {
+        method: 'POST',
+        body: JSON.stringify({
+          id: 'p28-step-gate',
+          name: 'P28 Step Test Gate',
+          purpose: 'code_dev',
+          requiresDeliverableFiles: false,
+          defaultMaxRounds: 1,
+          defaultAutoFinalFix: true,
+          defaultMaxFinalFixRounds: 1,
+          steps: [
+            {
+              id: 'work',
+              name: '开发',
+              stepType: 'work',
+              agentId: 'p28-worker-cli',
+              promptTemplate: 'STEP_GATE_WORK {{input}}',
+            },
+            {
+              id: 'audit',
+              name: '审计',
+              stepType: 'audit',
+              agentId: 'p28-audit-cli',
+              testCommand: 'node -e "process.exit(7)"',
+              loopTargetStepId: 'work',
+              onFailure: 'loop',
+              promptTemplate: 'STEP_GATE_AUDIT {{prev_output}}',
+            },
+          ],
+        }),
+      });
+      const r28GateFail = await apiJson(baseUrl, '/api/runs', {
+        method: 'POST',
+        body: JSON.stringify({
+          pipelineId: 'p28-step-gate',
+          workspaceDir: ws28,
+          input: '门禁拦截测试',
+        }),
+      });
+      assert.equal(r28GateFail.status, 201);
+      const gateFailRun = await waitForRunEnd(baseUrl, r28GateFail.data.run.id);
+      assert.equal(gateFailRun.status, 'review_failed', 'Failing step testCommand MUST block completion even when AI approves');
+      assert.equal(gateFailRun.errorInfo?.category, 'test_failed', 'errorInfo.category must classify test failure clearly');
+      assert.equal(gateFailRun.delivery?.latestTestResult?.exitCode, 7);
+      assert.equal(gateFailRun.finalizationHistory?.length, 1, 'Auto-finalize should execute 1 round then stop when test remains failing');
+      assert.equal(gateFailRun.finalizationHistory[0].testExitCode, 7);
+      assert.equal(gateFailRun.finalizationHistory[0].reviewVerdict, 'APPROVE', 'Final audit saw APPROVE yet failing test blocked auto-completion');
+
+      // Explicit run testCommand=0 overrides failing step testCommand -> completes
+      const r28RunTestOverride = await apiJson(baseUrl, '/api/runs', {
+        method: 'POST',
+        body: JSON.stringify({
+          pipelineId: 'p28-step-gate',
+          workspaceDir: ws28,
+          input: '运行级测试覆盖节点级测试',
+          testCommand: 'node -e "process.exit(0)"',
+        }),
+      });
+      const gateOverrideRun = await waitForRunEnd(baseUrl, r28RunTestOverride.data.run.id);
+      assert.equal(gateOverrideRun.status, 'completed');
+
+      // Manual forceApproved takeover still works and sets forceApproved=true
+      const r28Takeover = await apiJson(baseUrl, `/api/runs/${gateFailRun.id}/takeover`, {
+        method: 'POST',
+        body: JSON.stringify({ action: 'approve', note: 'S28 人工强行放行', confirmed: true }),
+      });
+      assert.equal(r28Takeover.status, 200);
+      assert.equal(r28Takeover.data.run.status, 'completed');
+      assert.equal(r28Takeover.data.run.forceApproved, true);
+
+      // 28B: Recovery from frozen snapshot preserves single-run overrides, v1 prompts & deleted templates
+      await apiJson(baseUrl, '/api/pipelines', {
+        method: 'POST',
+        body: JSON.stringify({
+          id: 'p28-snap-pipe',
+          name: 'P28 Snapshot Pipe',
+          purpose: 'general',
+          defaultMaxRounds: 1,
+          steps: [
+            { id: 'step-1', name: '步骤一', stepType: 'work', agentId: 'p28-worker-cli', promptTemplate: 'V1_STEP1 {{input}}' },
+            { id: 'step-2', name: '步骤二', stepType: 'work', agentId: 'p28-worker-cli', promptTemplate: 'V1_STEP2_FAIL {{prev_output}}' },
+          ],
+        }),
+      });
+      const r28FailStart = await apiJson(baseUrl, '/api/runs', {
+        method: 'POST',
+        body: JSON.stringify({
+          pipelineId: 'p28-snap-pipe',
+          workspaceDir: ws28,
+          input: '快照恢复测试',
+          stepOverrides: {
+            'step-1': { modelOverride: 'model-only-this-run', reasoningEffortOverride: 'xhigh' },
+          },
+        }),
+      });
+      assert.equal(r28FailStart.status, 201);
+      const r28Fail = await waitForRunEnd(baseUrl, r28FailStart.data.run.id);
+      assert.equal(r28Fail.status, 'failed');
+
+      // Mutate template to v2 AND mutate global worker model AFTER run failed
+      const rPipeV2 = await apiJson(baseUrl, '/api/pipelines/p28-snap-pipe', {
+        method: 'PUT',
+        body: JSON.stringify({
+          steps: [
+            { id: 'step-1', name: 'V2-1', stepType: 'work', agentId: 'p28-worker-cli', promptTemplate: 'V2_EDITED_STEP1 {{input}}' },
+            { id: 'step-2', name: 'V2-2', stepType: 'work', agentId: 'p28-worker-cli', promptTemplate: 'V2_EDITED_STEP2 {{prev_output}}' },
+            { id: 'step-3', name: 'V2-3', stepType: 'work', agentId: 'p28-worker-cli', promptTemplate: 'V2_EDITED_STEP3' },
+          ],
+        }),
+      });
+      assert.equal(rPipeV2.status, 200);
+      const rWorkerMut = await apiJson(baseUrl, '/api/agents/p28-worker-cli', {
+        method: 'PUT',
+        body: JSON.stringify({
+          config: {
+            cliPreset: 'custom',
+            cliCommand: process.execPath,
+            cliArgs: [mock28Script],
+            cliInputMode: 'stdin',
+            cliModel: 'model-MUTATED',
+            model: 'model-MUTATED',
+            reasoningEffort: 'medium',
+            cliTimeoutSec: 30,
+          },
+        }),
+      });
+      assert.equal(rWorkerMut.status, 200);
+
+      const traceOffsetBeforeCont = fs.readFileSync(trace28Path, 'utf8').split(/\r?\n/).filter(Boolean).length;
+      const r28ContStart = await apiJson(baseUrl, `/api/runs/${r28Fail.id}/retry`, {
+        method: 'POST',
+        body: JSON.stringify({ mode: 'continue_stage' }),
+      });
+      assert.equal(r28ContStart.status, 201);
+      const r28Cont = await waitForRunEnd(baseUrl, r28ContStart.data.run.id);
+      assert.equal(r28Cont.status, 'completed');
+      assert.equal(r28Cont.pipelineVersion, 1, 'continue_stage must keep original v1 pipelineVersion');
+      const contTraces = fs.readFileSync(trace28Path, 'utf8').split(/\r?\n/).filter(Boolean).slice(traceOffsetBeforeCont).map((l) => JSON.parse(l));
+      assert.equal(contTraces.length, 1, 'continue_stage at step-2 must only run step-2 and must NOT add v2 step-3');
+      assert.ok(contTraces[0].inputHead.includes('V1_STEP2_FAIL'), 'Must use frozen V1 prompt');
+      assert.ok(contTraces[0].inputHead.includes('model-only-this-run'), 'Must preserve step-1 prevOutput from snapshot');
+      assert.equal(contTraces[0].model, 'model-A', 'step-2 must use frozen model-A instead of model-MUTATED');
+
+      // Now DELETE the template entirely, then retry keep_changes and extend_timeout
+      const rDelSnap = await apiJson(baseUrl, '/api/pipelines/p28-snap-pipe', { method: 'DELETE' });
+      assert.equal(rDelSnap.status, 200);
+      const rNewDeleted = await apiJson(baseUrl, '/api/runs', {
+        method: 'POST',
+        body: JSON.stringify({ pipelineId: 'p28-snap-pipe', workspaceDir: ws28, input: 'deleted template' }),
+      });
+      assert.equal(rNewDeleted.status, 404, 'New run against deleted pipeline must still reject with 404');
+
+      const traceOffsetBeforeKeep = fs.readFileSync(trace28Path, 'utf8').split(/\r?\n/).filter(Boolean).length;
+      const r28KeepStart = await apiJson(baseUrl, `/api/runs/${r28Fail.id}/retry`, {
+        method: 'POST',
+        body: JSON.stringify({ mode: 'keep_changes' }),
+      });
+      assert.equal(r28KeepStart.status, 201, 'keep_changes after template deletion must succeed via snapshot');
+      const r28Keep = await waitForRunEnd(baseUrl, r28KeepStart.data.run.id);
+      assert.equal(r28Keep.status, 'completed');
+      const keepTraces = fs.readFileSync(trace28Path, 'utf8').split(/\r?\n/).filter(Boolean).slice(traceOffsetBeforeKeep).map((l) => JSON.parse(l));
+      assert.equal(keepTraces.length, 2);
+      assert.equal(keepTraces[0].model, 'model-only-this-run', 'Must keep single-run modelOverride after template deletion');
+      assert.equal(keepTraces[0].effort, 'xhigh');
+      assert.equal(keepTraces[1].model, 'model-A');
+
+      const r28ExtStart = await apiJson(baseUrl, `/api/runs/${r28Fail.id}/retry`, {
+        method: 'POST',
+        body: JSON.stringify({ mode: 'extend_timeout', timeoutSec: 45 }),
+      });
+      assert.equal(r28ExtStart.status, 201, 'extend_timeout after template deletion must succeed via snapshot');
+      const r28Ext = await waitForRunEnd(baseUrl, r28ExtStart.data.run.id);
+      assert.equal(r28Ext.status, 'completed');
+      assert.equal(r28Ext.pipelineSnapshot?.policy?.timeoutSec, 45);
+
+      // 28C: Pause model drift lock, two steps sharing same agent, read-only downgrade guard & Markdown breakdown
+      const rWorkerReset = await apiJson(baseUrl, '/api/agents/p28-worker-cli', {
+        method: 'PUT',
+        body: JSON.stringify({
+          config: {
+            cliPreset: 'custom',
+            cliCommand: process.execPath,
+            cliArgs: [mock28Script],
+            cliInputMode: 'stdin',
+            cliModel: 'model-A',
+            model: 'model-A',
+            reasoningEffort: 'medium',
+            cliTimeoutSec: 30,
+          },
+        }),
+      });
+      assert.equal(rWorkerReset.status, 200);
+      await apiJson(baseUrl, '/api/pipelines', {
+        method: 'POST',
+        body: JSON.stringify({
+          id: 'p28-pause-pipe',
+          name: 'P28 Pause Lock Pipe',
+          purpose: 'general',
+          defaultMaxRounds: 1,
+          steps: [
+            { id: 'step-slow', name: '慢节点', stepType: 'work', agentId: 'p28-worker-cli', modelOverride: 'model-alpha', promptTemplate: 'PAUSE_WAIT {{input}}' },
+            { id: 'step-fast', name: '快节点', stepType: 'work', agentId: 'p28-worker-cli', modelOverride: 'model-beta', promptTemplate: 'FAST_FOLLOW {{prev_output}}' },
+          ],
+        }),
+      });
+      const traceOffsetBeforePause = fs.readFileSync(trace28Path, 'utf8').split(/\r?\n/).filter(Boolean).length;
+      const r28PauseStart = await apiJson(baseUrl, '/api/runs', {
+        method: 'POST',
+        body: JSON.stringify({ pipelineId: 'p28-pause-pipe', workspaceDir: ws28, input: '暂停锁定' }),
+      });
+      assert.equal(r28PauseStart.status, 201);
+      await new Promise((r) => setTimeout(r, 250));
+      const pauseRes = await apiJson(baseUrl, `/api/runs/${r28PauseStart.data.run.id}/pause`, { method: 'POST' });
+      assert.equal(pauseRes.status, 200);
+      // Wait for paused state after in-flight step-slow settles
+      const pDeadline = Date.now() + 8000;
+      let pausedRun = null;
+      while (Date.now() < pDeadline) {
+        pausedRun = (await apiJson(baseUrl, `/api/runs/${r28PauseStart.data.run.id}`)).data.run;
+        if (pausedRun.status === 'paused') break;
+        await new Promise((r) => setTimeout(r, 150));
+      }
+      assert.equal(pausedRun?.status, 'paused', 'Run must pause cleanly between steps');
+      assert.equal(pausedRun.pipelineSnapshot?.agentBindings?.length, 2, 'Two nodes sharing one agent must store 2 frozen bindings');
+
+      // Mutate global agent default AND delete template while paused
+      const rWorkerGamma = await apiJson(baseUrl, '/api/agents/p28-worker-cli', {
+        method: 'PUT',
+        body: JSON.stringify({
+          config: {
+            cliPreset: 'custom',
+            cliCommand: process.execPath,
+            cliArgs: [mock28Script],
+            cliInputMode: 'stdin',
+            cliModel: 'model-GAMMA',
+            model: 'model-GAMMA',
+            reasoningEffort: 'medium',
+            cliTimeoutSec: 30,
+          },
+        }),
+      });
+      assert.equal(rWorkerGamma.status, 200);
+      const rDelPause = await apiJson(baseUrl, '/api/pipelines/p28-pause-pipe', { method: 'DELETE' });
+      assert.equal(rDelPause.status, 200);
+
+      const resumeRes = await apiJson(baseUrl, `/api/runs/${r28PauseStart.data.run.id}/resume`, { method: 'POST' });
+      assert.equal(resumeRes.status, 200);
+      const r28PauseDone = await waitForRunEnd(baseUrl, r28PauseStart.data.run.id);
+      assert.equal(r28PauseDone.status, 'completed');
+      const pauseTraces = fs.readFileSync(trace28Path, 'utf8').split(/\r?\n/).filter(Boolean).slice(traceOffsetBeforePause).map((l) => JSON.parse(l));
+      assert.equal(pauseTraces.length, 2);
+      assert.equal(pauseTraces[0].model, 'model-alpha');
+      assert.equal(pauseTraces[1].model, 'model-beta', 'step-fast after resume MUST stay locked to model-beta, NOT model-GAMMA');
+
+      const md28 = await (await fetch(`${baseUrl}/api/runs/${r28PauseDone.id}/export`)).text();
+      assert.ok(md28.includes('## 节点执行明细'), 'Markdown export must include node execution breakdown');
+      assert.ok(md28.includes('model-alpha') && md28.includes('model-beta'));
+
+      // Read-only capability downgrade guard during pause
+      await apiJson(baseUrl, '/api/pipelines', {
+        method: 'POST',
+        body: JSON.stringify({
+          id: 'p28-ro-guard',
+          name: 'P28 RO Guard',
+          purpose: 'general',
+          defaultMaxRounds: 1,
+          steps: [
+            { id: 's1', name: '等待', stepType: 'work', agentId: 'p28-worker-cli', promptTemplate: 'PAUSE_WAIT {{input}}' },
+            { id: 's2', name: '只读审计', stepType: 'audit', agentId: 'p28-ro-codex', promptTemplate: 'CHECK {{prev_output}}' },
+          ],
+        }),
+      });
+      const r28RoStart = await apiJson(baseUrl, '/api/runs', {
+        method: 'POST',
+        body: JSON.stringify({ pipelineId: 'p28-ro-guard', workspaceDir: ws28, input: '只读校验' }),
+      });
+      await new Promise((r) => setTimeout(r, 250));
+      await apiJson(baseUrl, `/api/runs/${r28RoStart.data.run.id}/pause`, { method: 'POST' });
+      const roDeadline = Date.now() + 8000;
+      while (Date.now() < roDeadline) {
+        const cur = (await apiJson(baseUrl, `/api/runs/${r28RoStart.data.run.id}`)).data.run;
+        if (cur.status === 'paused') break;
+        await new Promise((r) => setTimeout(r, 150));
+      }
+      const rRoDowngrade = await apiJson(baseUrl, '/api/agents/p28-ro-codex', {
+        method: 'PUT',
+        body: JSON.stringify({
+          config: {
+            cliPreset: 'custom',
+            cliCommand: process.execPath,
+            cliArgs: [mock28Script, '--approve'],
+            cliInputMode: 'stdin',
+            cliTimeoutSec: 30,
+          },
+        }),
+      });
+      assert.equal(rRoDowngrade.status, 200);
+      await apiJson(baseUrl, `/api/runs/${r28RoStart.data.run.id}/resume`, { method: 'POST' });
+      const r28RoDone = await waitForRunEnd(baseUrl, r28RoStart.data.run.id);
+      assert.equal(r28RoDone.status, 'failed', 'Relaxing frozen read-only preset after pause must fail instead of silently downgrading permissions');
+      assert.ok(
+        (r28RoDone.error || '').includes('变更') ||
+          (r28RoDone.error || '').includes('禁止') ||
+          (r28RoDone.error || '').includes('只读')
+      );
+
+      fs.rmSync(ws28, { recursive: true, force: true });
+      console.log('[test] PASS Scenario 28: P2.0.1 Step Test Gate, Frozen Snapshot Retry, Pause Model Drift Lock & RO Guard');
     }
   } finally {
     hubProc.kill();
@@ -2646,7 +3056,7 @@ async function runTests() {
     }
   }
 
-  console.log('\nALL 27 REGRESSION SCENARIOS + P2.0 CUSTOM WORKFLOW + P1.6.2 STABILITY + V2 BINARY SMOKE TESTS PASSED!');
+  console.log('\nALL 28 REGRESSION SCENARIOS + P2.0.1 EDGE/GATE + P1.6.2 STABILITY + V2 BINARY SMOKE TESTS PASSED!');
 }
 
 runTests().catch((err) => {

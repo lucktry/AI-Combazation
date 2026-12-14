@@ -293,6 +293,8 @@ export interface PipelineConfig {
 }
 
 export interface SnapshotAgentBinding {
+  stepId?: string;
+  stepName?: string;
   agentId: string;
   agentName: string;
   role: string;
@@ -301,6 +303,7 @@ export interface SnapshotAgentBinding {
   providerId?: string;
   effectiveModel?: string;
   effectiveReasoningEffort?: string;
+  effectiveSystemPrompt?: string;
   readOnlyCapability?: ReadOnlyCapability;
   credentialRef?: string;
 }
@@ -319,6 +322,7 @@ export interface PipelineRunSnapshot {
   capabilities: PipelineCapabilities;
   steps: PipelineStep[];
   agentBindings: SnapshotAgentBinding[];
+  finalReviewerBinding?: SnapshotAgentBinding;
   policy: {
     maxRounds: number;
     finalFixByAuditor: boolean;
