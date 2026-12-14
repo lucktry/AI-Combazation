@@ -1292,6 +1292,347 @@ async function runTests() {
       assert.equal(mcpDisc.data.controlMode, 'external_controlled');
       console.log('[test] PASS Scenarios 18 & 19: Multi-member same client, model prefs/providers & MCP external-control policy');
     }
+
+    // P1.6 Scenario 20: API Account Cache Isolation & Non-Clobbering Prefs
+    {
+      const isoServer = http.createServer((req, res) => {
+        res.setHeader('Content-Type', 'application/json');
+        const auth = String(req.headers.authorization || '');
+        if (req.method === 'GET' && req.url?.endsWith('/models')) {
+          if (auth.includes('key-account-AAA')) {
+            res.end(JSON.stringify({ data: [{ id: 'model-from-aaa' }] }));
+            return;
+          }
+          if (auth.includes('key-account-BBB')) {
+            res.end(JSON.stringify({ data: [{ id: 'model-from-bbb' }] }));
+            return;
+          }
+          res.statusCode = 401;
+          res.end(JSON.stringify({ error: { message: 'unauthorized' } }));
+          return;
+        }
+        res.statusCode = 404;
+        res.end('{}');
+      });
+      await new Promise((resolve) => isoServer.listen(0, '127.0.0.1', resolve));
+      const isoPort = isoServer.address().port;
+      const isoUrl = `http://127.0.0.1:${isoPort}/v1`;
+      try {
+        const discA = await apiJson(baseUrl, '/api/models/discover', {
+          method: 'POST',
+          body: JSON.stringify({ adapter: 'api', apiFormat: 'openai', apiBaseUrl: isoUrl, apiKey: 'key-account-AAA' }),
+        });
+        assert.equal(discA.status, 200);
+        assert.equal(discA.data.models[0].id, 'model-from-aaa');
+
+        // Different key on same Base URL MUST NOT hit account A's cache!
+        const discB = await apiJson(baseUrl, '/api/models/discover', {
+          method: 'POST',
+          body: JSON.stringify({ adapter: 'api', apiFormat: 'openai', apiBaseUrl: isoUrl, apiKey: 'key-account-BBB' }),
+        });
+        assert.equal(discB.status, 200);
+        assert.equal(discB.data.models[0].id, 'model-from-bbb');
+      } finally {
+        await new Promise((resolve) => isoServer.close(resolve));
+      }
+
+      // After server shutdown, cached fallback stays strictly isolated per API key!
+      const cacheA = await apiJson(baseUrl, '/api/models/discover', {
+        method: 'POST',
+        body: JSON.stringify({ adapter: 'api', apiFormat: 'openai', apiBaseUrl: isoUrl, apiKey: 'key-account-AAA' }),
+      });
+      const cacheB = await apiJson(baseUrl, '/api/models/discover', {
+        method: 'POST',
+        body: JSON.stringify({ adapter: 'api', apiFormat: 'openai', apiBaseUrl: isoUrl, apiKey: 'key-account-BBB' }),
+      });
+      const cacheC = await apiJson(baseUrl, '/api/models/discover', {
+        method: 'POST',
+        body: JSON.stringify({ adapter: 'api', apiFormat: 'openai', apiBaseUrl: isoUrl, apiKey: 'key-account-CCC' }),
+      });
+      assert.equal(cacheA.data.fromCache, true);
+      assert.equal(cacheA.data.models[0].id, 'model-from-aaa');
+      assert.equal(cacheB.data.fromCache, true);
+      assert.equal(cacheB.data.models[0].id, 'model-from-bbb');
+      assert.equal(cacheC.data.ok, false, 'Uncached key C must NOT hit key A or key B cache');
+
+      // Non-clobbering prefs: favorite -> customDisplayName -> isUserDefault preserve all earlier flags
+      await apiJson(baseUrl, '/api/models/prefs', {
+        method: 'PUT',
+        body: JSON.stringify({ provider: 'codex', modelId: 'gpt-6.2-sol', favorite: true }),
+      });
+      await apiJson(baseUrl, '/api/models/prefs', {
+        method: 'PUT',
+        body: JSON.stringify({ provider: 'codex', modelId: 'gpt-6.2-sol', customDisplayName: 'Sol 架构师' }),
+      });
+      const defPref = await apiJson(baseUrl, '/api/models/prefs', {
+        method: 'PUT',
+        body: JSON.stringify({ provider: 'codex', modelId: 'gpt-6.2-sol', isUserDefault: true }),
+      });
+      assert.equal(defPref.data.pref.favorite, true, 'Setting isUserDefault must preserve favorite');
+      assert.equal(defPref.data.pref.customDisplayName, 'Sol 架构师', 'Setting isUserDefault must preserve customDisplayName');
+      assert.equal(defPref.data.pref.isUserDefault, true);
+      console.log('[test] PASS Scenario 20: Per-account API model cache isolation & non-clobbering preferences');
+    }
+
+    // P1.6 Scenario 21: Round Bounds Validation, 1+1 / 3+2 / 5+3 Caps & Project Defaults Persistence
+    {
+      // Out-of-bounds / non-integer validation
+      for (const badPayload of [
+        { pipelineId: 'dev-audit-loop', input: 'bad rounds 0', maxRoundsOverride: 0 },
+        { pipelineId: 'dev-audit-loop', input: 'bad rounds 11', maxRoundsOverride: 11 },
+        { pipelineId: 'dev-audit-loop', input: 'bad rounds float', maxRoundsOverride: 2.5 },
+        { pipelineId: 'dev-audit-loop', input: 'bad final 0', maxRoundsOverride: 3, maxFinalFixRoundsOverride: 0 },
+        { pipelineId: 'dev-audit-loop', input: 'bad final 6', maxRoundsOverride: 3, maxFinalFixRoundsOverride: 6 },
+      ]) {
+        const badRes = await apiJson(baseUrl, '/api/runs', { method: 'POST', body: JSON.stringify(badPayload) });
+        assert.equal(badRes.status, 400, `Expected HTTP 400 for invalid round payload ${JSON.stringify(badPayload)}`);
+      }
+
+      // Test 1+1, 3+2, 5+3 exact round caps via simulated dev + auditor rejecting until exhausted
+      const combos = [
+        { dev: 1, fin: 1 },
+        { dev: 3, fin: 2 },
+        { dev: 5, fin: 3 },
+      ];
+      for (const c of combos) {
+        const wsCombo = makeTempDir(`combazation-combo-${c.dev}-${c.fin}-`);
+        await setMockCliAgent(
+          baseUrl,
+          'deepseek-fish',
+          '大肥鱼 DeepSeek',
+          '开发工程师',
+          "const fs=require('fs');const cur=Number(fs.existsSync('cnt.txt')?fs.readFileSync('cnt.txt','utf8'):0)+1;fs.writeFileSync('cnt.txt',String(cur));console.log('dev round '+cur);"
+        );
+        await setMockCliAgent(
+          baseUrl,
+          'gpt-astra',
+          'GPT 6.3 Astra',
+          '代码审计员',
+          "const fs=require('fs');if(fs.existsSync('cnt.txt')){const cur=fs.readFileSync('cnt.txt','utf8');fs.writeFileSync('fix_'+Date.now()+'.txt',cur);}console.log('[VERDICT: REJECT]\\nNeeds fix.');",
+          { codexSandbox: 'read-only' }
+        );
+        const startC = await apiJson(baseUrl, '/api/runs', {
+          method: 'POST',
+          body: JSON.stringify({
+            pipelineId: 'dev-audit-loop',
+            input: `验证 ${c.dev}+${c.fin} 轮次组合`,
+            workspaceDir: wsCombo,
+            maxRoundsOverride: c.dev,
+            finalFixByAuditor: true,
+            maxFinalFixRoundsOverride: c.fin,
+          }),
+        });
+        assert.equal(startC.status, 201);
+        const doneC = await waitForRunEnd(baseUrl, startC.data.run.id);
+        assert.equal(doneC.maxRounds, c.dev);
+        assert.equal(doneC.round, c.dev, `Dev rounds should stop at ${c.dev}`);
+        assert.equal(doneC.finalFixMaxRounds, c.fin);
+        assert.equal(doneC.finalizationHistory?.length, c.fin, `Finalization rounds should stop at ${c.fin}`);
+        assert.equal(doneC.status, 'review_failed');
+        fs.rmSync(wsCombo, { recursive: true, force: true });
+      }
+
+      // Project default rounds persistence & inheritance
+      const projRoundDir = makeTempDir('combazation-proj-rounds-');
+      await setMockCliAgent(baseUrl, 'gpt-astra', 'GPT 6.3 Astra', '代码审计员', "console.log('[VERDICT: APPROVE]\\nOK');", {
+        codexSandbox: 'read-only',
+      });
+      const prCreated = (
+        await apiJson(baseUrl, '/api/projects', {
+          method: 'POST',
+          body: JSON.stringify({ name: '轮次默认项目', path: projRoundDir }),
+        })
+      ).data.project;
+      const prUpdated = await apiJson(baseUrl, `/api/projects/${prCreated.id}`, {
+        method: 'PUT',
+        body: JSON.stringify({ defaultMaxRounds: 4, defaultAutoFinalFix: true, defaultMaxFinalFixRounds: 3 }),
+      });
+      assert.equal(prUpdated.status, 200);
+      assert.equal(prUpdated.data.project.defaultMaxRounds, 4);
+
+      const inheritedRunStart = await apiJson(baseUrl, '/api/runs', {
+        method: 'POST',
+        body: JSON.stringify({
+          pipelineId: 'dev-audit-loop',
+          input: '继承项目默认轮次测试',
+          projectId: prCreated.id,
+          workspaceDir: projRoundDir,
+        }),
+      });
+      const inheritedRun = await waitForRunEnd(baseUrl, inheritedRunStart.data.run.id);
+      assert.equal(inheritedRun.maxRounds, 4);
+      assert.equal(inheritedRun.finalFixMaxRounds, 3);
+      fs.rmSync(projRoundDir, { recursive: true, force: true });
+      console.log('[test] PASS Scenario 21: Round validation, 1+1 / 3+2 / 5+3 caps & project default round persistence');
+    }
+
+    // P1.6 Scenario 22: Soft Delete, Restore, Running-Task Guard, Batch Ops & Disk Source Safety
+    {
+      const safeWs = makeTempDir('combazation-safe-delete-');
+      const sourceFile = path.join(safeWs, 'important_src.txt');
+      fs.writeFileSync(sourceFile, 'KEEP_THIS_SOURCE_FILE', 'utf8');
+
+      // Slow mock agent to test running-task delete rejection
+      await setMockCliAgent(
+        baseUrl,
+        'deepseek-fish',
+        '大肥鱼 DeepSeek',
+        '开发工程师',
+        'setTimeout(() => console.log("finished slowly"), 1500);'
+      );
+      const runSlowStart = await apiJson(baseUrl, '/api/runs', {
+        method: 'POST',
+        body: JSON.stringify({
+          pipelineId: 'direct-relay',
+          input: '运行中禁删与安全软删除测试',
+          workspaceDir: safeWs,
+          targetAgentOverride: 'deepseek-fish',
+        }),
+      });
+      const runSlowId = runSlowStart.data.run.id;
+
+      // Attempting to delete while running MUST fail with 400
+      const delRunning = await apiJson(baseUrl, `/api/runs/${runSlowId}`, { method: 'DELETE' });
+      assert.equal(delRunning.status, 400, 'Running task must not be deletable before stopping');
+
+      const slowDone = await waitForRunEnd(baseUrl, runSlowId);
+      assert.equal(slowDone.status, 'completed');
+
+      // Soft delete -> moves to trashedRuns; important_src.txt MUST remain untouched
+      const softRes = await apiJson(baseUrl, `/api/runs/${runSlowId}`, { method: 'DELETE' });
+      assert.equal(softRes.status, 200);
+      assert.ok(softRes.data.run?.deletedAt, 'Soft deleted run must have deletedAt timestamp');
+      const stateAfterSoft = (await apiJson(baseUrl, '/api/state')).data;
+      assert.ok(!stateAfterSoft.runs.some((r) => r.id === runSlowId), 'Soft deleted run must leave active runs list');
+      assert.ok(stateAfterSoft.trashedRuns.some((r) => r.id === runSlowId), 'Soft deleted run must appear in trashedRuns');
+      assert.equal(fs.readFileSync(sourceFile, 'utf8'), 'KEEP_THIS_SOURCE_FILE', 'Source file must NEVER be touched by soft delete');
+
+      // Undo / restore
+      const restoreRes = await apiJson(baseUrl, `/api/runs/${runSlowId}/restore`, { method: 'POST', body: '{}' });
+      assert.equal(restoreRes.status, 200);
+      const stateAfterRestore = (await apiJson(baseUrl, '/api/state')).data;
+      assert.ok(stateAfterRestore.runs.some((r) => r.id === runSlowId), 'Restored run must return to active runs list');
+
+      // Create second run, test batch archive -> delete -> permanent_delete confirmation gate
+      const run2Start = await apiJson(baseUrl, '/api/runs', {
+        method: 'POST',
+        body: JSON.stringify({
+          pipelineId: 'direct-relay',
+          input: '批量归档删除测试二',
+          workspaceDir: safeWs,
+          targetAgentOverride: 'deepseek-fish',
+        }),
+      });
+      const run2Done = await waitForRunEnd(baseUrl, run2Start.data.run.id);
+      const batchArch = await apiJson(baseUrl, '/api/runs/batch', {
+        method: 'POST',
+        body: JSON.stringify({ runIds: [runSlowId, run2Done.id], action: 'archive' }),
+      });
+      assert.equal(batchArch.status, 200);
+      assert.equal(batchArch.data.processed.length, 2);
+
+      const batchDel = await apiJson(baseUrl, '/api/runs/batch', {
+        method: 'POST',
+        body: JSON.stringify({ runIds: [runSlowId, run2Done.id], action: 'delete' }),
+      });
+      assert.equal(batchDel.status, 200);
+      assert.equal(batchDel.data.processed.length, 2);
+
+      const permUnconfirmed = await apiJson(baseUrl, '/api/runs/batch', {
+        method: 'POST',
+        body: JSON.stringify({ runIds: [runSlowId, run2Done.id], action: 'permanent_delete', confirmed: false }),
+      });
+      assert.equal(permUnconfirmed.status, 400, 'Permanent delete must require confirmed=true');
+
+      const permConfirmed = await apiJson(baseUrl, '/api/runs/batch', {
+        method: 'POST',
+        body: JSON.stringify({ runIds: [runSlowId, run2Done.id], action: 'permanent_delete', confirmed: true }),
+      });
+      assert.equal(permConfirmed.status, 200);
+      assert.equal(permConfirmed.data.processed.length, 2);
+
+      // Source file on disk STILL untouched after permanent delete!
+      assert.equal(fs.readFileSync(sourceFile, 'utf8'), 'KEEP_THIS_SOURCE_FILE', 'Disk project source files must NEVER be deleted');
+      fs.rmSync(safeWs, { recursive: true, force: true });
+      console.log('[test] PASS Scenario 22: Soft delete, restore, running-task guard, batch ops & disk source safety');
+    }
+
+    // P1.6 Scenario 23 & 24: Runtime Round Control, Anti-Loop Alerts & Path Check API
+    {
+      const loopWs = makeTempDir('combazation-antiloop-');
+      // Dev makes ZERO file changes; Auditor repeats identical rejection reason every round
+      await setMockCliAgent(
+        baseUrl,
+        'deepseek-fish',
+        '大肥鱼 DeepSeek',
+        '开发工程师',
+        "console.log('analyzed codebase with zero file modifications');"
+      );
+      await setMockCliAgent(
+        baseUrl,
+        'gpt-astra',
+        'GPT 6.3 Astra',
+        '代码审计员',
+        "console.log('[VERDICT: REJECT]\\nNull reference bug remains in main entry function line 42');",
+        { codexSandbox: 'read-only' }
+      );
+
+      const loopStart = await apiJson(baseUrl, '/api/runs', {
+        method: 'POST',
+        body: JSON.stringify({
+          pipelineId: 'dev-audit-loop',
+          input: '防死循环检测与轮次控制验收',
+          workspaceDir: loopWs,
+          maxRoundsOverride: 3,
+          finalFixByAuditor: false,
+        }),
+      });
+      const loopRunId = loopStart.data.run.id;
+      const loopDone = await waitForRunEnd(baseUrl, loopRunId);
+      assert.equal(loopDone.status, 'review_failed');
+      assert.ok(Array.isArray(loopDone.loopAlerts) && loopDone.loopAlerts.length >= 2, 'Expected anti-loop alerts');
+      assert.ok(loopDone.loopAlerts.some((a) => a.type === 'no_file_change'), 'Must detect consecutive rounds with no file changes');
+      assert.ok(loopDone.loopAlerts.some((a) => a.type === 'repeated_audit_issue'), 'Must detect repeated identical audit rejection issues');
+
+      // Runtime round-control validation & history recording
+      const invalidCtrl = await apiJson(baseUrl, `/api/runs/${loopRunId}/round-control`, {
+        method: 'POST',
+        body: JSON.stringify({ action: 'set_rounds', maxRounds: 99 }),
+      });
+      assert.equal(invalidCtrl.status, 400);
+
+      const addCtrl = await apiJson(baseUrl, `/api/runs/${loopRunId}/round-control`, {
+        method: 'POST',
+        body: JSON.stringify({ action: 'add_round' }),
+      });
+      assert.equal(addCtrl.status, 200);
+      assert.equal(addCtrl.data.run.maxRounds, 4);
+      assert.ok(
+        addCtrl.data.run.messages.some((m) => String(m.content).includes('追加 1 轮开发机会')),
+        'Round control actions must be recorded into task history'
+      );
+
+      // Path check endpoint
+      const okPath = await apiJson(baseUrl, '/api/system/check-path', {
+        method: 'POST',
+        body: JSON.stringify({ path: loopWs }),
+      });
+      assert.equal(okPath.status, 200);
+      assert.equal(okPath.data.ok, true);
+      assert.equal(okPath.data.exists, true);
+      assert.equal(okPath.data.writable, true);
+
+      const badPath = await apiJson(baseUrl, '/api/system/check-path', {
+        method: 'POST',
+        body: JSON.stringify({ path: path.join(loopWs, 'does-not-exist-subdir') }),
+      });
+      assert.equal(badPath.status, 200);
+      assert.equal(badPath.data.ok, false);
+      assert.equal(badPath.data.exists, false);
+
+      fs.rmSync(loopWs, { recursive: true, force: true });
+      console.log('[test] PASS Scenarios 23 & 24: Runtime round control history, anti-loop alerts & path check API');
+    }
   } finally {
     hubProc.kill();
   }
@@ -1345,7 +1686,7 @@ async function runTests() {
     }
   }
 
-  console.log('\nALL 19 REGRESSION SCENARIOS + MODEL DISCOVERY + V2 BINARY SMOKE TESTS PASSED!');
+  console.log('\nALL 24 REGRESSION SCENARIOS + P1.6 WORKBENCH + V2 BINARY SMOKE TESTS PASSED!');
 }
 
 runTests().catch((err) => {

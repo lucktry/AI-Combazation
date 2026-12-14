@@ -328,9 +328,12 @@ export function createDefaultSettings(): AppSettings {
     rightPanelWidth: 380,
     leftSidebarCollapsed: false,
     lastCollabMode: 'auto_dev_audit',
+    defaultMaxRounds: 3,
     autoFinalFixByAuditor: true,
     defaultMaxFinalFixRounds: 2,
     defaultFinalReviewerId: '',
+    recentWorkspaceDirs: [],
+    favoriteWorkspaceDirs: [],
   };
 }
 
@@ -632,13 +635,30 @@ export class Store {
   }
 
   touchProjectByPath(dirPath: string): ProjectRecord | undefined {
-    if (!dirPath || !Array.isArray(this.config.projects)) return undefined;
-    const norm = path.resolve(dirPath).toLowerCase();
-    const found = this.config.projects.find((p) => path.resolve(p.path).toLowerCase() === norm);
-    if (!found) return undefined;
-    found.lastUsedAt = new Date().toISOString();
+    if (!dirPath) return undefined;
+    const norm = path.resolve(dirPath);
+    const recent = Array.isArray(this.config.settings.recentWorkspaceDirs)
+      ? this.config.settings.recentWorkspaceDirs
+      : [];
+    const nextRecent = [
+      norm,
+      ...recent.filter((p) => path.resolve(p).toLowerCase() !== norm.toLowerCase()),
+    ].slice(0, 12);
+    this.config.settings.recentWorkspaceDirs = nextRecent;
+
+    let touchedProj: ProjectRecord | undefined;
+    if (Array.isArray(this.config.projects)) {
+      const found = this.config.projects.find(
+        (p) => path.resolve(p.path).toLowerCase() === norm.toLowerCase()
+      );
+      if (found) {
+        found.lastUsedAt = new Date().toISOString();
+        found.hiddenFromRecent = false;
+        touchedProj = structuredClone(found);
+      }
+    }
     this.saveConfig();
-    return structuredClone(found);
+    return touchedProj;
   }
 
   findProjectByPath(dirPath: string): ProjectRecord | undefined {
@@ -706,8 +726,59 @@ export class Store {
     return found ? this.enrichRun(found) : undefined;
   }
 
-  listRuns(limit = 50): RunRecord[] {
+  softDeleteRun(id: string): RunRecord | undefined {
+    const found = this.runsCache.get(id);
+    if (!found) return undefined;
+    if (found.status === 'running' || found.status === 'paused' || found.status === 'waiting_input') {
+      throw new Error('运行中或暂停中的任务不能直接删除，请先中止任务');
+    }
+    const updated = structuredClone(found);
+    updated.deletedAt = new Date().toISOString();
+    updated.pinned = false;
+    updated.updatedAt = new Date().toISOString();
+    this.saveRun(updated);
+    return this.getRun(id);
+  }
+
+  restoreRun(id: string): RunRecord | undefined {
+    const found = this.runsCache.get(id);
+    if (!found) return undefined;
+    const updated = structuredClone(found);
+    delete updated.deletedAt;
+    updated.updatedAt = new Date().toISOString();
+    this.saveRun(updated);
+    return this.getRun(id);
+  }
+
+  /**
+   * Permanently removes run metadata and checkpoints from app data dir ONLY.
+   * NEVER touches workspaceDir or user project source files on disk!
+   */
+  permanentDeleteRun(id: string): boolean {
+    const found = this.runsCache.get(id);
+    if (!found) return false;
+    if (found.status === 'running' || found.status === 'paused' || found.status === 'waiting_input') {
+      throw new Error('运行中或暂停中的任务不能永久删除，请先中止任务');
+    }
+    this.runsCache.delete(id);
+    const jsonPath = path.join(this.runsDir, `${id}.json`);
+    if (fs.existsSync(jsonPath)) {
+      fs.unlinkSync(jsonPath);
+    }
+    const cpDir = path.join(this.dataDir, 'checkpoints', id);
+    if (fs.existsSync(cpDir)) {
+      fs.rmSync(cpDir, { recursive: true, force: true });
+    }
+    return true;
+  }
+
+  listRuns(limit = 50, options?: { includeDeleted?: boolean; onlyDeleted?: boolean }): RunRecord[] {
     return Array.from(this.runsCache.values())
+      .filter((r) => {
+        if (options?.onlyDeleted) return Boolean(r.deletedAt);
+        if (options?.includeDeleted) return true;
+        return !r.deletedAt;
+      })
       .sort((a, b) => {
         if (Boolean(b.pinned) !== Boolean(a.pinned)) return b.pinned ? 1 : -1;
         return (b.updatedAt || b.createdAt).localeCompare(a.updatedAt || a.createdAt);

@@ -121,9 +121,15 @@ export class ModelRegistryStore {
     }
     const next: ModelPreferenceRecord = {
       ...existing,
-      ...patch,
       provider: patch.provider,
       modelId: patch.modelId,
+      ...(patch.customDisplayName !== undefined ? { customDisplayName: patch.customDisplayName } : {}),
+      ...(patch.favorite !== undefined ? { favorite: patch.favorite } : {}),
+      ...(patch.isUserDefault !== undefined ? { isUserDefault: patch.isUserDefault } : {}),
+      ...(patch.verified !== undefined ? { verified: patch.verified } : {}),
+      ...(patch.verifiedAt !== undefined ? { verifiedAt: patch.verifiedAt } : {}),
+      ...(patch.unavailable !== undefined ? { unavailable: patch.unavailable } : {}),
+      ...(patch.unavailableReason !== undefined ? { unavailableReason: patch.unavailableReason } : {}),
     };
     this.prefs.prefs[key] = next;
     this.savePrefs();
@@ -269,14 +275,28 @@ export class ModelRegistryStore {
       }
     }
 
+    let hasExplicitUserDefault = false;
+    for (const m of byId.values()) {
+      const pref = this.getPref(m.provider, m.id);
+      if (pref?.isUserDefault === true) {
+        hasExplicitUserDefault = true;
+        break;
+      }
+    }
+
     const merged = Array.from(byId.values()).map((m) => {
       const pref = this.getPref(m.provider, m.id);
-      if (!pref) return m;
+      const effectiveDefault = hasExplicitUserDefault
+        ? pref?.isUserDefault === true
+        : Boolean(m.isDefault);
+      if (!pref) {
+        return hasExplicitUserDefault ? { ...m, isDefault: false } : m;
+      }
       return {
         ...m,
         customDisplayName: pref.customDisplayName || m.customDisplayName,
         favorite: Boolean(pref.favorite),
-        isDefault: pref.isUserDefault === true ? true : m.isDefault,
+        isDefault: effectiveDefault,
         verified: pref.verified === true ? true : m.verified,
         unavailable: pref.unavailable === true ? true : m.unavailable,
         unavailableReason: pref.unavailableReason || m.unavailableReason,

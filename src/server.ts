@@ -31,6 +31,7 @@ import {
 } from './model-discovery';
 import {
   collectRoundEvidence,
+  controlRunRounds,
   duplicateRun,
   formatRunAsMarkdown,
   forwardRunMessage,
@@ -400,6 +401,7 @@ export async function startServer(
       pendingTasks: hub.listPendingTasks(),
       workspaceLocks: hub.getWorkspaceLocks(),
       runs: hub.store.listRuns(50),
+      trashedRuns: hub.store.listRuns(100, { onlyDeleted: true }),
       clipboardCandidate: hub.getLatestClipboardCandidate(),
       serverInfo: {
         url: baseUrl,
@@ -1182,7 +1184,57 @@ export async function startServer(
 
       // Runs
       if (method === 'GET' && pathname === '/api/runs') {
-        return sendJson(res, 200, { runs: hub.store.listRuns(50) });
+        const onlyDeleted = reqUrl.searchParams.get('onlyDeleted') === '1';
+        const includeDeleted = reqUrl.searchParams.get('includeDeleted') === '1';
+        return sendJson(res, 200, {
+          runs: hub.store.listRuns(100, { onlyDeleted, includeDeleted }),
+        });
+      }
+
+      if (method === 'POST' && pathname === '/api/runs/batch') {
+        const body = await readJsonBody<{
+          runIds?: string[];
+          action?: 'archive' | 'unarchive' | 'delete' | 'restore' | 'permanent_delete';
+          confirmed?: boolean;
+        }>(req);
+        const ids = Array.isArray(body.runIds) ? body.runIds.map((x) => String(x).trim()).filter(Boolean) : [];
+        if (ids.length === 0 || !body.action) {
+          return sendJson(res, 400, { error: '请先选择至少一个任务并指定批量操作' });
+        }
+        if (body.action === 'permanent_delete' && body.confirmed !== true) {
+          return sendJson(res, 400, { error: '永久删除任务需要二次确认（confirmed: true）' });
+        }
+        const processed: string[] = [];
+        const skipped: Array<{ id: string; reason: string }> = [];
+        for (const id of ids) {
+          try {
+            if (body.action === 'archive') {
+              const r = hub.store.updateRunMeta(id, { archived: true });
+              if (r) processed.push(id);
+              else skipped.push({ id, reason: '未找到任务' });
+            } else if (body.action === 'unarchive') {
+              const r = hub.store.updateRunMeta(id, { archived: false });
+              if (r) processed.push(id);
+              else skipped.push({ id, reason: '未找到任务' });
+            } else if (body.action === 'delete') {
+              const r = hub.store.softDeleteRun(id);
+              if (r) processed.push(id);
+              else skipped.push({ id, reason: '未找到任务' });
+            } else if (body.action === 'restore') {
+              const r = hub.store.restoreRun(id);
+              if (r) processed.push(id);
+              else skipped.push({ id, reason: '未找到任务' });
+            } else if (body.action === 'permanent_delete') {
+              const ok = hub.store.permanentDeleteRun(id);
+              if (ok) processed.push(id);
+              else skipped.push({ id, reason: '未找到任务' });
+            }
+          } catch (err) {
+            skipped.push({ id, reason: err instanceof Error ? err.message : String(err) });
+          }
+        }
+        broadcastUi('state:snapshot', buildStateSnapshot(req.headers.host));
+        return sendJson(res, 200, { ok: true, processed, skipped });
       }
 
       if (method === 'POST' && pathname === '/api/runs') {
@@ -1274,6 +1326,42 @@ export async function startServer(
         return sendJson(res, 200, { run: updated });
       }
 
+      if (runMatch && method === 'DELETE') {
+        const runId = decodeURIComponent(runMatch[1]);
+        const permanent = reqUrl.searchParams.get('permanent') === 'true';
+        const confirmed = reqUrl.searchParams.get('confirmed') === 'true';
+        if (permanent) {
+          if (!confirmed) {
+            return sendJson(res, 400, { error: '永久删除任务需要二次确认（confirmed=true）' });
+          }
+          try {
+            const ok = hub.store.permanentDeleteRun(runId);
+            if (!ok) return sendJson(res, 404, { error: 'Run not found' });
+            broadcastUi('state:snapshot', buildStateSnapshot(req.headers.host));
+            return sendJson(res, 200, { ok: true, permanent: true });
+          } catch (err) {
+            return sendJson(res, 400, { error: err instanceof Error ? err.message : String(err) });
+          }
+        }
+        try {
+          const deleted = hub.store.softDeleteRun(runId);
+          if (!deleted) return sendJson(res, 404, { error: 'Run not found' });
+          broadcastUi('state:snapshot', buildStateSnapshot(req.headers.host));
+          return sendJson(res, 200, { ok: true, run: deleted });
+        } catch (err) {
+          return sendJson(res, 400, { error: err instanceof Error ? err.message : String(err) });
+        }
+      }
+
+      const runRestoreMatch = pathname.match(/^\/api\/runs\/([^/]+)\/restore$/);
+      if (runRestoreMatch && method === 'POST') {
+        const runId = decodeURIComponent(runRestoreMatch[1]);
+        const restored = hub.store.restoreRun(runId);
+        if (!restored) return sendJson(res, 404, { error: 'Run not found' });
+        broadcastUi('state:snapshot', buildStateSnapshot(req.headers.host));
+        return sendJson(res, 200, { ok: true, run: restored });
+      }
+
       const runRetryMatch = pathname.match(/^\/api\/runs\/([^/]+)\/retry$/);
       if (runRetryMatch && method === 'POST') {
         const runId = decodeURIComponent(runRetryMatch[1]);
@@ -1359,7 +1447,7 @@ export async function startServer(
       }
 
       const runActionMatch = pathname.match(
-        /^\/api\/runs\/([^/]+)\/(pause|resume|abort|inject|takeover|chat|forward|summarize|duplicate)$/
+        /^\/api\/runs\/([^/]+)\/(pause|resume|abort|inject|takeover|chat|forward|summarize|duplicate|round-control)$/
       );
       if (runActionMatch && method === 'POST') {
         const runId = decodeURIComponent(runActionMatch[1]);
@@ -1433,6 +1521,25 @@ export async function startServer(
         if (action === 'duplicate') {
           const { run } = duplicateRun(hub, runId);
           return sendJson(res, 201, { run });
+        }
+        if (action === 'round-control') {
+          const body = await readJsonBody<{
+            action?: 'add_round' | 'set_rounds' | 'stop_after_round' | 'skip_to_manual' | 'trigger_auditor_fix';
+            maxRounds?: number;
+            finalFixMaxRounds?: number;
+            note?: string;
+          }>(req);
+          if (!body.action) {
+            return sendJson(res, 400, { error: 'action is required' });
+          }
+          const updated = controlRunRounds(hub, runId, {
+            action: body.action,
+            maxRounds: body.maxRounds,
+            finalFixMaxRounds: body.finalFixMaxRounds,
+            note: body.note,
+          });
+          if (!updated) return sendJson(res, 404, { error: 'Run not found' });
+          return sendJson(res, 200, { run: updated });
         }
         if (action === 'takeover') {
           const body = await readJsonBody<{
@@ -1625,6 +1732,69 @@ export async function startServer(
         }
         const info = await openInLocalEditor(dir);
         return sendJson(res, 200, info);
+      }
+
+      if (method === 'POST' && pathname === '/api/system/check-path') {
+        const body = await readJsonBody<{ path?: string }>(req);
+        const raw = body.path?.trim() || '';
+        if (!raw) {
+          return sendJson(res, 200, {
+            ok: false,
+            resolvedPath: '',
+            exists: false,
+            isDir: false,
+            writable: false,
+            message: '未输入目录路径',
+          });
+        }
+        const resolved = path.resolve(raw);
+        const exists = fs.existsSync(resolved);
+        let isDir = false;
+        let writable = false;
+        if (exists) {
+          try {
+            const st = fs.statSync(resolved);
+            isDir = st.isDirectory();
+            if (isDir) {
+              const probe = path.join(resolved, `.comb-write-check-${process.pid}-${Date.now()}.tmp`);
+              fs.writeFileSync(probe, '', 'utf8');
+              fs.unlinkSync(probe);
+              writable = true;
+            }
+          } catch {
+            writable = false;
+          }
+        } else {
+          // Check whether nearest existing ancestor directory is writable for auto-creation
+          let anc = path.dirname(resolved);
+          while (anc && anc !== path.dirname(anc) && !fs.existsSync(anc)) {
+            anc = path.dirname(anc);
+          }
+          try {
+            if (anc && fs.existsSync(anc)) {
+              fs.accessSync(anc, fs.constants.W_OK);
+              writable = true;
+            }
+          } catch {
+            writable = false;
+          }
+        }
+        return sendJson(res, 200, {
+          ok: exists && isDir && writable,
+          resolvedPath: resolved,
+          exists,
+          isDir,
+          writable,
+          message: !exists
+            ? writable
+              ? '目录尚不存在（启动时或新建时可自动创建）'
+              : '目录不存在且上级路径不可写'
+            : !isDir
+              ? '目标路径不是文件夹'
+              : writable
+                ? '目录存在且可正常读写'
+                : '目录存在但缺少写入权限',
+        });
       }
 
       if (method === 'GET' && pathname === '/api/system/browse-dirs') {

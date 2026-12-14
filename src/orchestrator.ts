@@ -557,10 +557,72 @@ function syncAndSaveRun(hub: Hub, run: RunRecord): void {
     if (latest.checkpoints && latest.checkpoints.length > (run.checkpoints || []).length) {
       run.checkpoints = latest.checkpoints;
     }
+    if (typeof latest.maxRounds === 'number' && latest.maxRounds > run.maxRounds) {
+      run.maxRounds = latest.maxRounds;
+    }
+    if (typeof latest.finalFixMaxRounds === 'number') {
+      run.finalFixMaxRounds = latest.finalFixMaxRounds;
+    }
+    if (typeof latest.finalFixByAuditor === 'boolean') {
+      run.finalFixByAuditor = latest.finalFixByAuditor;
+    }
+    if (latest.stopAfterCurrentRound !== undefined) {
+      run.stopAfterCurrentRound = latest.stopAfterCurrentRound;
+    }
+    if (latest.skipToManualReview !== undefined) {
+      run.skipToManualReview = latest.skipToManualReview;
+    }
+    if (latest.triggerAuditorFixRequested !== undefined) {
+      run.triggerAuditorFixRequested = latest.triggerAuditorFixRequested;
+    }
+    if (Array.isArray(latest.loopAlerts) && latest.loopAlerts.length > (run.loopAlerts || []).length) {
+      run.loopAlerts = latest.loopAlerts;
+    }
+    if (latest.deletedAt) {
+      run.deletedAt = latest.deletedAt;
+    }
   }
   run.updatedAt = new Date().toISOString();
   hub.store.saveRun(run);
   hub.emit('run:updated', structuredClone(run));
+}
+
+function validateRoundInt(val: unknown, label: string, min: number, max: number): number {
+  if (typeof val !== 'number' || !Number.isInteger(val) || val < min || val > max) {
+    throw new ValidationError(`${label}必须为 ${min} 到 ${max} 之间的整数（当前值：${String(val)}）`);
+  }
+  return val;
+}
+
+function normalizeAuditFingerprint(text: string): string {
+  return String(text || '')
+    .replace(/\[VERDICT:\s*(?:APPROVE|REJECT)\]/gi, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 300);
+}
+
+function pushLoopAlert(
+  hub: Hub,
+  run: RunRecord,
+  alert: {
+    type: 'no_file_change' | 'repeated_audit_issue' | 'max_rounds_reached' | 'control_action';
+    round: number;
+    message: string;
+  }
+): void {
+  run.loopAlerts = Array.isArray(run.loopAlerts) ? run.loopAlerts : [];
+  run.loopAlerts.push({
+    ...alert,
+    timestamp: new Date().toISOString(),
+  });
+  hub.appendRunLog(run.id, {
+    stepId: run.currentStepId || 'guard',
+    round: alert.round,
+    agentId: 'hub',
+    stream: alert.type === 'control_action' ? 'info' : 'stderr',
+    text: `[防死循环/调度] ${alert.message}`,
+  });
 }
 
 function appendMessage(
@@ -744,8 +806,9 @@ export function startPipelineRun(
     }
   }
 
-  const auditMax = pipeline.steps.find((s) => typeof s.maxRounds === 'number' && s.maxRounds > 0)?.maxRounds;
-  const maxRounds = Math.max(1, params.maxRoundsOverride ?? auditMax ?? (isCodeReview ? 1 : 3));
+  if (params.maxRoundsOverride !== undefined) {
+    validateRoundInt(params.maxRoundsOverride, '最大开发轮次', 1, 10);
+  }
   const initiatorAgentId = params.initiatorAgentId?.trim() || 'human';
   const runId = `run_${crypto.randomBytes(6).toString('hex')}`;
   let resolvedProject =
@@ -765,6 +828,15 @@ export function startPipelineRun(
   if (workspaceDir) {
     hub.store.touchProjectByPath(workspaceDir);
   }
+  const auditMax = pipeline.steps.find((s) => typeof s.maxRounds === 'number' && s.maxRounds > 0)?.maxRounds;
+  const maxRounds = Math.max(
+    1,
+    Math.min(
+      10,
+      params.maxRoundsOverride ??
+        (isCodeReview ? 1 : resolvedProject?.defaultMaxRounds ?? settings.defaultMaxRounds ?? auditMax ?? 3)
+    )
+  );
   const now = new Date().toISOString();
   const initialStepIdx = Math.min(
     Math.max(0, params.initialStepIndex ?? 0),
@@ -774,10 +846,22 @@ export function startPipelineRun(
   const supportsAutoFinalFix =
     !isCodeReview && pipeline.id === 'dev-audit-loop';
   const finalFixByAuditor = supportsAutoFinalFix
-    ? (params.finalFixByAuditor ?? settings.autoFinalFixByAuditor ?? true)
+    ? (params.finalFixByAuditor ?? resolvedProject?.defaultAutoFinalFix ?? settings.autoFinalFixByAuditor ?? true)
     : false;
+  if (finalFixByAuditor && params.maxFinalFixRoundsOverride !== undefined) {
+    validateRoundInt(params.maxFinalFixRoundsOverride, '审计官收尾轮次', 1, 5);
+  }
   const finalFixMaxRounds = finalFixByAuditor
-    ? Math.max(0, params.maxFinalFixRoundsOverride ?? settings.defaultMaxFinalFixRounds ?? 2)
+    ? Math.max(
+        1,
+        Math.min(
+          5,
+          params.maxFinalFixRoundsOverride ??
+            resolvedProject?.defaultMaxFinalFixRounds ??
+            settings.defaultMaxFinalFixRounds ??
+            2
+        )
+      )
     : 0;
   const finalReviewerAgentId =
     params.finalReviewerAgentId?.trim() ||
@@ -929,6 +1013,8 @@ async function executePipeline(
 
     let stepIdx = initialStepIdx;
     let prevSenderId = run.initiatorAgentId;
+    let prevChangeSignature = '';
+    let prevAuditFingerprint = '';
     let latestEvidence = await collectRoundEvidence({
       workspaceDir: run.workspaceDir,
       baselineSnapshot,
@@ -1299,6 +1385,87 @@ async function executePipeline(
         }
 
         if (!gate.passed) {
+          // Track no-file-change and repeated-audit-issue signals across rounds to warn against infinite loops
+          const curChangeSig = crypto
+            .createHash('sha1')
+            .update(`${latestEvidence.changedFiles.join(',')}|${latestEvidence.gitDiff.slice(0, 8000)}`)
+            .digest('hex');
+          const curAuditFp = normalizeAuditFingerprint(lastAudit);
+          if (run.round >= 2 && (latestEvidence.changedFiles.length === 0 || curChangeSig === prevChangeSignature)) {
+            const msg = `第 ${run.round} 轮与上一轮相比未检测到新的有效代码文件变更（可能进入无效返工）。`;
+            pushLoopAlert(hub, run, { type: 'no_file_change', round: run.round, message: msg });
+            appendMessage(hub, run, {
+              runId: run.id,
+              stepId: 'guard',
+              round: run.round,
+              fromAgentId: 'hub',
+              toAgentId: 'human',
+              role: 'system',
+              content: `⚠️ [防死循环提示] ${msg} 您可以点击上方“跳过返工进入人工验收”或“手动触发审计官接管”。`,
+              metadata: { kind: 'loop_alert', alertType: 'no_file_change' },
+            });
+            hub.emit('run:attention', { runId: run.id, title: run.title, status: run.status, error: msg });
+          }
+          if (run.round >= 2 && curAuditFp && curAuditFp === prevAuditFingerprint) {
+            const msg = `第 ${run.round} 轮出现了与上一轮相同的审计问题，已发出重复警告。`;
+            pushLoopAlert(hub, run, { type: 'repeated_audit_issue', round: run.round, message: msg });
+            appendMessage(hub, run, {
+              runId: run.id,
+              stepId: 'guard',
+              round: run.round,
+              fromAgentId: 'hub',
+              toAgentId: 'human',
+              role: 'system',
+              content: `⚠️ [重复问题提示] ${msg} 若下一轮仍无法修复，建议由审计官接管或人工介入。`,
+              metadata: { kind: 'loop_alert', alertType: 'repeated_audit_issue' },
+            });
+            hub.emit('run:attention', { runId: run.id, title: run.title, status: run.status, error: msg });
+          }
+          prevChangeSignature = curChangeSig;
+          prevAuditFingerprint = curAuditFp;
+
+          // Pull latest runtime round-control flags issued while running/paused
+          const liveRunState = hub.store.getRun(run.id);
+          if (liveRunState) {
+            run.maxRounds = liveRunState.maxRounds;
+            run.finalFixByAuditor = liveRunState.finalFixByAuditor;
+            run.finalFixMaxRounds = liveRunState.finalFixMaxRounds;
+            run.stopAfterCurrentRound = liveRunState.stopAfterCurrentRound;
+            run.skipToManualReview = liveRunState.skipToManualReview;
+            run.triggerAuditorFixRequested = liveRunState.triggerAuditorFixRequested;
+          }
+
+          if (run.skipToManualReview || run.stopAfterCurrentRound) {
+            const stopReason = run.skipToManualReview
+              ? '已按人工指令跳过后续返工，进入人工验收阶段。'
+              : `已按人工指令在第 ${run.round} 轮完成后停止自动循环，等待人工处理。`;
+            run.status = 'review_failed';
+            run.error = `${stopReason}（最新门禁结果：${gate.reason}）`;
+            run.finalOutput = lastAudit;
+            run.delivery = buildDeliverySummary(hub, run);
+            syncAndSaveRun(hub, run);
+            hub.emit('run:attention', { runId: run.id, title: run.title, status: run.status, error: run.error });
+            return structuredClone(run);
+          }
+
+          if (run.triggerAuditorFixRequested && pipeline.id === 'dev-audit-loop') {
+            const maxFixRounds = Math.max(1, run.finalFixMaxRounds ?? 2);
+            run.triggerAuditorFixRequested = false;
+            return await runFinalizationLoop({
+              hub,
+              run,
+              pipeline,
+              auditorAgent: agent,
+              initialAuditReport: lastAudit,
+              userNote: undefined,
+              baselineSnapshot,
+              maxFixRounds,
+              abortController,
+              timeoutMs,
+              timeoutOverrideMs,
+            });
+          }
+
           if (run.round < run.maxRounds && step.loopTargetStepId) {
             const targetIdx = stepIndexById.get(step.loopTargetStepId);
             if (targetIdx !== undefined) {
@@ -1327,6 +1494,11 @@ async function executePipeline(
               timeoutOverrideMs,
             });
           }
+          pushLoopAlert(hub, run, {
+            type: 'max_rounds_reached',
+            round: run.round,
+            message: `已达到开发轮次上限（${run.round}/${run.maxRounds}），自动循环已强制停止。`,
+          });
           run.status = 'review_failed';
           run.error = `经过 ${run.round}/${run.maxRounds} 轮开发与审计仍未通过（${gate.reason}），等待人工接管处理。`;
           run.finalOutput = lastAudit;
@@ -2605,6 +2777,92 @@ export async function summarizeRunCollaboration(
   }
 
   return { run: hub.store.getRun(runId) || run, summarizerAgentId: targetAgent.id };
+}
+
+export function controlRunRounds(
+  hub: Hub,
+  runId: string,
+  params: {
+    action: 'add_round' | 'set_rounds' | 'stop_after_round' | 'skip_to_manual' | 'trigger_auditor_fix';
+    maxRounds?: number;
+    finalFixMaxRounds?: number;
+    note?: string;
+  }
+): RunRecord | undefined {
+  const run = hub.store.getRun(runId);
+  if (!run) return undefined;
+
+  if (params.action === 'trigger_auditor_fix') {
+    if (run.status === 'review_failed') {
+      return takeoverRun(hub, runId, {
+        action: 'auditor_fix',
+        note: params.note || '用户手动触发审计官接管收尾修复。',
+      });
+    }
+    if (run.status === 'running' || run.status === 'paused') {
+      run.triggerAuditorFixRequested = true;
+      pushLoopAlert(hub, run, {
+        type: 'control_action',
+        round: run.round,
+        message: '用户已请求在当前步骤完成后立即转入审计官接管收尾。',
+      });
+      appendMessage(hub, run, {
+        runId: run.id,
+        stepId: 'control',
+        round: run.round,
+        fromAgentId: 'human',
+        toAgentId: 'hub',
+        role: 'system',
+        content: '[轮次控制] 用户已触发「当前步骤完成后直接由审计官接管收尾」。',
+        metadata: { kind: 'round_control', action: params.action },
+      });
+      return hub.store.getRun(runId);
+    }
+    throw new ValidationError('当前任务状态不支持触发审计官接管收尾');
+  }
+
+  let desc = '';
+  if (params.action === 'add_round') {
+    if (run.maxRounds >= 10) {
+      throw new ValidationError('最大开发轮次已达上限 10 轮，无法继续追加');
+    }
+    run.maxRounds = Math.min(10, run.maxRounds + 1);
+    run.stopAfterCurrentRound = false;
+    run.skipToManualReview = false;
+    desc = `用户追加 1 轮开发机会，当前总开发轮次上限调整为 ${run.maxRounds} 轮。`;
+  } else if (params.action === 'set_rounds') {
+    if (params.maxRounds !== undefined) {
+      const targetMax = validateRoundInt(params.maxRounds, '最大开发轮次', 1, 10);
+      if (targetMax < run.round) {
+        throw new ValidationError(`最大开发轮次不能小于当前已进行到的第 ${run.round} 轮`);
+      }
+      run.maxRounds = targetMax;
+    }
+    if (params.finalFixMaxRounds !== undefined) {
+      run.finalFixMaxRounds = validateRoundInt(params.finalFixMaxRounds, '审计官收尾轮次', 1, 5);
+      run.finalFixByAuditor = true;
+    }
+    desc = `用户调整轮次配置：开发上限 ${run.maxRounds} 轮，自动收尾上限 ${run.finalFixMaxRounds ?? 0} 轮。`;
+  } else if (params.action === 'stop_after_round') {
+    run.stopAfterCurrentRound = true;
+    desc = `用户设置「第 ${run.round} 轮完成后停止」，本轮审计结束后将停止自动返工。`;
+  } else if (params.action === 'skip_to_manual') {
+    run.skipToManualReview = true;
+    desc = '用户设置「跳过后续返工并进入人工验收」。';
+  }
+
+  pushLoopAlert(hub, run, { type: 'control_action', round: run.round, message: desc });
+  appendMessage(hub, run, {
+    runId: run.id,
+    stepId: 'control',
+    round: run.round,
+    fromAgentId: 'human',
+    toAgentId: 'hub',
+    role: 'system',
+    content: `[轮次控制] ${desc}`,
+    metadata: { kind: 'round_control', action: params.action },
+  });
+  return hub.store.getRun(runId);
 }
 
 export function duplicateRun(hub: Hub, runId: string): { run: RunRecord; completion: Promise<RunRecord> } {

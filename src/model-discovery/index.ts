@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { dispatchToAgent } from '../adapters';
 import type { Hub } from '../hub';
 import type { AgentConfig } from '../types';
@@ -72,6 +73,7 @@ export class ModelDiscoveryService {
 
   async discover(hub: Hub, req: ModelDiscoveryRequest): Promise<ModelDiscoveryResult> {
     let rawResult: ModelDiscoveryResult;
+    let authFingerprint: string | undefined;
 
     if (req.adapter === 'cli' && req.cliPreset === 'codex') {
       rawResult = await discoverCodexModels({
@@ -92,10 +94,14 @@ export class ModelDiscoveryService {
         ...req,
         apiBaseUrl,
       });
+      authFingerprint = apiKey
+        ? crypto.createHash('sha256').update(apiKey).digest('hex').slice(0, 12)
+        : 'anon';
+
       if (keyBlockedReason) {
         return {
           ok: false,
-          cacheKey: `api:${req.providerId || apiFormat}`,
+          cacheKey: `api:${req.providerId || apiFormat}:${authFingerprint}`,
           provider: req.providerId || apiFormat,
           providerLabel: providerLabel || 'REST API',
           adapter: 'api',
@@ -132,6 +138,9 @@ export class ModelDiscoveryService {
           providerLabel,
         });
       }
+
+      // Account-isolate API cache key (never let two API accounts on same Base URL share cache!)
+      rawResult.cacheKey = `${rawResult.cacheKey}:${authFingerprint}`;
     } else {
       rawResult = await discoverGenericChannelModels(hub, req);
     }
@@ -151,6 +160,7 @@ export class ModelDiscoveryService {
         adapter: rawResult.adapter,
         cliPreset: rawResult.cliPreset,
         clientVersion: clientVer,
+        authFingerprint,
         fetchedAt: rawResult.fetchedAt || new Date().toISOString(),
         source: rawResult.source,
         sourceLabel: rawResult.sourceLabel,

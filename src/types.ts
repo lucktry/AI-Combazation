@@ -84,6 +84,10 @@ export interface ProjectRecord {
   knownIssues?: string;
   preferences?: string;
   defaultRoles?: Record<string, string>;
+  defaultMaxRounds?: number;
+  defaultAutoFinalFix?: boolean;
+  defaultMaxFinalFixRounds?: number;
+  hiddenFromRecent?: boolean;
   pinned?: boolean;
   archived?: boolean;
   lastUsedAt: string;
@@ -366,6 +370,16 @@ export interface RunRecord {
   roleAssignments?: Record<string, string>;
   sourceRunId?: string;
   checkpoints?: CheckpointMeta[];
+  deletedAt?: string;
+  stopAfterCurrentRound?: boolean;
+  skipToManualReview?: boolean;
+  triggerAuditorFixRequested?: boolean;
+  loopAlerts?: Array<{
+    type: 'no_file_change' | 'repeated_audit_issue' | 'max_rounds_reached' | 'control_action';
+    round: number;
+    message: string;
+    timestamp: string;
+  }>;
   finalFixByAuditor?: boolean;
   finalFixRound?: number;
   finalFixMaxRounds?: number;
@@ -408,9 +422,12 @@ export interface AppSettings {
   lastProjectId?: string;
   lastCollabMode?: CollabMode;
   lastRoleAssignments?: Record<string, string>;
+  defaultMaxRounds?: number;
   autoFinalFixByAuditor?: boolean;
   defaultMaxFinalFixRounds?: number;
   defaultFinalReviewerId?: string;
+  recentWorkspaceDirs?: string[];
+  favoriteWorkspaceDirs?: string[];
 }
 
 export interface AppConfig {

@@ -124,9 +124,12 @@
     lastCollabMode: 'combazation.lastCollabMode',
     lastRoles: 'combazation.lastRoles',
     lastRoute: 'combazation.lastRoute',
+    maxRounds: 'combazation.maxRounds',
     finalFixByAuditor: 'combazation.finalFixByAuditor',
     finalFixMaxRounds: 'combazation.finalFixMaxRounds',
     finalReviewerId: 'combazation.finalReviewerId',
+    recentDirs: 'combazation.recentDirs',
+    favoriteDirs: 'combazation.favoriteDirs',
     draftPrompt: 'combazation.draft.prompt',
     draftTestCmd: 'combazation.draft.testCommand',
     draftReviewScope: 'combazation.draft.reviewScope',
@@ -159,6 +162,7 @@
     pipelines: [],
     projects: [],
     runs: [],
+    trashedRuns: [],
     pendingTasks: [],
     workspaceLocks: [],
     settings: {
@@ -169,6 +173,9 @@
       uiMode: 'simple',
       rightPanelWidth: 380,
       leftSidebarCollapsed: false,
+      defaultMaxRounds: 3,
+      recentWorkspaceDirs: [],
+      favoriteWorkspaceDirs: [],
     },
     serverInfo: null,
 
@@ -185,10 +192,14 @@
     sidebarQuery: '',
     historyFilter: 'all',
     historyQuery: '',
+    selectedRunIds: new Set(),
     runRoundFilter: 'all',
     previewViewport: 'desktop',
     testingAgents: new Set(),
     workspaceCache: new Map(), // runId -> workspace API response
+    pathStatus: null,
+    showDirectPathInput: false,
+    roundPopoverOpen: null, // 'dev' | 'final' | null
     chatMode: 'group', // 'group' | 'private'
     chatPrivateAgentId: '',
     chatQuote: null, // { id, author, preview } | null
@@ -214,7 +225,7 @@
       showFilesInput: false,
       showAdvanced: false,
       testCommand: readStorage('combazation.draft.testCommand', ''),
-      maxRounds: 3,
+      maxRounds: Math.min(10, Math.max(1, Number(readStorage('combazation.maxRounds', '3')) || 3)),
       timeoutMin: 15,
       includeGitDiff: true,
       finalFixByAuditor: readStorage('combazation.finalFixByAuditor', 'true') !== 'false',
@@ -252,19 +263,98 @@
     return data;
   }
 
-  function showToast(message, type = 'info') {
+  function showToast(message, type = 'info', actionOpt = null) {
     const root = document.getElementById('toastRoot');
     if (!root) return;
     const el = document.createElement('div');
     el.className = `toast toast-${type}`;
     const ic = type === 'success' ? 'checkCircle' : type === 'error' ? 'alertCircle' : 'zap';
-    el.innerHTML = `${icon(ic, 'svg-icon-sm')}<span>${escapeHtml(message)}</span>`;
+    el.innerHTML = `${icon(ic, 'svg-icon-sm')}<span style="flex:1;">${escapeHtml(message)}</span>`;
+    const actCb = actionOpt && (actionOpt.onClick || actionOpt.onAction);
+    if (actCb && typeof actCb === 'function') {
+      const btn = document.createElement('button');
+      btn.className = 'btn btn-secondary btn-xs';
+      btn.textContent = actionOpt.label || actionOpt.actionLabel || '撤销';
+      btn.onclick = () => {
+        actCb();
+        el.remove();
+      };
+      el.appendChild(btn);
+    }
     root.appendChild(el);
     setTimeout(() => {
       el.style.opacity = '0';
       el.style.transition = 'opacity 0.2s';
       setTimeout(() => el.remove(), 220);
-    }, 3400);
+    }, actionOpt ? 5500 : 3400);
+  }
+
+  let contextMenuActions = [];
+
+  function closeContextMenu() {
+    const el = document.getElementById('contextMenuRoot');
+    if (el) {
+      el.classList.add('hidden');
+      el.innerHTML = '';
+    }
+    contextMenuActions = [];
+  }
+
+  function openContextMenu(eventOrX, clientYOrItems, maybeItems) {
+    let clientX = 0;
+    let clientY = 0;
+    let items = [];
+    if (eventOrX && typeof eventOrX === 'object' && Array.isArray(clientYOrItems)) {
+      const ev = eventOrX;
+      items = clientYOrItems;
+      if (typeof ev.clientX === 'number' && typeof ev.clientY === 'number' && (ev.clientX !== 0 || ev.clientY !== 0)) {
+        clientX = ev.clientX;
+        clientY = ev.clientY;
+      } else if (ev.currentTarget?.getBoundingClientRect) {
+        const rc = ev.currentTarget.getBoundingClientRect();
+        clientX = rc.left;
+        clientY = rc.bottom + 4;
+      } else if (ev.target?.getBoundingClientRect) {
+        const rc = ev.target.getBoundingClientRect();
+        clientX = rc.left;
+        clientY = rc.bottom + 4;
+      }
+    } else {
+      clientX = Number(eventOrX) || 0;
+      clientY = Number(clientYOrItems) || 0;
+      items = Array.isArray(maybeItems) ? maybeItems : [];
+    }
+    const el = document.getElementById('contextMenuRoot');
+    if (!el) return;
+    contextMenuActions = [];
+    const html = (items || [])
+      .map((item) => {
+        if (item.divider || item.sep) return '<div class="context-menu-divider"></div>';
+        const idx = contextMenuActions.length;
+        contextMenuActions.push(item.onClick);
+        const icName = item.icon || item.iconName;
+        return `
+          <button
+            type="button"
+            class="context-menu-item ${item.danger ? 'danger' : ''}"
+            ${item.disabled ? 'disabled' : ''}
+            ${item.title ? `title="${escapeHtml(item.title)}"` : ''}
+            onclick="event.stopPropagation();window.appUI.execContextAction(${idx})"
+          >
+            ${icName ? icon(icName, 'svg-icon-sm') : ''}
+            <span>${escapeHtml(item.label)}</span>
+          </button>
+        `;
+      })
+      .join('');
+    el.innerHTML = html;
+    el.classList.remove('hidden');
+
+    const rect = el.getBoundingClientRect();
+    const x = Math.min(Math.max(8, clientX), Math.max(8, window.innerWidth - rect.width - 10));
+    const y = Math.min(Math.max(8, clientY), Math.max(8, window.innerHeight - rect.height - 10));
+    el.style.left = `${x}px`;
+    el.style.top = `${y}px`;
   }
 
   let ws = null;
@@ -317,6 +407,7 @@
     if (Array.isArray(snap.pipelines)) state.pipelines = snap.pipelines;
     if (Array.isArray(snap.projects)) state.projects = snap.projects;
     if (Array.isArray(snap.runs)) state.runs = snap.runs;
+    if (Array.isArray(snap.trashedRuns)) state.trashedRuns = snap.trashedRuns;
     if (Array.isArray(snap.pendingTasks)) state.pendingTasks = snap.pendingTasks;
     if (Array.isArray(snap.workspaceLocks)) state.workspaceLocks = snap.workspaceLocks;
     if (snap.settings) {
@@ -326,6 +417,15 @@
       }
       if (!localStorage.getItem(LS.uiMode) && snap.settings.uiMode) {
         state.uiMode = snap.settings.uiMode;
+      }
+      if (!localStorage.getItem(LS.maxRounds) && typeof snap.settings.defaultMaxRounds === 'number') {
+        state.draft.maxRounds = Math.min(10, Math.max(1, snap.settings.defaultMaxRounds));
+      }
+      if (!localStorage.getItem(LS.finalFixByAuditor) && typeof snap.settings.autoFinalFixByAuditor === 'boolean') {
+        state.draft.finalFixByAuditor = snap.settings.autoFinalFixByAuditor;
+      }
+      if (!localStorage.getItem(LS.finalFixMaxRounds) && typeof snap.settings.defaultMaxFinalFixRounds === 'number') {
+        state.draft.finalFixMaxRounds = Math.min(5, Math.max(1, snap.settings.defaultMaxFinalFixRounds));
       }
     }
     if (snap.serverInfo) state.serverInfo = snap.serverInfo;
@@ -694,23 +794,36 @@
     const projEl = document.getElementById('sidebarProjects');
     if (projEl) {
       const visibleProjects = state.projects
-        .filter((p) => !p.archived)
+        .filter((p) => !p.archived && !p.hiddenFromRecent)
         .filter((p) => !q || p.name.toLowerCase().includes(q) || p.path.toLowerCase().includes(q))
-        .slice(0, 5);
+        .slice(0, 6);
       if (visibleProjects.length === 0) {
-        projEl.innerHTML = `<div class="subtle" style="font-size:12px;padding:4px 8px;">暂无已保存项目</div>`;
+        projEl.innerHTML = `<div class="subtle" style="font-size:12px;padding:4px 8px;">暂无最近项目</div>`;
       } else {
         projEl.innerHTML = visibleProjects
           .map((p) => {
             const isSel = state.draft.workspacePath === p.path;
             return `
-              <button class="sidebar-entry ${isSel ? 'active' : ''}" onclick="window.appUI.selectProject(${jsArg(p.id)})" title="${escapeHtml(p.path)}">
+              <div
+                class="sidebar-entry ${isSel ? 'active' : ''}"
+                style="cursor:pointer;"
+                onclick="window.appUI.selectProject(${jsArg(p.id)})"
+                oncontextmenu="event.preventDefault();event.stopPropagation();window.appUI.openProjectContextMenu(event, ${jsArg(p.id)})"
+                title="${escapeHtml(p.path)}"
+              >
                 <span class="sidebar-entry-main">
                   ${icon('folder', 'svg-icon-sm')}
                   <span class="truncate">${escapeHtml(p.name)}</span>
                 </span>
-                ${p.pinned ? `<span class="subtle" style="font-size:11px;color:var(--primary);">置顶</span>` : ''}
-              </button>
+                <span class="sidebar-entry-actions">
+                  ${p.pinned ? `<span class="subtle" style="font-size:11px;color:var(--primary);">置顶</span>` : ''}
+                  <button
+                    class="sidebar-mini-btn"
+                    title="项目更多操作"
+                    onclick="event.stopPropagation();window.appUI.openProjectContextMenu(event, ${jsArg(p.id)})"
+                  >⋯</button>
+                </span>
+              </div>
             `;
           })
           .join('');
@@ -720,7 +833,7 @@
     const runsEl = document.getElementById('sidebarRuns');
     if (runsEl) {
       const visibleRuns = state.runs
-        .filter((r) => !r.archived)
+        .filter((r) => !r.archived && !r.deletedAt)
         .filter(
           (r) =>
             !q ||
@@ -738,14 +851,24 @@
             const active = (state.route.page === 'run' || state.route.page === 'delivery') && state.route.id === r.id;
             const title = r.title || r.pipelineName;
             return `
-              <div class="sidebar-entry ${active ? 'active' : ''}" style="cursor:pointer;" onclick="window.appUI.navigate('run', ${jsArg(r.id)})" title="${escapeHtml(title)} (${escapeHtml(r.id)})">
+              <div
+                class="sidebar-entry ${active ? 'active' : ''}"
+                style="cursor:pointer;"
+                onclick="window.appUI.navigate('run', ${jsArg(r.id)})"
+                oncontextmenu="event.preventDefault();event.stopPropagation();window.appUI.openRunContextMenu(event, ${jsArg(r.id)})"
+                title="${escapeHtml(title)} (${escapeHtml(r.id)})"
+              >
                 <span class="sidebar-entry-main">
                   <span class="dot ${meta.dot}"></span>
                   <span class="truncate">${escapeHtml(title)}</span>
                 </span>
                 <span class="sidebar-entry-actions">
-                  <button class="sidebar-mini-btn" title="重命名" onclick="event.stopPropagation();window.appUI.openRenameRunModal(${jsArg(r.id)})">${icon('edit', 'svg-icon-sm')}</button>
-                  <button class="sidebar-mini-btn" title="${r.pinned ? '取消置顶' : '置顶'}" onclick="event.stopPropagation();window.appUI.togglePinRun(${jsArg(r.id)})">${icon('pin', 'svg-icon-sm')}</button>
+                  ${r.pinned ? `<span class="subtle" style="font-size:11px;color:var(--primary);">置顶</span>` : ''}
+                  <button
+                    class="sidebar-mini-btn"
+                    title="更多操作"
+                    onclick="event.stopPropagation();window.appUI.openRunContextMenu(event, ${jsArg(r.id)})"
+                  >⋯</button>
                 </span>
               </div>
             `;
@@ -977,21 +1100,27 @@
       `;
     }
 
-    const recentProjectOptions = state.projects
-      .filter((p) => !p.archived)
-      .map(
-        (p) =>
-          `<option value="proj:${escapeHtml(p.id)}" ${d.workspaceMode === 'selected' && d.workspacePath === p.path ? 'selected' : ''}>最近项目：${escapeHtml(p.name)}</option>`
-      )
-      .join('');
+    const favDirs = Array.isArray(state.settings.favoriteWorkspaceDirs) ? state.settings.favoriteWorkspaceDirs : [];
+    const recentDirs = Array.isArray(state.settings.recentWorkspaceDirs) ? state.settings.recentWorkspaceDirs : [];
+    const activeProjectsList = state.projects.filter((p) => !p.archived);
+    const projectPathSet = new Set(activeProjectsList.map((p) => p.path.toLowerCase()));
+    const extraFavDirs = favDirs.filter((p) => !projectPathSet.has(String(p).toLowerCase()));
+    const extraRecentDirs = recentDirs.filter(
+      (p) => !projectPathSet.has(String(p).toLowerCase()) && !extraFavDirs.some((f) => f.toLowerCase() === String(p).toLowerCase())
+    );
 
     const currentSelectVal =
       d.workspaceMode === 'auto'
         ? 'auto'
-        : state.projects.some((p) => p.path === d.workspacePath)
-          ? `proj:${state.projects.find((p) => p.path === d.workspacePath).id}`
-          : 'custom_existing';
+        : state.projects.some((p) => p.path.toLowerCase() === (d.workspacePath || '').toLowerCase())
+          ? `proj:${state.projects.find((p) => p.path.toLowerCase() === (d.workspacePath || '').toLowerCase()).id}`
+          : d.workspacePath
+            ? `dir:${d.workspacePath}`
+            : 'auto';
 
+    const isFavCurrent = Boolean(
+      d.workspacePath && favDirs.some((f) => String(f).toLowerCase() === d.workspacePath.toLowerCase())
+    );
     const readOnlyCapAgents = state.agents.filter((a) => getAgentReadOnlyInfo(a.id).canEnforce);
 
     const matchedProject =
@@ -1007,6 +1136,118 @@
           matchedProject.knownIssues ||
           matchedProject.preferences)
     );
+
+    const safeDevRounds = Math.min(10, Math.max(1, Number(d.maxRounds) || 3));
+    const safeFinalRounds = d.finalFixByAuditor ? Math.min(5, Math.max(1, Number(d.finalFixMaxRounds) || 2)) : 0;
+    const roundChipsHtml =
+      d.collabMode === 'auto_dev_audit'
+        ? `
+          <div class="round-control-chip-wrap" onclick="event.stopPropagation()">
+            <button type="button" class="round-control-chip" onclick="window.appUI.toggleRoundPopover('dev')">
+              <span>开发 ${safeDevRounds} 轮</span>
+              <span class="subtle">▾</span>
+            </button>
+            ${
+              state.roundPopoverOpen === 'dev'
+                ? `
+              <div class="round-popover">
+                <div class="round-stepper-row">
+                  <strong style="font-size:13px;">最大开发轮次（1–10）</strong>
+                  <div class="round-stepper-btns">
+                    <button type="button" class="btn btn-secondary btn-xs" onclick="window.appUI.stepDevRounds(-1)">-</button>
+                    <input type="number" class="input input-sm" style="width:54px;text-align:center;" min="1" max="10" value="${safeDevRounds}" onchange="window.appUI.setDevRounds(this.value, true)" />
+                    <button type="button" class="btn btn-secondary btn-xs" onclick="window.appUI.stepDevRounds(1)">+</button>
+                  </div>
+                </div>
+                <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                  ${[1, 3, 5, 10]
+                    .map(
+                      (n) =>
+                        `<button type="button" class="btn ${safeDevRounds === n ? 'btn-primary' : 'btn-secondary'} btn-xs" onclick="window.appUI.setDevRounds(${n}, true)">${n} 轮</button>`
+                    )
+                    .join('')}
+                </div>
+                <div class="subtle" style="font-size:11.5px;">含首次开发；提前通过审计则立即结束。</div>
+                ${
+                  matchedProject
+                    ? `<button type="button" class="btn btn-secondary btn-xs" onclick="window.appUI.saveProjectDefaultRounds(${jsArg(matchedProject.id)})">设为「${escapeHtml(matchedProject.name)}」默认轮次</button>`
+                    : ''
+                }
+              </div>
+            `
+                : ''
+            }
+          </div>
+
+          <div class="round-control-chip-wrap" onclick="event.stopPropagation()">
+            <button type="button" class="round-control-chip" onclick="window.appUI.toggleRoundPopover('final')">
+              <span>${d.finalFixByAuditor ? `收尾 ${safeFinalRounds} 轮` : '不自动收尾'}</span>
+              <span class="subtle">▾</span>
+            </button>
+            ${
+              state.roundPopoverOpen === 'final'
+                ? `
+              <div class="round-popover">
+                <label style="display:flex;align-items:center;gap:8px;font-size:12.5px;cursor:pointer;">
+                  <input type="checkbox" ${d.finalFixByAuditor ? 'checked' : ''} onchange="window.appUI.setFinalFixByAuditor(this.checked)" />
+                  <span><strong>开启审计官自动接管收尾</strong></span>
+                </label>
+                ${
+                  d.finalFixByAuditor
+                    ? `
+                  <div class="round-stepper-row">
+                    <span style="font-size:12.5px;">额外收尾轮次（1–5）</span>
+                    <div class="round-stepper-btns">
+                      <button type="button" class="btn btn-secondary btn-xs" onclick="window.appUI.stepFinalFixRounds(-1)">-</button>
+                      <input type="number" class="input input-sm" style="width:54px;text-align:center;" min="1" max="5" value="${safeFinalRounds}" onchange="window.appUI.setFinalFixMaxRounds(this.value, true)" />
+                      <button type="button" class="btn btn-secondary btn-xs" onclick="window.appUI.stepFinalFixRounds(1)">+</button>
+                    </div>
+                  </div>
+                `
+                    : ''
+                }
+                <div class="subtle" style="font-size:11.5px;">开发达上限仍未通过时，由审计官临时写权限修复并独立复审。</div>
+              </div>
+            `
+                : ''
+            }
+          </div>
+        `
+        : d.collabMode === 'roundtable'
+          ? `
+            <div class="round-control-chip-wrap" onclick="event.stopPropagation()">
+              <button type="button" class="round-control-chip" onclick="window.appUI.toggleRoundPopover('dev')">
+                <span>讨论 ${safeDevRounds} 轮</span>
+                <span class="subtle">▾</span>
+              </button>
+              ${
+                state.roundPopoverOpen === 'dev'
+                  ? `
+                <div class="round-popover">
+                  <div class="round-stepper-row">
+                    <strong style="font-size:13px;">圆桌讨论轮次（1–10）</strong>
+                    <div class="round-stepper-btns">
+                      <button type="button" class="btn btn-secondary btn-xs" onclick="window.appUI.stepDevRounds(-1)">-</button>
+                      <input type="number" class="input input-sm" style="width:54px;text-align:center;" min="1" max="10" value="${safeDevRounds}" onchange="window.appUI.setDevRounds(this.value, true)" />
+                      <button type="button" class="btn btn-secondary btn-xs" onclick="window.appUI.stepDevRounds(1)">+</button>
+                    </div>
+                  </div>
+                </div>
+              `
+                  : ''
+              }
+            </div>
+          `
+          : '';
+
+    const roundSummaryLine =
+      d.collabMode === 'auto_dev_audit'
+        ? d.finalFixByAuditor
+          ? `最多开发 ${safeDevRounds} 轮（首次开发计入总轮次），审计未通过时由审计官额外修复 ${safeFinalRounds} 轮，最多进行 ${safeDevRounds + safeFinalRounds} 轮修改，提前通过则立即结束。`
+          : `最多开发 ${safeDevRounds} 轮（首次开发计入总轮次），已关闭自动接管收尾，达上限未通过将转入人工处理。`
+        : d.collabMode === 'roundtable'
+          ? `最多进行 ${safeDevRounds} 轮圆桌互评讨论，达成共识后自动汇总结论。`
+          : '';
 
     return `
       <div class="home-wrap">
@@ -1059,21 +1300,97 @@
               : ''
           }
 
-          <!-- Project Directory & Explicit Final Save Location -->
-          <div class="save-location-bar">
-            <div class="save-location-info">
-              <span style="color:var(--primary);display:flex;">${icon('folderOpen')}</span>
-              <span class="muted" style="flex-shrink:0;">${isReview ? '审查目录：' : '保存位置：'}</span>
-              <span class="save-location-path" title="${escapeHtml(saveLocationText)}">${escapeHtml(saveLocationText)}</span>
+          <!-- Workspace Directory Selector (Independent Buttons + Real Project Select + Path Validation) -->
+          <div class="workspace-picker-card">
+            <div class="workspace-picker-row">
+              <div style="display:flex;align-items:center;gap:8px;min-width:0;flex:1;flex-wrap:wrap;">
+                <span style="color:var(--primary);display:flex;">${icon('folderOpen', 'svg-icon-sm')}</span>
+                <span class="muted" style="flex-shrink:0;">${isReview ? '审查目录：' : '保存位置：'}</span>
+                <select id="workspaceSelect" class="select select-sm" style="max-width:240px;" onchange="window.appUI.handleWorkspaceModeSelect(this.value)" aria-label="选择工作目录">
+                  <option value="auto" ${currentSelectVal === 'auto' ? 'selected' : ''}>自动创建独立工作目录</option>
+                  ${
+                    activeProjectsList.length > 0
+                      ? `<optgroup label="已绑定项目">${activeProjectsList
+                          .map(
+                            (p) =>
+                              `<option value="proj:${escapeHtml(p.id)}" ${currentSelectVal === `proj:${p.id}` ? 'selected' : ''}>${escapeHtml(p.name)}</option>`
+                          )
+                          .join('')}</optgroup>`
+                      : ''
+                  }
+                  ${
+                    extraFavDirs.length > 0
+                      ? `<optgroup label="收藏目录">${extraFavDirs
+                          .map(
+                            (dir) =>
+                              `<option value="dir:${escapeHtml(dir)}" ${currentSelectVal === `dir:${dir}` ? 'selected' : ''}>★ ${escapeHtml(dir.split(/[\\/]/).pop() || dir)}</option>`
+                          )
+                          .join('')}</optgroup>`
+                      : ''
+                  }
+                  ${
+                    extraRecentDirs.length > 0
+                      ? `<optgroup label="最近使用目录">${extraRecentDirs
+                          .map(
+                            (dir) =>
+                              `<option value="dir:${escapeHtml(dir)}" ${currentSelectVal === `dir:${dir}` ? 'selected' : ''}>最近：${escapeHtml(dir.split(/[\\/]/).pop() || dir)}</option>`
+                          )
+                          .join('')}</optgroup>`
+                      : ''
+                  }
+                  ${
+                    currentSelectVal.startsWith('dir:') &&
+                    !extraFavDirs.some((f) => `dir:${f}` === currentSelectVal) &&
+                    !extraRecentDirs.some((r) => `dir:${r}` === currentSelectVal)
+                      ? `<option value="${escapeHtml(currentSelectVal)}" selected>已选目录：${escapeHtml(d.projectName)}</option>`
+                      : ''
+                  }
+                </select>
+              </div>
+              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                <button type="button" id="pickDirBtn" class="btn btn-secondary btn-xs" onclick="window.appUI.openHomeFolderPicker()">选择目录</button>
+                <button type="button" id="newDirBtn" class="btn btn-secondary btn-xs" onclick="window.appUI.openNewProjectModal()">新建目录</button>
+                <button type="button" class="btn btn-secondary btn-xs" onclick="window.appUI.toggleDirectPathInput()">粘贴路径</button>
+                ${
+                  d.workspaceMode === 'selected' && d.workspacePath
+                    ? `
+                  <button type="button" class="btn btn-secondary btn-xs" onclick="window.appUI.openLocalFolder(${jsArg(d.workspacePath)})">打开目录</button>
+                  <button type="button" class="btn ${isFavCurrent ? 'btn-primary' : 'btn-ghost'} btn-xs" onclick="window.appUI.toggleFavoriteDir(${jsArg(d.workspacePath)})" title="${isFavCurrent ? '取消收藏目录' : '收藏常用目录'}">${isFavCurrent ? '★ 已收藏' : '☆ 收藏'}</button>
+                `
+                    : ''
+                }
+              </div>
             </div>
-            <select class="select select-sm" onchange="window.appUI.handleWorkspaceModeSelect(this.value)" aria-label="选择项目目录">
-              ${recentProjectOptions}
-              ${currentSelectVal === 'custom_existing' ? `<option value="custom_existing" selected>已选目录：${escapeHtml(d.projectName)}</option>` : ''}
-              <option value="auto" ${currentSelectVal === 'auto' ? 'selected' : ''}>自动创建独立工作目录</option>
-              <option value="pick_existing">选择已有项目目录...</option>
-              <option value="create_new">新建项目目录...</option>
-            </select>
+
+            ${
+              state.showDirectPathInput
+                ? `
+              <div style="display:flex;gap:6px;align-items:center;">
+                <input id="directWorkspaceInput" type="text" class="input input-sm mono" style="flex:1;" value="${escapeHtml(d.workspacePath || '')}" placeholder="输入或粘贴本机绝对路径，例如 I:\\workspaces\\my-project" onkeydown="if(event.key==='Enter'){event.preventDefault();window.appUI.applyDirectWorkspacePath();}" />
+                <button type="button" class="btn btn-primary btn-xs" onclick="window.appUI.applyDirectWorkspacePath()">确定路径</button>
+              </div>
+            `
+                : ''
+            }
+
+            <div class="workspace-path-line">
+              <div style="display:flex;align-items:center;gap:6px;min-width:0;flex:1;">
+                <span style="flex-shrink:0;">实际路径：</span>
+                <span class="workspace-path-text" title="${escapeHtml(saveLocationText)}">${escapeHtml(saveLocationText)}</span>
+                ${
+                  d.workspacePath
+                    ? `<button type="button" class="btn btn-ghost btn-xs" onclick="window.appUI.copyText(${jsArg(d.workspacePath)}, '已复制项目路径')" title="复制路径">${icon('copy', 'svg-icon-sm')}</button>`
+                    : ''
+                }
+              </div>
+              ${
+                d.workspaceMode === 'selected' && d.workspacePath && state.pathStatus
+                  ? `<span class="badge ${state.pathStatus.ok ? 'badge-success' : state.pathStatus.writable ? 'badge-warning' : 'badge-error'}" style="font-size:11px;" title="${escapeHtml(state.pathStatus.message)}">${escapeHtml(state.pathStatus.ok ? '路径存在且可写' : state.pathStatus.message)}</span>`
+                  : ''
+              }
+            </div>
           </div>
+
           ${
             matchedProject
               ? `
@@ -1148,15 +1465,16 @@
               : ''
           }
 
-          <!-- Composer Footer -->
+          <!-- Composer Footer (AI Roles + Visual Round Chips + Advanced Settings + Launch CTA) -->
           <div class="composer-footer">
             <div class="composer-controls">
               <button class="btn btn-secondary btn-sm" onclick="window.appUI.toggleFilesInput()">
                 ${icon('paperclip', 'svg-icon-sm')}<span>添加文件</span>
               </button>
               ${roleBarHtml}
+              ${roundChipsHtml}
               <button class="btn btn-secondary btn-sm" onclick="window.appUI.toggleAdvanced()">
-                ${icon('sliders', 'svg-icon-sm')}<span>高级设置</span>
+                ${icon('sliders', 'svg-icon-sm')}<span>更多设置</span>
               </button>
             </div>
 
@@ -1171,7 +1489,13 @@
             </button>
           </div>
 
-          <!-- Collapsible Advanced Parameters (Auto Finalization & Technical Controls Live Here!) -->
+          ${
+            roundSummaryLine
+              ? `<div class="round-summary-banner" id="roundSummaryBanner">${escapeHtml(roundSummaryLine)}</div>`
+              : ''
+          }
+
+          <!-- Collapsible Advanced Parameters (Hides Dev Rework Controls on Read-Only / Single-AI!) -->
           ${
             d.showAdvanced
               ? `
@@ -1181,13 +1505,22 @@
                 <input type="text" class="input input-sm mono" value="${escapeHtml(d.testCommand)}" placeholder="例如：node --test 或 npm test" oninput="window.appUI.setDraft('testCommand', this.value)" />
               </div>
               <div class="field-group">
-                <label class="field-label">最大开发返工轮次</label>
-                <input type="number" class="input input-sm" min="1" max="10" value="${d.maxRounds}" oninput="window.appUI.setDraft('maxRounds', Number(this.value) || 3)" />
-              </div>
-              <div class="field-group">
                 <label class="field-label">单步超时（分钟）</label>
                 <input type="number" class="input input-sm" min="1" max="60" value="${d.timeoutMin}" oninput="window.appUI.setDraft('timeoutMin', Number(this.value) || 15)" />
               </div>
+              ${
+                d.collabMode === 'auto_dev_audit' || d.collabMode === 'roundtable'
+                  ? `
+                <div class="field-group">
+                  <label class="field-label">${d.collabMode === 'roundtable' ? '最大讨论轮次（1–10）' : '最大开发轮次（1–10，含首次）'}</label>
+                  <input type="number" class="input input-sm" min="1" max="10" value="${safeDevRounds}" onchange="window.appUI.setDevRounds(this.value, true)" />
+                </div>
+              `
+                  : `<div class="field-group">
+                      <label class="field-label">协作模式说明</label>
+                      <div class="muted" style="font-size:12px;padding-top:6px;">当前模式为单次执行，无需设置开发返工轮次。</div>
+                    </div>`
+              }
 
               ${
                 d.collabMode === 'auto_dev_audit'
@@ -1202,8 +1535,8 @@
                       ? `
                     <div style="display:grid;grid-template-columns:1fr 2fr;gap:10px;">
                       <div class="field-group">
-                        <label class="field-label">额外收尾轮次上限</label>
-                        <input type="number" class="input input-sm" min="1" max="5" value="${d.finalFixMaxRounds}" oninput="window.appUI.setFinalFixMaxRounds(this.value)" />
+                        <label class="field-label">额外收尾轮次上限（1–5）</label>
+                        <input type="number" class="input input-sm" min="1" max="5" value="${safeFinalRounds}" onchange="window.appUI.setFinalFixMaxRounds(this.value, true)" />
                       </div>
                       <div class="field-group">
                         <label class="field-label">独立最终复审成员（默认使用原审计官的新独立只读会话）</label>
@@ -1547,6 +1880,103 @@
               })
               .join('')}
           </div>
+
+          ${
+            Array.isArray(run.loopAlerts) && run.loopAlerts.length > 0
+              ? `
+            <div style="display:flex;flex-direction:column;gap:8px;margin-top:10px;">
+              ${run.loopAlerts
+                .map(
+                  (al) => `
+                <div class="loop-alert-banner ${al.severity === 'error' ? 'error' : ''}" role="alert">
+                  ${icon('alertTriangle', 'svg-icon-sm')}
+                  <div style="flex:1;min-width:0;">
+                    <strong>防死循环提醒（第 ${al.round || run.round || 1} 轮）：</strong>
+                    <span>${escapeHtml(al.message)}</span>
+                  </div>
+                  ${
+                    isActive
+                      ? `<div style="display:flex;gap:6px;flex-wrap:wrap;">
+                          <button type="button" class="btn btn-secondary btn-xs" onclick="window.appUI.roundControlAction(${jsArg(run.id)}, 'stop_after_round')">本轮后停止</button>
+                          <button type="button" class="btn btn-primary btn-xs" onclick="window.appUI.roundControlAction(${jsArg(run.id)}, 'skip_to_manual')">进入人工验收</button>
+                        </div>`
+                      : ''
+                  }
+                </div>
+              `
+                )
+                .join('')}
+            </div>
+          `
+              : ''
+          }
+
+          ${
+            run.pipelineId === 'dev-audit-loop' || (run.maxRounds || 1) > 1 || isActive
+              ? (() => {
+                  const finalRoundsDone = Array.isArray(run.finalizationHistory) ? run.finalizationHistory.length : 0;
+                  const finalMax = run.finalFixMaxRounds || 2;
+                  const finalStatusText =
+                    run.finalFixByAuditor === false
+                      ? '未开启'
+                      : run.currentStepId?.includes('final')
+                        ? `执行中，第 ${Math.max(1, finalRoundsDone + (run.status === 'running' ? 1 : 0))} / ${finalMax} 轮`
+                        : finalRoundsDone > 0
+                          ? `第 ${finalRoundsDone} / ${finalMax} 轮`
+                          : `尚未开始，最多 ${finalMax} 轮`;
+                  const nextStageText =
+                    run.status === 'completed'
+                      ? '已完成交付'
+                      : run.status === 'aborted'
+                        ? '已中止'
+                        : run.status === 'review_failed'
+                          ? '等待人工处理或接管'
+                          : run.skipToManualReview
+                            ? '即将跳过返工进入人工验收'
+                            : run.stopAfterCurrentRound
+                              ? '本轮完成后停止循环'
+                              : run.triggerAuditorFixRequested
+                                ? '即将由审计官接管修复'
+                                : run.currentStepId === 'dev'
+                                  ? '自动测试与代码审计'
+                                  : run.currentStepId === 'audit'
+                                    ? '根据结论交付或下一轮返工'
+                                    : '继续执行';
+                  const activeStage = stages.find((s) => s.status === 'active') || stages.find((s) => s.status === 'paused');
+                  return `
+                    <div class="run-round-control-bar">
+                      <div style="display:flex;flex-wrap:wrap;gap:12px;align-items:center;font-size:12.5px;">
+                        <span><strong>常规开发：</strong>第 ${run.round || 1} / ${run.maxRounds || 1} 轮</span>
+                        <span><strong>自动收尾：</strong>${escapeHtml(finalStatusText)}</span>
+                        <span><strong>当前执行：</strong>${escapeHtml(currentAgent?.name || currentAgentId)}（${escapeHtml(stageStateLabel[activeStage?.status] || meta.label)}）</span>
+                        <span><strong>下一阶段：</strong>${escapeHtml(nextStageText)}</span>
+                        ${run.stopAfterCurrentRound ? `<span class="badge badge-warning">已设定本轮后停止</span>` : ''}
+                        ${run.skipToManualReview ? `<span class="badge badge-warning">待进入人工验收</span>` : ''}
+                      </div>
+                      ${
+                        isActive || run.status === 'review_failed'
+                          ? `
+                        <div style="display:flex;flex-wrap:wrap;gap:6px;">
+                          <button type="button" class="btn btn-secondary btn-xs" onclick="window.appUI.roundControlAction(${jsArg(run.id)}, 'add_round')">+ 追加一轮</button>
+                          <button type="button" class="btn btn-secondary btn-xs" onclick="window.appUI.openSetRoundsModal(${jsArg(run.id)})">调整轮次</button>
+                          ${
+                            isActive
+                              ? `
+                            <button type="button" class="btn btn-secondary btn-xs" onclick="window.appUI.roundControlAction(${jsArg(run.id)}, 'stop_after_round')">${run.stopAfterCurrentRound ? '✓ 本轮后停止' : '本轮后停止'}</button>
+                            <button type="button" class="btn btn-secondary btn-xs" onclick="window.appUI.roundControlAction(${jsArg(run.id)}, 'skip_to_manual')">跳过返工进入人工验收</button>
+                            <button type="button" class="btn btn-primary btn-xs" onclick="window.appUI.roundControlAction(${jsArg(run.id)}, 'trigger_auditor_fix')">立即审计官接管</button>
+                          `
+                              : ''
+                          }
+                        </div>
+                      `
+                          : ''
+                      }
+                    </div>
+                  `;
+                })()
+              : ''
+          }
 
           ${
             roundNums.length > 1
@@ -2653,14 +3083,12 @@
         </div>
       `;
     } else if (state.teamTab === 'models') {
-      const q = (state.modelSearch || '').trim().toLowerCase();
       const mf = state.modelFilter;
-      const groups = state.modelsOverview.groups || [];
       tabBody = `
         <div style="display:flex;flex-direction:column;gap:14px;">
           <div class="card" style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;padding:12px 14px;">
             <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;flex:1;">
-              <input type="text" class="input input-sm" style="max-width:260px;" placeholder="搜索模型名称、ID 或能力..." value="${escapeHtml(state.modelSearch)}" oninput="window.appUI.setModelSearch(this.value)" />
+              <input id="teamModelSearchInput" type="text" class="input input-sm" style="max-width:260px;" placeholder="搜索模型名称、ID 或能力..." value="${escapeHtml(state.modelSearch)}" oninput="window.appUI.filterTeamModels(this.value)" />
               <div class="segmented">
                 <button class="seg-btn ${mf === 'all' ? 'active' : ''}" onclick="window.appUI.setModelFilter('all')">全部</button>
                 <button class="seg-btn ${mf === 'favorite' ? 'active' : ''}" onclick="window.appUI.setModelFilter('favorite')">仅收藏</button>
@@ -2673,90 +3101,9 @@
             </div>
           </div>
 
-          ${
-            groups.length === 0
-              ? `
-            <div class="card" style="text-align:center;padding:38px 20px;">
-              <p class="muted" style="margin:0 0 12px;">暂未加载模型目录。点击下方按钮自动发现本机 Codex、DeepSeek Harness 与已保存服务商的可用模型（不会触发推理扣费）。</p>
-              <button class="btn btn-primary" ${state.refreshingModels ? 'disabled' : ''} onclick="window.appUI.refreshAllModels()">${icon('refresh', 'svg-icon-sm')}<span>立即获取全部可用模型</span></button>
-            </div>
-          `
-              : groups
-                  .map((g) => {
-                    const filteredModels = (g.models || []).filter((m) => {
-                      if (mf === 'favorite' && !m.favorite) return false;
-                      if (mf === 'chat' && m.modelType && m.modelType !== 'chat') return false;
-                      if (!q) return true;
-                      return (
-                        m.id.toLowerCase().includes(q) ||
-                        (m.displayName || '').toLowerCase().includes(q) ||
-                        (m.customDisplayName || '').toLowerCase().includes(q) ||
-                        (m.description || '').toLowerCase().includes(q)
-                      );
-                    });
-                    return `
-                      <div class="card model-group-card">
-                        <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
-                          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-                            <strong style="font-size:15px;">${escapeHtml(g.providerLabel || g.provider)}</strong>
-                            ${modelSourceBadge(g.source, g.sourceLabel)}
-                            <span class="subtle" style="font-size:12px;">共 ${filteredModels.length} 个模型 · 更新于 ${escapeHtml(formatRelativeTime(g.fetchedAt))}</span>
-                          </div>
-                          <button class="btn btn-secondary btn-xs" onclick="window.appUI.refreshSingleProvider(${jsArg(g.adapter)}, ${jsArg(g.cliPreset || '')}, ${jsArg(g.provider)})">${icon('refresh', 'svg-icon-sm')}<span>刷新此目录</span></button>
-                        </div>
-                        ${g.warning ? `<div class="muted" style="font-size:12px;">${escapeHtml(g.warning)}</div>` : ''}
-                        ${
-                          filteredModels.length === 0
-                            ? `<div class="subtle" style="font-size:12.5px;">当前筛选条件下无匹配模型。</div>`
-                            : `<div style="display:flex;flex-direction:column;gap:6px;">
-                                ${filteredModels
-                                  .map((m) => {
-                                    const shownName = m.customDisplayName || m.displayName || m.id;
-                                    const ctxLabel = m.contextWindow
-                                      ? `${Math.round(m.contextWindow / 1000)}K 上下文`
-                                      : '';
-                                    const effortsCount = m.supportedReasoningEfforts?.length || 0;
-                                    return `
-                                      <div class="model-row">
-                                        <div style="min-width:0;flex:1;">
-                                          <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap;">
-                                            <button class="model-star-btn ${m.favorite ? 'starred' : ''}" title="${m.favorite ? '取消收藏' : '收藏模型'}" onclick="window.appUI.toggleModelFavorite(${jsArg(m.provider)}, ${jsArg(m.id)}, ${!m.favorite})">${m.favorite ? '★' : '☆'}</button>
-                                            <strong>${escapeHtml(shownName)}</strong>
-                                            <code class="mono muted" style="font-size:12px;">${escapeHtml(m.id)}</code>
-                                            ${m.isDefault ? `<span class="badge badge-primary" style="font-size:11px;">默认</span>` : ''}
-                                            ${modelSourceBadge(m.source, m.sourceLabel)}
-                                            ${m.verified ? `<span class="badge badge-success" style="font-size:11px;">调用已验证</span>` : ''}
-                                            ${m.unavailable ? `<span class="badge badge-error" style="font-size:11px;" title="${escapeHtml(m.unavailableReason || '')}">暂不可用</span>` : ''}
-                                          </div>
-                                          ${m.description ? `<div class="muted" style="font-size:12px;margin-top:3px;">${escapeHtml(m.description)}</div>` : ''}
-                                          <div class="model-cap-pills">
-                                            ${ctxLabel ? `<span class="badge badge-muted" style="font-size:11px;">${escapeHtml(ctxLabel)}</span>` : ''}
-                                            ${m.supportsImageInput ? `<span class="badge badge-muted" style="font-size:11px;">支持图像输入</span>` : ''}
-                                            ${effortsCount > 0 ? `<span class="badge badge-muted" style="font-size:11px;">推理等级：${effortsCount} 档（默认 ${escapeHtml(m.defaultReasoningEffort || '—')}）</span>` : ''}
-                                            ${(m.usedByAgents || []).map((u) => `<span class="badge badge-purple" style="font-size:11px;">使用成员：${escapeHtml(u.name)}</span>`).join('')}
-                                          </div>
-                                        </div>
-                                        <div style="display:flex;gap:6px;flex-wrap:wrap;">
-                                          <button class="btn btn-primary btn-xs" onclick="window.appUI.createAgentFromModel(${jsArg(g.adapter)}, ${jsArg(g.cliPreset || '')}, ${jsArg(m.provider)}, ${jsArg(m.id)}, ${jsArg(shownName)}, ${jsArg(m.defaultReasoningEffort || '')})">用此模型创建成员</button>
-                                          ${
-                                            g.adapter === 'cli' || g.adapter === 'api'
-                                              ? `<button class="btn btn-secondary btn-xs" onclick="window.appUI.testSpecificModel(${jsArg(g.adapter)}, ${jsArg(g.cliPreset || '')}, ${jsArg(m.provider)}, ${jsArg(m.id)}, ${jsArg(m.defaultReasoningEffort || '')})">测试模型</button>`
-                                              : ''
-                                          }
-                                          <button class="btn btn-secondary btn-xs" onclick="window.appUI.openRenameModelModal(${jsArg(m.provider)}, ${jsArg(m.id)}, ${jsArg(shownName)})">改显示名</button>
-                                          <button class="btn btn-ghost btn-xs" onclick="window.appUI.setModelDefault(${jsArg(m.provider)}, ${jsArg(m.id)})">设为默认</button>
-                                        </div>
-                                      </div>
-                                    `;
-                                  })
-                                  .join('')}
-                              </div>`
-                        }
-                      </div>
-                    `;
-                  })
-                  .join('')
-          }
+          <div id="teamModelGroupsContainer" style="display:flex;flex-direction:column;gap:14px;">
+            ${renderTeamModelGroupsHtml()}
+          </div>
         </div>
       `;
     } else if (state.teamTab === 'providers') {
@@ -2865,6 +3212,95 @@
   // ------------------------------------------------------------------------
   // 13. Pages 5–8: Projects, Workflows, History, Settings
   // ------------------------------------------------------------------------
+  function renderTeamModelGroupsHtml() {
+    const q = (state.modelSearch || '').trim().toLowerCase();
+    const mf = state.modelFilter;
+    const groups = state.modelsOverview.groups || [];
+    if (groups.length === 0) {
+      return `
+        <div class="card" style="text-align:center;padding:38px 20px;">
+          <p class="muted" style="margin:0 0 12px;">暂未加载模型目录。点击下方按钮自动发现本机 Codex、DeepSeek Harness 与已保存服务商的可用模型（不会触发推理扣费）。</p>
+          <button class="btn btn-primary" ${state.refreshingModels ? 'disabled' : ''} onclick="window.appUI.refreshAllModels()">${icon('refresh', 'svg-icon-sm')}<span>立即获取全部可用模型</span></button>
+        </div>
+      `;
+    }
+    return groups
+      .map((g) => {
+        const filteredModels = (g.models || []).filter((m) => {
+          if (mf === 'favorite' && !m.favorite) return false;
+          if (mf === 'chat' && m.modelType && m.modelType !== 'chat') return false;
+          if (!q) return true;
+          return (
+            m.id.toLowerCase().includes(q) ||
+            (m.displayName || '').toLowerCase().includes(q) ||
+            (m.customDisplayName || '').toLowerCase().includes(q) ||
+            (m.description || '').toLowerCase().includes(q)
+          );
+        });
+        return `
+          <div class="card model-group-card">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                <strong style="font-size:15px;">${escapeHtml(g.providerLabel || g.provider)}</strong>
+                ${modelSourceBadge(g.source, g.sourceLabel)}
+                <span class="subtle" style="font-size:12px;">共 ${filteredModels.length} 个模型 · 更新于 ${escapeHtml(formatRelativeTime(g.fetchedAt))}</span>
+              </div>
+              <button class="btn btn-secondary btn-xs" onclick="window.appUI.refreshSingleProvider(${jsArg(g.adapter)}, ${jsArg(g.cliPreset || '')}, ${jsArg(g.provider)})">${icon('refresh', 'svg-icon-sm')}<span>刷新此目录</span></button>
+            </div>
+            ${g.warning ? `<div class="muted" style="font-size:12px;">${escapeHtml(g.warning)}</div>` : ''}
+            ${
+              filteredModels.length === 0
+                ? `<div class="subtle" style="font-size:12.5px;">当前筛选条件下无匹配模型。</div>`
+                : `<div style="display:flex;flex-direction:column;gap:6px;">
+                    ${filteredModels
+                      .map((m) => {
+                        const shownName = m.customDisplayName || m.displayName || m.id;
+                        const ctxLabel = m.contextWindow
+                          ? `${Math.round(m.contextWindow / 1000)}K 上下文`
+                          : '';
+                        const effortsCount = m.supportedReasoningEfforts?.length || 0;
+                        return `
+                          <div class="model-row">
+                            <div style="min-width:0;flex:1;">
+                              <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap;">
+                                <button class="model-star-btn ${m.favorite ? 'starred' : ''}" title="${m.favorite ? '取消收藏' : '收藏模型'}" onclick="window.appUI.toggleModelFavorite(${jsArg(m.provider)}, ${jsArg(m.id)}, ${!m.favorite})">${m.favorite ? '★' : '☆'}</button>
+                                <strong>${escapeHtml(shownName)}</strong>
+                                <code class="mono muted" style="font-size:12px;">${escapeHtml(m.id)}</code>
+                                ${m.isDefault ? `<span class="badge badge-primary" style="font-size:11px;">默认</span>` : ''}
+                                ${modelSourceBadge(m.source, m.sourceLabel)}
+                                ${m.verified ? `<span class="badge badge-success" style="font-size:11px;">调用已验证</span>` : ''}
+                                ${m.unavailable ? `<span class="badge badge-error" style="font-size:11px;" title="${escapeHtml(m.unavailableReason || '')}">暂不可用</span>` : ''}
+                              </div>
+                              ${m.description ? `<div class="muted" style="font-size:12px;margin-top:3px;">${escapeHtml(m.description)}</div>` : ''}
+                              <div class="model-cap-pills">
+                                ${ctxLabel ? `<span class="badge badge-muted" style="font-size:11px;">${escapeHtml(ctxLabel)}</span>` : ''}
+                                ${m.supportsImageInput ? `<span class="badge badge-muted" style="font-size:11px;">支持图像输入</span>` : ''}
+                                ${effortsCount > 0 ? `<span class="badge badge-muted" style="font-size:11px;">推理等级：${effortsCount} 档（默认 ${escapeHtml(m.defaultReasoningEffort || '—')}）</span>` : ''}
+                                ${(m.usedByAgents || []).map((u) => `<span class="badge badge-purple" style="font-size:11px;">使用成员：${escapeHtml(u.name)}</span>`).join('')}
+                              </div>
+                            </div>
+                            <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                              <button class="btn btn-primary btn-xs" onclick="window.appUI.createAgentFromModel(${jsArg(g.adapter)}, ${jsArg(g.cliPreset || '')}, ${jsArg(m.provider)}, ${jsArg(m.id)}, ${jsArg(shownName)}, ${jsArg(m.defaultReasoningEffort || '')})">用此模型创建成员</button>
+                              ${
+                                g.adapter === 'cli' || g.adapter === 'api'
+                                  ? `<button class="btn btn-secondary btn-xs" onclick="window.appUI.testSpecificModel(${jsArg(g.adapter)}, ${jsArg(g.cliPreset || '')}, ${jsArg(m.provider)}, ${jsArg(m.id)}, ${jsArg(m.defaultReasoningEffort || '')})">测试模型</button>`
+                                  : ''
+                              }
+                              <button class="btn btn-secondary btn-xs" onclick="window.appUI.openRenameModelModal(${jsArg(m.provider)}, ${jsArg(m.id)}, ${jsArg(shownName)})">改显示名</button>
+                              <button class="btn btn-ghost btn-xs" onclick="window.appUI.setModelDefault(${jsArg(m.provider)}, ${jsArg(m.id)})">设为默认</button>
+                            </div>
+                          </div>
+                        `;
+                      })
+                      .join('')}
+                  </div>`
+            }
+          </div>
+        `;
+      })
+      .join('');
+  }
+
   function renderProjectsView() {
     const activeProjects = state.projects.filter((p) => !p.archived);
     return `
@@ -2895,7 +3331,7 @@
           <div class="list-table">
             ${activeProjects
               .map((p) => {
-                  const runCount = state.runs.filter((r) => (r.projectId && r.projectId === p.id) || (r.workspaceDir && r.workspaceDir.toLowerCase() === p.path.toLowerCase())).length;
+                  const runCount = state.runs.filter((r) => !r.deletedAt && ((r.projectId && r.projectId === p.id) || (r.workspaceDir && r.workspaceDir.toLowerCase() === p.path.toLowerCase()))).length;
                   const isSelected = state.draft.workspacePath === p.path;
                   const ctxTags = [
                     p.techStack ? `技术栈：${p.techStack.slice(0, 24)}` : '',
@@ -2906,7 +3342,7 @@
                     p.preferences ? '含用户偏好' : '',
                   ].filter(Boolean);
                   return `
-                    <div class="list-row">
+                    <div class="list-row" oncontextmenu="event.preventDefault();event.stopPropagation();window.appUI.openProjectContextMenu(event, ${jsArg(p.id)})">
                       <div style="min-width:0;flex:1;">
                         <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
                           <strong>${escapeHtml(p.name)}</strong>
@@ -2922,13 +3358,13 @@
                             : `<div class="subtle" style="font-size:12px;margin-top:4px;">尚未配置项目级上下文（点击右侧“项目上下文”可沉淀技术栈与开发规范）</div>`
                         }
                       </div>
-                      <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                      <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
                         <button class="btn btn-primary btn-xs" onclick="window.appUI.selectProject(${jsArg(p.id)}, true)">在此发起任务</button>
                         <button class="btn btn-secondary btn-xs" onclick="window.appUI.openProjectContextModal(${jsArg(p.id)})">项目上下文</button>
                         <button class="btn btn-secondary btn-xs" onclick="window.appUI.openLocalFolder(${jsArg(p.path)})">打开目录</button>
                         <button class="btn btn-secondary btn-xs" onclick="window.appUI.openLocalEditor(${jsArg(p.path)})">编辑器打开</button>
                         <button class="btn btn-secondary btn-xs" onclick="window.appUI.togglePinProject(${jsArg(p.id)})">${p.pinned ? '取消置顶' : '置顶'}</button>
-                        <button class="btn btn-ghost btn-xs" onclick="window.appUI.deleteProject(${jsArg(p.id)})">${icon('trash', 'svg-icon-sm')}</button>
+                        <button class="btn btn-ghost btn-xs" title="更多操作" onclick="event.stopPropagation();window.appUI.openProjectContextMenu(event, ${jsArg(p.id)})">⋯</button>
                       </div>
                     </div>
                   `;
@@ -3001,7 +3437,10 @@
   function renderHistoryView() {
     const q = (state.historyQuery || '').trim().toLowerCase();
     const f = state.historyFilter;
-    const filtered = state.runs.filter((r) => {
+    const isTrash = f === 'trash';
+    const sourceList = isTrash ? (state.trashedRuns || []) : state.runs.filter((r) => !r.deletedAt);
+    const filtered = sourceList.filter((r) => {
+      if (isTrash) return true;
       if (f === 'archived') return Boolean(r.archived);
       if (r.archived) return false;
       if (f === 'running') return r.status === 'running' || r.status === 'paused' || r.status === 'waiting_input';
@@ -3019,6 +3458,7 @@
       );
     });
 
+    const trashedCount = (state.trashedRuns || []).length;
     const filters = [
       { id: 'all', label: '全部' },
       { id: 'running', label: '运行中与队列' },
@@ -3026,16 +3466,19 @@
       { id: 'failed', label: '失败与中止' },
       { id: 'completed', label: '已完成' },
       { id: 'archived', label: '已归档' },
+      { id: 'trash', label: `回收站 (${trashedCount})` },
     ];
 
     const locks = Array.isArray(state.workspaceLocks) ? state.workspaceLocks : [];
+    const selectedIds = Array.from(state.selectedRunIds || []).filter((id) => filtered.some((r) => r.id === id));
+    const allChecked = filtered.length > 0 && filtered.every((r) => state.selectedRunIds?.has(r.id));
 
     return `
       <div class="page-container">
         <div class="section-header">
           <div>
             <h2 class="page-h2">任务中心</h2>
-            <p class="page-desc">统一管理并行任务、工作区写入队列、待人工处理项与历史记录，支持复制任务与一键恢复。</p>
+            <p class="page-desc">统一管理并行任务、工作区写入队列、待人工处理项与回收站；删除任务记录绝不会删除磁盘源代码。</p>
           </div>
           <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
             <input type="text" class="input input-sm" placeholder="搜索任务标题、需求或目录..." value="${escapeHtml(state.historyQuery)}" oninput="window.appUI.setHistoryQuery(this.value)" />
@@ -3051,7 +3494,31 @@
         </div>
 
         ${
-          locks.length > 0
+          selectedIds.length > 0
+            ? `
+          <div class="batch-toolbar">
+            <span>已选择 <strong>${selectedIds.length}</strong> 个任务（删除任务记录不会删除磁盘项目源码）</span>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;">
+              ${
+                isTrash
+                  ? `
+                <button type="button" class="btn btn-primary btn-xs" onclick="window.appUI.batchRunAction('restore')">批量恢复</button>
+                <button type="button" class="btn btn-danger btn-xs" onclick="window.appUI.batchRunAction('permanent_delete')">批量永久删除</button>
+              `
+                  : `
+                <button type="button" class="btn btn-secondary btn-xs" onclick="window.appUI.batchRunAction('archive')">批量归档</button>
+                <button type="button" class="btn btn-danger btn-xs" onclick="window.appUI.batchRunAction('delete')">批量移入回收站</button>
+              `
+              }
+              <button type="button" class="btn btn-ghost btn-xs" onclick="window.appUI.clearRunSelection()">取消选择</button>
+            </div>
+          </div>
+        `
+            : ''
+        }
+
+        ${
+          locks.length > 0 && !isTrash
             ? `
           <div class="lock-banner">
             <strong>当前活跃工作区写入锁（同目录自动排队防覆盖）</strong>
@@ -3071,35 +3538,59 @@
             : ''
         }
 
+        ${
+          filtered.length > 0
+            ? `
+          <div style="display:flex;align-items:center;justify-content:space-between;padding:0 4px;">
+            <label style="display:inline-flex;align-items:center;gap:6px;font-size:12.5px;cursor:pointer;" class="muted">
+              <input type="checkbox" ${allChecked ? 'checked' : ''} onchange="window.appUI.toggleSelectAllRuns(this.checked)" />
+              <span>全选当前列表（共 ${filtered.length} 条）</span>
+            </label>
+          </div>
+        `
+            : ''
+        }
+
         <div class="list-table">
           ${
             filtered.length === 0
-              ? `<div class="card" style="text-align:center;padding:34px;"><span class="muted">没有符合条件的任务记录。</span></div>`
+              ? `<div class="card" style="text-align:center;padding:34px;"><span class="muted">${isTrash ? '回收站为空。' : '没有符合条件的任务记录。'}</span></div>`
               : filtered
                   .map((r) => {
                     const meta = runStatusMeta(r);
                     const dur = formatDuration(Math.max(0, Date.parse(r.updatedAt || r.createdAt) - Date.parse(r.createdAt)));
                     const isQueued = locks.some((lk) => lk.queuedRunIds.includes(r.id));
+                    const isSel = state.selectedRunIds?.has(r.id);
                     return `
-                      <div class="list-row">
-                        <div style="min-width:0;flex:1;cursor:pointer;" onclick="window.appUI.navigate('run', ${jsArg(r.id)})">
+                      <div class="list-row" oncontextmenu="${isTrash ? '' : `event.preventDefault();event.stopPropagation();window.appUI.openRunContextMenu(event, ${jsArg(r.id)})`}">
+                        <input type="checkbox" ${isSel ? 'checked' : ''} onclick="event.stopPropagation();" onchange="window.appUI.toggleRunSelection(${jsArg(r.id)}, this.checked)" />
+                        <div style="min-width:0;flex:1;cursor:pointer;" onclick="${isTrash ? '' : `window.appUI.navigate('run', ${jsArg(r.id)})`}">
                           <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
                             <span class="badge ${meta.badge}"><span class="dot ${meta.dot}"></span>${escapeHtml(isQueued ? '排队等待工作区' : meta.label)}</span>
                             <strong>${escapeHtml(r.title || r.pipelineName)}</strong>
                             ${r.pinned ? `<span class="badge badge-primary">置顶</span>` : ''}
+                            ${r.deletedAt ? `<span class="badge badge-error">回收站</span>` : ''}
                             ${r.checkpoints?.length ? `<span class="badge badge-muted">${r.checkpoints.length} 个检查点</span>` : ''}
                           </div>
                           <div class="muted" style="font-size:12.5px;margin-top:5px;">
-                            ${escapeHtml(r.errorInfo?.title || `${r.pipelineName} · 第 ${r.round}/${r.maxRounds} 轮`)} · 耗时 ${escapeHtml(dur)} · ${escapeHtml(formatRelativeTime(r.updatedAt))}
+                            ${escapeHtml(r.errorInfo?.title || `${r.pipelineName} · 第 ${r.round}/${r.maxRounds} 轮`)} · 耗时 ${escapeHtml(dur)} · ${escapeHtml(formatRelativeTime(r.deletedAt || r.updatedAt))}
                           </div>
                         </div>
-                        <div style="display:flex;gap:6px;flex-wrap:wrap;">
-                          <button class="btn btn-primary btn-xs" onclick="window.appUI.navigate('run', ${jsArg(r.id)})">${r.status === 'failed' || r.status === 'review_failed' ? '诊断与恢复' : '查看详情'}</button>
-                          ${r.status === 'completed' ? `<button class="btn btn-secondary btn-xs" onclick="window.appUI.navigate('delivery', ${jsArg(r.id)})">成果交付</button>` : ''}
-                          <button class="btn btn-secondary btn-xs" onclick="window.appUI.duplicateRun(${jsArg(r.id)})">复制任务</button>
-                          <button class="btn btn-secondary btn-xs" onclick="window.appUI.togglePinRun(${jsArg(r.id)})">${r.pinned ? '取消置顶' : '置顶'}</button>
-                          <button class="btn btn-secondary btn-xs" onclick="window.appUI.openRenameRunModal(${jsArg(r.id)})">重命名</button>
-                          <button class="btn btn-ghost btn-xs" onclick="window.appUI.toggleArchiveRun(${jsArg(r.id)})">${r.archived ? '取消归档' : '归档'}</button>
+                        <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
+                          ${
+                            isTrash
+                              ? `
+                            <button class="btn btn-primary btn-xs" onclick="window.appUI.restoreRun(${jsArg(r.id)})">恢复任务</button>
+                            <button class="btn btn-danger btn-xs" onclick="window.appUI.openPermanentDeleteModal([${jsArg(r.id)}])">永久删除</button>
+                          `
+                              : `
+                            <button class="btn btn-primary btn-xs" onclick="window.appUI.navigate('run', ${jsArg(r.id)})">${r.status === 'failed' || r.status === 'review_failed' ? '诊断与恢复' : '查看详情'}</button>
+                            ${r.status === 'completed' ? `<button class="btn btn-secondary btn-xs" onclick="window.appUI.navigate('delivery', ${jsArg(r.id)})">成果交付</button>` : ''}
+                            <button class="btn btn-secondary btn-xs" onclick="window.appUI.duplicateRun(${jsArg(r.id)})">复制任务</button>
+                            <button class="btn btn-ghost btn-xs" onclick="window.appUI.softDeleteRun(${jsArg(r.id)})" title="移入回收站">${icon('trash', 'svg-icon-sm')}</button>
+                            <button class="btn btn-ghost btn-xs" title="更多操作" onclick="event.stopPropagation();window.appUI.openRunContextMenu(event, ${jsArg(r.id)})">⋯</button>
+                          `
+                          }
                         </div>
                       </div>
                     `;
@@ -3422,7 +3913,7 @@
       : seed.reasoningEffort || '';
     const initialBaseUrl = existing
       ? cfg.apiBaseUrl || ''
-      : seed.apiBaseUrl || (adapter === 'api' ? 'https://api.openai.com/v1' : '');
+      : seed.apiBaseUrl || '';
 
     state.agentForm = {
       isEdit: Boolean(existing),
@@ -3432,6 +3923,7 @@
       color: existing ? existing.color || '#3b82f6' : seed.color || (cliPreset === 'codex' ? '#10b981' : '#3b82f6'),
       adapter,
       cliPreset,
+      selectedProviderPreset: existing ? (cfg.apiProviderId ? `saved:${cfg.apiProviderId}` : '') : (seed.selectedProviderPreset || ''),
       dshProvider: existing ? cfg.dshProvider || 'deepseek-account' : seed.dshProvider || 'deepseek-account',
       cliPath: existing
         ? (cliPreset === 'dsh' ? cfg.dshBinPath || '' : cfg.cliCommand || '')
@@ -3486,6 +3978,48 @@
     }
 
     renderAgentModal();
+  }
+
+  function renderAgentModalListHtml(f) {
+    const q = (f.modelSearch || '').trim().toLowerCase();
+    const visibleModels = (f.models || []).filter((m) => {
+      if (f.onlyFavorites && !m.favorite) return false;
+      if (!q) return true;
+      return (
+        m.id.toLowerCase().includes(q) ||
+        (m.displayName || '').toLowerCase().includes(q) ||
+        (m.customDisplayName || '').toLowerCase().includes(q) ||
+        (m.description || '').toLowerCase().includes(q)
+      );
+    });
+    if (visibleModels.length === 0) {
+      return `<div class="muted" style="padding:10px;font-size:12.5px;">没有匹配“${escapeHtml(f.modelSearch)}”的模型，可点击右上角“手动输入 ID”。</div>`;
+    }
+    return visibleModels
+      .map((m) => {
+        const isSel = m.id === f.model;
+        const label = m.customDisplayName || m.displayName || m.id;
+        const effCnt = m.supportedReasoningEfforts?.length || 0;
+        return `
+          <button type="button" class="model-option-item ${isSel ? 'selected' : ''}" onclick="window.appUI.selectModelInAgentModal(${jsArg(m.id)})">
+            <div style="min-width:0;flex:1;">
+              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                <strong style="font-size:13px;">${escapeHtml(label)}</strong>
+                <code class="mono subtle" style="font-size:11.5px;">${escapeHtml(m.id)}</code>
+                ${m.isDefault ? `<span class="badge badge-primary" style="font-size:10.5px;">默认</span>` : ''}
+                ${m.favorite ? `<span style="color:#f59e0b;font-size:12px;">★</span>` : ''}
+                ${m.verified ? `<span class="badge badge-success" style="font-size:10.5px;">已验证</span>` : ''}
+              </div>
+              ${m.description ? `<div class="subtle truncate" style="font-size:11.5px;margin-top:2px;">${escapeHtml(m.description)}</div>` : ''}
+            </div>
+            <div style="display:flex;align-items:center;gap:5px;flex-shrink:0;">
+              ${effCnt > 0 ? `<span class="badge badge-muted" style="font-size:10.5px;">${effCnt} 档推理</span>` : ''}
+              ${m.contextWindow ? `<span class="badge badge-muted" style="font-size:10.5px;">${Math.round(m.contextWindow / 1000)}K</span>` : ''}
+            </div>
+          </button>
+        `;
+      })
+      .join('');
   }
 
   function renderAgentModal() {
@@ -3642,7 +4176,7 @@
               <option value="">— 选择服务商预设或已保存配置 —</option>
               ${savedProviders.length > 0 ? `<optgroup label="已保存的服务商">${savedProviders.map((p) => `<option value="saved:${escapeHtml(p.id)}" ${f.apiProviderId === p.id ? 'selected' : ''}>${escapeHtml(p.name)} (${escapeHtml(p.apiFormat)})</option>`).join('')}</optgroup>` : ''}
               <optgroup label="常用服务商预设">
-                ${API_PROVIDER_PRESETS.map((p) => `<option value="${escapeHtml(p.id)}">${escapeHtml(p.name)}</option>`).join('')}
+                ${API_PROVIDER_PRESETS.map((p) => `<option value="${escapeHtml(p.id)}" ${f.selectedProviderPreset === p.id ? 'selected' : ''}>${escapeHtml(p.name)}</option>`).join('')}
               </optgroup>
             </select>
           </div>
@@ -3658,7 +4192,7 @@
 
         <div class="field-group">
           <label class="field-label">Base URL（自动规范化，不会重复拼接 /v1 或 /models）</label>
-          <input class="input input-sm mono" value="${escapeHtml(f.apiBaseUrl)}" placeholder="https://api.openai.com/v1" oninput="window.appUI.updateAgentForm('apiBaseUrl', this.value, false)" onblur="window.appUI.renderAgentModalOnly()" />
+          <input class="input input-sm mono" value="${escapeHtml(f.apiBaseUrl)}" placeholder="https://api.openai.com/v1" oninput="window.appUI.updateAgentForm('apiBaseUrl', this.value, false)" />
         </div>
 
         ${
@@ -3673,11 +4207,13 @@
                   ? `已保存密钥 (${f.apiKeyMasked})，留空则继续复用`
                   : '请输入 API Key（本地网关可留空）'
             }" oninput="window.appUI.updateAgentForm('apiKey', this.value, false)" />
+            <div id="agentBaseUrlWarning">
             ${
               baseUrlChanged
                 ? `<div class="effort-hint-box" style="margin-top:4px;">安全提示：您修改了 Base URL，系统不会将原有密钥发送至新地址 <code>${escapeHtml(targetHostLabel)}</code>，请重新填写对应密钥。</div>`
                 : ''
             }
+            </div>
           </div>
         `
             : ''
@@ -3781,39 +4317,11 @@
           `
               : `
             <div style="display:flex;gap:6px;align-items:center;">
-              <input class="input input-sm" style="flex:1;" value="${escapeHtml(f.modelSearch)}" placeholder="搜索模型名称或 ID（共 ${f.models.length} 个）..." oninput="window.appUI.updateAgentForm('modelSearch', this.value, true)" />
+              <input id="agentModelSearchInput" class="input input-sm" style="flex:1;" value="${escapeHtml(f.modelSearch)}" placeholder="搜索模型名称或 ID（共 ${f.models.length} 个）..." oninput="window.appUI.filterAgentModalModels(this.value)" />
               <button class="btn ${f.onlyFavorites ? 'btn-primary' : 'btn-secondary'} btn-xs" onclick="window.appUI.toggleAgentFavFilter()">★ 收藏</button>
             </div>
-            <div class="model-list-scroll" role="listbox" aria-label="可用模型列表">
-              ${
-                visibleModels.length > 0
-                  ? visibleModels
-                      .map((m) => {
-                        const isSel = m.id === f.model;
-                        const label = m.customDisplayName || m.displayName || m.id;
-                        const effCnt = m.supportedReasoningEfforts?.length || 0;
-                        return `
-                          <button type="button" class="model-option-item ${isSel ? 'selected' : ''}" onclick="window.appUI.selectModelInAgentModal(${jsArg(m.id)})">
-                            <div style="min-width:0;flex:1;">
-                              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
-                                <strong style="font-size:13px;">${escapeHtml(label)}</strong>
-                                <code class="mono subtle" style="font-size:11.5px;">${escapeHtml(m.id)}</code>
-                                ${m.isDefault ? `<span class="badge badge-primary" style="font-size:10.5px;">默认</span>` : ''}
-                                ${m.favorite ? `<span style="color:#f59e0b;font-size:12px;">★</span>` : ''}
-                                ${m.verified ? `<span class="badge badge-success" style="font-size:10.5px;">已验证</span>` : ''}
-                              </div>
-                              ${m.description ? `<div class="subtle truncate" style="font-size:11.5px;margin-top:2px;">${escapeHtml(m.description)}</div>` : ''}
-                            </div>
-                            <div style="display:flex;align-items:center;gap:5px;flex-shrink:0;">
-                              ${effCnt > 0 ? `<span class="badge badge-muted" style="font-size:10.5px;">${effCnt} 档推理</span>` : ''}
-                              ${m.contextWindow ? `<span class="badge badge-muted" style="font-size:10.5px;">${Math.round(m.contextWindow / 1000)}K</span>` : ''}
-                            </div>
-                          </button>
-                        `;
-                      })
-                      .join('')
-                  : `<div class="muted" style="padding:10px;font-size:12.5px;">没有匹配“${escapeHtml(f.modelSearch)}”的模型，可点击右上角“手动输入 ID”。</div>`
-              }
+            <div id="agentModalModelList" class="model-list-scroll" role="listbox" aria-label="可用模型列表">
+              ${renderAgentModalListHtml(f)}
             </div>
             ${
               f.model
@@ -3963,13 +4471,80 @@
     setFinalFixByAuditor(enabled) {
       state.draft.finalFixByAuditor = Boolean(enabled);
       writeStorage(LS.finalFixByAuditor, state.draft.finalFixByAuditor);
+      void api('/api/settings', {
+        method: 'PUT',
+        body: JSON.stringify({ autoFinalFixByAuditor: state.draft.finalFixByAuditor }),
+      }).catch(() => {});
       renderCurrentPage();
     },
 
-    setFinalFixMaxRounds(val) {
-      const n = Math.min(5, Math.max(1, Number(val) || 2));
+    setFinalFixMaxRounds(val, rerender = true) {
+      const n = Math.min(5, Math.max(1, Math.round(Number(val) || 2)));
       state.draft.finalFixMaxRounds = n;
       writeStorage(LS.finalFixMaxRounds, n);
+      void api('/api/settings', {
+        method: 'PUT',
+        body: JSON.stringify({ defaultMaxFinalFixRounds: n }),
+      }).catch(() => {});
+      if (rerender) renderCurrentPage();
+    },
+
+    stepFinalFixRounds(delta) {
+      const cur = Number(state.draft.finalFixMaxRounds) || 2;
+      this.setFinalFixMaxRounds(cur + delta, true);
+    },
+
+    setDevRounds(val) {
+      const n = Math.min(10, Math.max(1, Math.round(Number(val) || 3)));
+      state.draft.maxRounds = n;
+      writeStorage(LS.maxRounds, n);
+      void api('/api/settings', {
+        method: 'PUT',
+        body: JSON.stringify({ defaultMaxRounds: n }),
+      }).catch(() => {});
+      renderCurrentPage();
+    },
+
+    stepDevRounds(delta) {
+      const cur = Number(state.draft.maxRounds) || 3;
+      this.setDevRounds(cur + delta);
+    },
+
+    toggleRoundPopover(which, event) {
+      if (event) event.stopPropagation();
+      state.roundPopoverOpen = state.roundPopoverOpen === which ? null : which;
+      renderCurrentPage();
+    },
+
+    async saveProjectDefaultRounds() {
+      const d = state.draft;
+      if (d.workspaceMode !== 'selected' || !d.workspacePath) {
+        showToast('请先选择一个项目目录，再保存项目默认轮次', 'info');
+        return;
+      }
+      try {
+        let proj = state.projects.find((p) => p.path.toLowerCase() === d.workspacePath.toLowerCase());
+        if (!proj) {
+          const created = await api('/api/projects', {
+            method: 'POST',
+            body: JSON.stringify({ path: d.workspacePath, name: d.projectName, createDir: false }),
+          });
+          proj = created.project;
+        }
+        await api(`/api/projects/${encodeURIComponent(proj.id)}`, {
+          method: 'PUT',
+          body: JSON.stringify({
+            defaultMaxRounds: Math.min(10, Math.max(1, Math.round(Number(d.maxRounds) || 3))),
+            defaultAutoFinalFix: Boolean(d.finalFixByAuditor),
+            defaultMaxFinalFixRounds: Math.min(5, Math.max(1, Math.round(Number(d.finalFixMaxRounds) || 2))),
+          }),
+        });
+        state.roundPopoverOpen = null;
+        await refreshStateSilent();
+        showToast(`已将当前轮次配置保存为项目「${proj.name}」默认值`, 'success');
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
     },
 
     setFinalReviewer(agentId) {
@@ -4017,27 +4592,136 @@
       renderCurrentPage();
     },
 
+    openHomeFolderPicker() {
+      state.roundPopoverOpen = null;
+      closeContextMenu();
+      void openFolderPickerModal('select', state.draft.workspacePath || '');
+    },
+
+    toggleDirectPathInput() {
+      state.showDirectPathInput = !state.showDirectPathInput;
+      renderCurrentPage();
+      if (state.showDirectPathInput) {
+        setTimeout(() => document.getElementById('directWorkspaceInput')?.focus(), 20);
+      }
+    },
+
+    async applyDirectWorkspacePath() {
+      const dir = (document.getElementById('directWorkspaceInput')?.value || '').trim();
+      if (!dir) {
+        showToast('请输入本机项目绝对路径', 'error');
+        return;
+      }
+      state.draft.workspaceMode = 'selected';
+      state.draft.workspacePath = dir;
+      state.draft.projectName = dir.split(/[\\/]/).pop() || dir;
+      state.showDirectPathInput = false;
+      writeStorage(LS.activeProjectPath, dir);
+      writeStorage(LS.activeProjectName, state.draft.projectName);
+      const status = await this.checkWorkspacePath(dir);
+      if (status?.ok) {
+        try {
+          await api('/api/projects', {
+            method: 'POST',
+            body: JSON.stringify({ path: dir, createDir: false }),
+          });
+          await refreshStateSilent();
+        } catch {
+          // ignore if bind fails
+        }
+        showToast('已切换工作目录，路径存在且可写', 'success');
+      } else {
+        showToast(status?.message || '路径校验未通过，请确认目录是否存在且可写', 'warning');
+      }
+      renderChrome();
+      renderCurrentPage();
+    },
+
+    async checkWorkspacePath(dirPath) {
+      if (!dirPath) {
+        state.pathStatus = null;
+        return null;
+      }
+      try {
+        const res = await api('/api/system/check-path', {
+          method: 'POST',
+          body: JSON.stringify({ path: dirPath }),
+        });
+        state.pathStatus = res;
+        if (
+          state.route.page === 'home' &&
+          document.activeElement?.id !== 'homePrompt' &&
+          document.activeElement?.id !== 'directWorkspaceInput'
+        ) {
+          renderCurrentPage();
+        }
+        return res;
+      } catch (err) {
+        state.pathStatus = { ok: false, exists: false, writable: false, message: err.message };
+        return state.pathStatus;
+      }
+    },
+
+    async toggleFavoriteDir(dirPath) {
+      const dir = (dirPath || '').trim();
+      if (!dir) return;
+      const favs = [...(state.settings.favoriteWorkspaceDirs || [])];
+      const idx = favs.findIndex((x) => x.toLowerCase() === dir.toLowerCase());
+      if (idx >= 0) favs.splice(idx, 1);
+      else favs.unshift(dir);
+      try {
+        await api('/api/settings', {
+          method: 'PUT',
+          body: JSON.stringify({ favoriteWorkspaceDirs: favs.slice(0, 20) }),
+        });
+        await refreshStateSilent();
+        showToast(idx >= 0 ? '已取消收藏常用目录' : '已收藏为常用目录', 'success');
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+    },
+
+    copyText(text, msg = '已复制到剪贴板') {
+      if (!text) return;
+      if (navigator.clipboard?.writeText) {
+        void navigator.clipboard.writeText(text).then(() => showToast(msg, 'success'));
+      } else {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand('copy');
+        document.body.removeChild(ta);
+        showToast(msg, 'success');
+      }
+    },
+
     handleWorkspaceModeSelect(val) {
       if (val === 'auto') {
         state.draft.workspaceMode = 'auto';
         state.draft.workspacePath = '';
         state.draft.projectName = '自动独立工作区';
+        state.pathStatus = null;
         writeStorage(LS.activeProjectPath, '');
         writeStorage(LS.activeProjectName, '自动独立工作区');
         renderChrome();
         renderCurrentPage();
         return;
       }
-      if (val === 'pick_existing') {
-        void openFolderPickerModal('select', state.draft.workspacePath || '');
-        return;
-      }
-      if (val === 'create_new') {
-        openNewProjectModal();
-        return;
-      }
       if (val.startsWith('proj:')) {
         this.selectProject(val.slice(5), false);
+        return;
+      }
+      if (val.startsWith('dir:')) {
+        const dir = val.slice(4);
+        state.draft.workspaceMode = 'selected';
+        state.draft.workspacePath = dir;
+        state.draft.projectName = dir.split(/[\\/]/).pop() || dir;
+        writeStorage(LS.activeProjectPath, dir);
+        writeStorage(LS.activeProjectName, state.draft.projectName);
+        void this.checkWorkspacePath(dir);
+        renderChrome();
+        renderCurrentPage();
       }
     },
 
@@ -4049,6 +4733,19 @@
       state.draft.projectName = p.name;
       writeStorage(LS.activeProjectPath, p.path);
       writeStorage(LS.activeProjectName, p.name);
+      if (typeof p.defaultMaxRounds === 'number' && p.defaultMaxRounds >= 1 && p.defaultMaxRounds <= 10) {
+        state.draft.maxRounds = p.defaultMaxRounds;
+        writeStorage(LS.maxRounds, p.defaultMaxRounds);
+      }
+      if (typeof p.defaultAutoFinalFix === 'boolean') {
+        state.draft.finalFixByAuditor = p.defaultAutoFinalFix;
+        writeStorage(LS.finalFixByAuditor, p.defaultAutoFinalFix);
+      }
+      if (typeof p.defaultMaxFinalFixRounds === 'number' && p.defaultMaxFinalFixRounds >= 1 && p.defaultMaxFinalFixRounds <= 5) {
+        state.draft.finalFixMaxRounds = p.defaultMaxFinalFixRounds;
+        writeStorage(LS.finalFixMaxRounds, p.defaultMaxFinalFixRounds);
+      }
+      void this.checkWorkspacePath(p.path);
       renderChrome();
       if (goHome) navigate('home');
       else if (state.route.page === 'home' || state.route.page === 'projects') renderCurrentPage();
@@ -4176,14 +4873,22 @@
         });
 
         // Save user's last preferences cleanly
+        const recentDirs = [...(state.settings.recentWorkspaceDirs || [])];
+        if (d.workspaceMode === 'selected' && d.workspacePath) {
+          const cleanIdx = recentDirs.findIndex((x) => x.toLowerCase() === d.workspacePath.toLowerCase());
+          if (cleanIdx >= 0) recentDirs.splice(cleanIdx, 1);
+          recentDirs.unshift(d.workspacePath);
+        }
         void api('/api/settings', {
           method: 'PUT',
           body: JSON.stringify({
             lastCollabMode: d.collabMode,
             lastRoleAssignments: d.roles,
+            defaultMaxRounds: Number(d.maxRounds) || 3,
             autoFinalFixByAuditor: Boolean(d.finalFixByAuditor),
             defaultMaxFinalFixRounds: Number(d.finalFixMaxRounds) || 2,
             defaultFinalReviewerId: d.finalReviewerId || '',
+            recentWorkspaceDirs: recentDirs.slice(0, 12),
           }),
         }).catch(() => {});
 
@@ -5053,6 +5758,20 @@
       renderCurrentPage();
     },
 
+    filterTeamModels(q) {
+      state.modelSearch = q || '';
+      const container = document.getElementById('teamModelGroupsContainer');
+      if (container) container.innerHTML = renderTeamModelGroupsHtml();
+      else renderCurrentPage();
+    },
+
+    filterAgentModalModels(q) {
+      if (!state.agentForm) return;
+      state.agentForm.modelSearch = q || '';
+      const list = document.getElementById('agentModalModelList');
+      if (list) list.innerHTML = renderAgentModalListHtml(state.agentForm);
+    },
+
     setModelFilter(f) {
       state.modelFilter = f;
       renderCurrentPage();
@@ -5271,14 +5990,17 @@
 
     createAgentFromModel(adapter, cliPreset, provider, modelId, displayName, defaultEffort) {
       const provObj = (state.modelsOverview.providers || []).find((p) => p.id === provider);
+      const fallbackAgent = !provObj
+        ? state.agents.find((a) => a.adapter === 'api' && (a.config?.apiProviderId === provider || a.id === provider))
+        : null;
       openAgentModal(null, {
         name: `${displayName} 助手`,
         adapter,
         cliPreset: cliPreset || (adapter === 'cli' ? 'generic' : undefined),
         dshProvider: cliPreset === 'dsh' ? provider : undefined,
-        apiProviderId: provObj?.id || '',
-        apiFormat: provObj?.apiFormat || 'openai',
-        apiBaseUrl: provObj?.apiBaseUrl || '',
+        apiProviderId: provObj?.id || fallbackAgent?.config?.apiProviderId || '',
+        apiFormat: provObj?.apiFormat || fallbackAgent?.config?.apiFormat || 'openai',
+        apiBaseUrl: provObj?.apiBaseUrl || fallbackAgent?.config?.apiBaseUrl || '',
         model: modelId,
         modelDisplayName: displayName,
         reasoningEffort: defaultEffort || '',
@@ -5404,25 +6126,30 @@
 
     updateAgentForm(key, value, rerender = false) {
       if (!state.agentForm) return;
-      state.agentForm[key] = value;
+      const f = state.agentForm;
+      f[key] = value;
       if (key === 'adapter' || key === 'cliPreset' || key === 'dshProvider' || key === 'apiFormat') {
-        state.agentForm.effortNotice = '';
-        state.agentForm.discoveryResult = null;
-        state.agentForm.models = [];
+        f.model = '';
+        f.modelDisplayName = '';
+        f.modelSource = '';
+        f.reasoningEffort = '';
+        f.effortNotice = '';
+        f.discoveryResult = null;
+        f.models = [];
         if (key === 'cliPreset') {
           const codexC = state.detectedClients.find((c) => c.id === 'codex');
           const dshC = state.detectedClients.find((c) => c.id === 'deepseek-harness');
-          state.agentForm.cliPath =
+          f.cliPath =
             value === 'codex'
               ? codexC?.executablePath || ''
               : value === 'dsh'
                 ? dshC?.entryPath || ''
                 : '';
         }
-        const cached = findCachedModelsForForm(state.agentForm);
+        const cached = findCachedModelsForForm(f);
         if (cached) {
-          state.agentForm.models = cached.models || [];
-          state.agentForm.discoveryResult = {
+          f.models = cached.models || [];
+          f.discoveryResult = {
             ok: true,
             source: cached.source,
             sourceLabel: cached.sourceLabel,
@@ -5434,6 +6161,18 @@
             providerLabel: cached.providerLabel,
           };
         }
+      } else if (key === 'apiBaseUrl') {
+        const warnEl = document.getElementById('agentBaseUrlWarning');
+        if (warnEl) {
+          const baseUrlChanged =
+            f.isEdit &&
+            f.hasSavedApiKey &&
+            f.originalApiBaseUrl &&
+            safeOriginHost(f.apiBaseUrl).toLowerCase() !== safeOriginHost(f.originalApiBaseUrl).toLowerCase();
+          warnEl.innerHTML = baseUrlChanged
+            ? `<div class="effort-hint-box" style="margin-top:4px;">安全提示：您修改了 Base URL，系统不会将原有密钥发送至新地址 <code>${escapeHtml(safeOriginHost(f.apiBaseUrl) || f.apiBaseUrl)}</code>，请重新填写对应密钥。</div>`
+            : '';
+        }
       }
       if (rerender) renderAgentModal();
     },
@@ -5441,6 +6180,7 @@
     selectApiProviderPreset(val) {
       const f = state.agentForm;
       if (!f || !val) return;
+      f.selectedProviderPreset = val;
       if (val.startsWith('saved:')) {
         const pid = val.slice(6);
         const prov = (state.modelsOverview.providers || []).find((p) => p.id === pid);
@@ -5459,9 +6199,16 @@
         if (preset) {
           f.apiProviderId = '';
           f.apiFormat = preset.apiFormat;
-          if (preset.apiBaseUrl) f.apiBaseUrl = preset.apiBaseUrl;
+          if (preset.id !== 'preset:custom' && preset.apiBaseUrl) {
+            f.apiBaseUrl = preset.apiBaseUrl;
+          }
         }
       }
+      f.model = '';
+      f.modelDisplayName = '';
+      f.modelSource = '';
+      f.reasoningEffort = '';
+      f.effortNotice = '';
       f.models = [];
       f.discoveryResult = null;
       const cached = findCachedModelsForForm(f);
@@ -5753,12 +6500,325 @@
 
     setHistoryFilter(f) {
       state.historyFilter = f;
+      state.selectedRunIds.clear();
       renderCurrentPage();
     },
 
     setHistoryQuery(q) {
       state.historyQuery = q;
       renderCurrentPage();
+    },
+
+    execContextAction(idx) {
+      const fn = contextMenuActions?.[idx];
+      closeContextMenu();
+      if (typeof fn === 'function') fn();
+    },
+
+    openRunContextMenu(event, runId) {
+      const r = getRunById(runId);
+      if (!r) return;
+      const isRunning = r.status === 'running' || r.status === 'paused' || r.status === 'waiting_input';
+      openContextMenu(event, [
+        { label: '打开任务', iconName: 'play', onClick: () => navigate('run', r.id) },
+        { label: '重命名', iconName: 'edit', onClick: () => this.openRenameRunModal(r.id) },
+        { label: r.pinned ? '取消置顶' : '置顶任务', iconName: 'star', onClick: () => this.togglePinRun(r.id) },
+        { label: '复制为新任务', iconName: 'copy', onClick: () => this.duplicateRun(r.id) },
+        {
+          label: '打开工作目录',
+          iconName: 'folderOpen',
+          disabled: !r.workspaceDir,
+          onClick: () => r.workspaceDir && this.openLocalFolder(r.workspaceDir),
+        },
+        {
+          label: '导出 Markdown',
+          iconName: 'download',
+          onClick: () => {
+            window.open(`/api/runs/${encodeURIComponent(r.id)}/export`, '_blank');
+          },
+        },
+        { label: r.archived ? '取消归档' : '归档任务', iconName: 'package', onClick: () => this.toggleArchiveRun(r.id) },
+        { sep: true },
+        {
+          label: isRunning ? '删除任务（需先停止）' : '删除任务（移入回收站）',
+          iconName: 'trash',
+          danger: true,
+          onClick: () => this.softDeleteRun(r.id),
+        },
+      ]);
+    },
+
+    openProjectContextMenu(event, projectId) {
+      const p = state.projects.find((x) => x.id === projectId);
+      if (!p) return;
+      openContextMenu(event, [
+        { label: '在此发起任务', iconName: 'play', onClick: () => this.selectProject(p.id, true) },
+        { label: '打开目录', iconName: 'folderOpen', onClick: () => this.openLocalFolder(p.path) },
+        { label: '使用编辑器打开', iconName: 'fileCode', onClick: () => this.openLocalEditor(p.path) },
+        { label: '编辑项目名称', iconName: 'edit', onClick: () => this.renameProjectModal(p.id) },
+        { label: '编辑项目上下文', iconName: 'layers', onClick: () => this.openProjectContextModal(p.id) },
+        { label: p.pinned ? '取消置顶' : '置顶项目', iconName: 'star', onClick: () => this.togglePinProject(p.id) },
+        { label: '从最近项目移除', iconName: 'x', onClick: () => this.removeProjectFromRecent(p.id) },
+        { sep: true },
+        { label: '解除项目绑定', iconName: 'trash', danger: true, onClick: () => this.confirmDeleteProjectUnbind(p.id) },
+      ]);
+    },
+
+    async softDeleteRun(runId) {
+      const r = getRunById(runId);
+      if (!r) return;
+      if (r.status === 'running' || r.status === 'paused' || r.status === 'waiting_input') {
+        showToast('运行中的任务必须先停止后才能删除', 'error');
+        return;
+      }
+      try {
+        await api(`/api/runs/${encodeURIComponent(runId)}`, { method: 'DELETE' });
+        state.selectedRunIds.delete(runId);
+        await refreshStateSilent();
+        if (state.route.page === 'run' && state.route.id === runId) {
+          navigate('history');
+        }
+        showToast(`已将「${r.title || r.id}」移入回收站（未删除项目源码）`, 'info', {
+          label: '撤销删除',
+          onClick: () => {
+            void window.appUI.restoreRun(runId);
+          },
+        });
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+    },
+
+    async restoreRun(runId) {
+      try {
+        await api(`/api/runs/${encodeURIComponent(runId)}/restore`, { method: 'POST', body: '{}' });
+        state.selectedRunIds.delete(runId);
+        await refreshStateSilent();
+        showToast('已恢复任务记录', 'success');
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+    },
+
+    openPermanentDeleteModal(runIds) {
+      const ids = Array.isArray(runIds) ? runIds.filter(Boolean) : [runIds].filter(Boolean);
+      if (ids.length === 0) return;
+      state.pendingPermanentDeleteIds = ids;
+      openModal(
+        '确认永久删除任务记录',
+        `
+          <div style="display:flex;flex-direction:column;gap:10px;">
+            <p style="margin:0;">确定永久删除选中的 <strong>${ids.length}</strong> 条任务记录吗？此操作无法撤销。</p>
+            <div class="effort-hint-box">安全确认：永久删除仅清理 AI Combazation 中的任务日志与检查点元数据，<strong>不会删除项目目录与本地源代码文件</strong>。</div>
+          </div>
+        `,
+        `
+          <button class="btn btn-secondary btn-sm" onclick="window.appUI.closeModal()">取消</button>
+          <button class="btn btn-danger btn-sm" onclick="window.appUI.confirmPermanentDelete()">确认永久删除</button>
+        `
+      );
+    },
+
+    async confirmPermanentDelete() {
+      const ids = state.pendingPermanentDeleteIds || [];
+      if (ids.length === 0) return;
+      try {
+        await api('/api/runs/batch', {
+          method: 'POST',
+          body: JSON.stringify({ runIds: ids, action: 'permanent_delete', confirmed: true }),
+        });
+        state.pendingPermanentDeleteIds = [];
+        ids.forEach((id) => state.selectedRunIds.delete(id));
+        closeModal();
+        await refreshStateSilent();
+        showToast(`已永久删除 ${ids.length} 条任务记录（项目源代码保留完整）`, 'success');
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+    },
+
+    toggleRunSelection(runId, checked) {
+      if (checked) state.selectedRunIds.add(runId);
+      else state.selectedRunIds.delete(runId);
+      renderCurrentPage();
+    },
+
+    toggleSelectAllRuns(checked) {
+      const isTrash = state.historyFilter === 'trash';
+      const source = isTrash ? (state.trashedRuns || []) : state.runs.filter((r) => !r.deletedAt);
+      const q = (state.historyQuery || '').trim().toLowerCase();
+      const f = state.historyFilter;
+      const visible = source.filter((r) => {
+        if (isTrash) return true;
+        if (f === 'archived') return Boolean(r.archived);
+        if (r.archived) return false;
+        if (f === 'running') return r.status === 'running' || r.status === 'paused' || r.status === 'waiting_input';
+        if (f === 'attention') return r.status === 'review_failed' || r.status === 'waiting_input';
+        if (f === 'failed') return r.status === 'failed' || r.status === 'review_failed' || r.status === 'aborted';
+        if (f === 'completed') return r.status === 'completed';
+        return true;
+      }).filter((r) => !q || (r.title || '').toLowerCase().includes(q) || (r.input || '').toLowerCase().includes(q) || (r.workspaceDir || '').toLowerCase().includes(q) || r.id.toLowerCase().includes(q));
+      if (checked) visible.forEach((r) => state.selectedRunIds.add(r.id));
+      else visible.forEach((r) => state.selectedRunIds.delete(r.id));
+      renderCurrentPage();
+    },
+
+    clearRunSelection() {
+      state.selectedRunIds.clear();
+      renderCurrentPage();
+    },
+
+    async batchRunAction(action) {
+      const runIds = Array.from(state.selectedRunIds || []);
+      if (runIds.length === 0) return;
+      if (action === 'permanent_delete') {
+        this.openPermanentDeleteModal(runIds);
+        return;
+      }
+      try {
+        const res = await api('/api/runs/batch', {
+          method: 'POST',
+          body: JSON.stringify({ runIds, action }),
+        });
+        state.selectedRunIds.clear();
+        await refreshStateSilent();
+        const labelMap = {
+          archive: '批量归档',
+          unarchive: '批量取消归档',
+          delete: '批量移入回收站',
+          restore: '批量恢复',
+        };
+        const okCount = (res.processed || res.succeeded || []).length;
+        if (res.skipped?.length) {
+          showToast(`${labelMap[action] || action}：成功 ${okCount} 个，跳过 ${res.skipped.length} 个（运行中任务需先停止）`, 'warning');
+        } else {
+          showToast(`已完成${labelMap[action] || action}（${okCount} 个任务）`, 'success');
+        }
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+    },
+
+    async roundControlAction(runId, action, extra = {}) {
+      try {
+        await api(`/api/runs/${encodeURIComponent(runId)}/round-control`, {
+          method: 'POST',
+          body: JSON.stringify({ action, ...(extra || {}) }),
+        });
+        await refreshStateSilent();
+        const msgMap = {
+          add_round: '已追加 1 轮开发返工上限',
+          set_rounds: '已更新轮次设置并写入任务历史',
+          stop_after_round: '已设定在当前轮次完成后停止自动循环',
+          skip_to_manual: '已标记跳过后续返工，进入人工验收',
+          trigger_auditor_fix: '已触发审计官接管修复流程',
+        };
+        showToast(msgMap[action] || '轮次控制已生效', 'success');
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+    },
+
+    openSetRoundsModal(runId) {
+      const r = getRunById(runId);
+      if (!r) return;
+      openModal(
+        '调整任务轮次上限',
+        `
+          <div style="display:flex;flex-direction:column;gap:12px;">
+            <div class="field-group">
+              <label class="field-label">常规开发上限（1 ～ 10 轮，当前已完成第 ${r.round || 1} 轮）</label>
+              <input id="ctrlMaxRoundsInput" type="number" min="1" max="10" class="input input-sm" value="${r.maxRounds || 3}" />
+            </div>
+            <div class="field-group">
+              <label class="field-label">审计官收尾上限（1 ～ 5 轮）</label>
+              <input id="ctrlFinalRoundsInput" type="number" min="1" max="5" class="input input-sm" value="${r.finalFixMaxRounds || 2}" />
+            </div>
+          </div>
+        `,
+        `
+          <button class="btn btn-secondary btn-sm" onclick="window.appUI.closeModal()">取消</button>
+          <button class="btn btn-primary btn-sm" onclick="window.appUI.submitSetRoundsModal(${jsArg(runId)})">保存调整</button>
+        `
+      );
+    },
+
+    async submitSetRoundsModal(runId) {
+      const maxRounds = Number(document.getElementById('ctrlMaxRoundsInput')?.value);
+      const finalFixMaxRounds = Number(document.getElementById('ctrlFinalRoundsInput')?.value);
+      await this.roundControlAction(runId, 'set_rounds', { maxRounds, finalFixMaxRounds });
+      closeModal();
+    },
+
+    async removeProjectFromRecent(projectId) {
+      try {
+        await api(`/api/projects/${encodeURIComponent(projectId)}`, {
+          method: 'PUT',
+          body: JSON.stringify({ hiddenFromRecent: true }),
+        });
+        await refreshStateSilent();
+        showToast('已从侧栏最近项目移除（项目管理页与磁盘文件均保留）', 'info');
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+    },
+
+    renameProjectModal(projectId) {
+      const p = state.projects.find((x) => x.id === projectId);
+      if (!p) return;
+      openModal(
+        '重命名项目',
+        `<div class="field-group">
+          <label class="field-label">项目显示名称（仅修改工作台显示名，不修改磁盘文件夹名称）</label>
+          <input id="renameProjNameInput" class="input" value="${escapeHtml(p.name)}" />
+        </div>`,
+        `
+          <button class="btn btn-secondary btn-sm" onclick="window.appUI.closeModal()">取消</button>
+          <button class="btn btn-primary btn-sm" onclick="window.appUI.submitRenameProject(${jsArg(projectId)})">保存名称</button>
+        `
+      );
+    },
+
+    async submitRenameProject(projectId) {
+      const name = document.getElementById('renameProjNameInput')?.value?.trim();
+      if (!name) return;
+      try {
+        await api(`/api/projects/${encodeURIComponent(projectId)}`, {
+          method: 'PUT',
+          body: JSON.stringify({ name }),
+        });
+        if (state.draft.workspacePath) {
+          const matched = state.projects.find((x) => x.id === projectId);
+          if (matched && matched.path.toLowerCase() === state.draft.workspacePath.toLowerCase()) {
+            state.draft.projectName = name;
+            writeStorage(LS.activeProjectName, name);
+          }
+        }
+        closeModal();
+        await refreshStateSilent();
+        showToast('已更新项目名称', 'success');
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+    },
+
+    confirmDeleteProjectUnbind(projectId) {
+      const p = state.projects.find((x) => x.id === projectId);
+      if (!p) return;
+      openModal(
+        '确认解除项目绑定',
+        `
+          <div style="display:flex;flex-direction:column;gap:10px;">
+            <p style="margin:0;">确定将项目 <strong>${escapeHtml(p.name)}</strong> 从 AI Combazation 移除绑定吗？</p>
+            <div class="mono subtle" style="font-size:12px;word-break:break-all;">${escapeHtml(p.path)}</div>
+            <div class="effort-hint-box">安全提示：解除绑定仅清理列表记录，绝不会删除您硬盘上的任何项目文件夹或代码。</div>
+          </div>
+        `,
+        `
+          <button class="btn btn-secondary btn-sm" onclick="window.appUI.closeModal()">取消</button>
+          <button class="btn btn-danger btn-sm" onclick="window.appUI.deleteProject(${jsArg(projectId)});window.appUI.closeModal();">确认解除绑定</button>
+        `
+      );
     },
 
     async saveGeneralSettings() {
@@ -5867,12 +6927,30 @@
       });
     }
 
-    // Keyboard shortcuts: Ctrl+N new task, Esc close modal
+    // Close context menu and round popovers on outside click / scroll / Escape
+    document.addEventListener('click', (e) => {
+      const ctxRoot = document.getElementById('contextMenuRoot');
+      if (ctxRoot && !ctxRoot.classList.contains('hidden') && !ctxRoot.contains(e.target)) {
+        closeContextMenu();
+      }
+      if (state.roundPopoverOpen && !e.target.closest?.('.round-control-chip-wrap')) {
+        state.roundPopoverOpen = null;
+        renderCurrentPage();
+      }
+    });
+    window.addEventListener('scroll', () => closeContextMenu(), true);
+
+    // Keyboard shortcuts: Ctrl+N new task, Esc close modal / menu / popover
     window.addEventListener('keydown', (e) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'n') {
         e.preventDefault();
         navigate('home');
       } else if (e.key === 'Escape') {
+        closeContextMenu();
+        if (state.roundPopoverOpen) {
+          state.roundPopoverOpen = null;
+          renderCurrentPage();
+        }
         closeModal();
       }
     });
