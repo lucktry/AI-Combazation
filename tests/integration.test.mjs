@@ -1325,7 +1325,16 @@ async function runTests() {
     assert.equal(astra.config.cliPreset, 'codex');
     assert.equal(astra.config.codexSandbox, 'read-only');
 
-    console.log(`[test] PASS Standalone V2 binary (${exeName}) smoke test`);
+    // Verify second launch on the same port exits cleanly with friendly single-instance wakeup message
+    const exePort = new URL(exeBaseUrl).port;
+    const secondOut = execFileSync(exePath, ['--port', String(exePort), '--no-open'], {
+      cwd: rootDir,
+      encoding: 'utf8',
+      windowsHide: true,
+    });
+    assert.ok(secondOut.includes('已在运行'), `Expected single-instance wakeup banner, got:\n${secondOut}`);
+
+    console.log(`[test] PASS Standalone V2 binary (${exeName}) smoke & single-instance wakeup test`);
   } finally {
     exeProc.kill();
     try {

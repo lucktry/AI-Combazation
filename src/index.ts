@@ -110,6 +110,24 @@ function openBrowserUrl(url: string): void {
   }
 }
 
+async function isExistingHubRunning(host: string, port: number): Promise<boolean> {
+  if (port <= 0) return false;
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), 1500);
+  try {
+    const res = await fetch(`http://${host}:${port}/api/health`, {
+      signal: ac.signal,
+    });
+    if (!res.ok) return false;
+    const data = (await res.json()) as { ok?: boolean; app?: string };
+    return Boolean(data?.ok && data?.app === 'ai-combazation');
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 function printHelp(): void {
   console.log(`AI Combazation v2.0.0-p0 - Multi-Agent Communication & Orchestration Hub
 
@@ -152,12 +170,49 @@ async function main(): Promise<void> {
     return;
   }
 
+  if (args.port > 0 && (await isExistingHubRunning(args.host, args.port))) {
+    const existingUrl = `http://${args.host}:${args.port}`;
+    console.log('');
+    console.log('  ============================================================');
+    console.log(`   AI Combazation Hub 已在运行: ${existingUrl}`);
+    console.log('   无需重复启动，正在为您直接打开 Web 工作台...');
+    console.log('  ============================================================');
+    console.log('');
+    if (!args.noOpen) {
+      openBrowserUrl(existingUrl);
+      await new Promise((r) => setTimeout(r, 600));
+    }
+    return;
+  }
+
   const dataDir = resolveDataDir(args.dataDir);
   const initialDetected = await detectAllClients();
   const store = new Store(dataDir, initialDetected);
   const hub = new Hub(store, initialDetected);
   await hub.refreshDetectedClients();
-  const server = await startServer(hub, { host: args.host, port: args.port });
+
+  let server;
+  try {
+    server = await startServer(hub, { host: args.host, port: args.port });
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === 'EADDRINUSE' && args.port > 0) {
+      if (await isExistingHubRunning(args.host, args.port)) {
+        const existingUrl = `http://${args.host}:${args.port}`;
+        console.log(`[hub] 检测到已有实例运行在 ${existingUrl}，正在直接打开工作台...`);
+        hub.shutdown();
+        if (!args.noOpen) {
+          openBrowserUrl(existingUrl);
+          await new Promise((r) => setTimeout(r, 600));
+        }
+        return;
+      }
+      console.warn(`[hub] 端口 ${args.port} 已被其他程序占用，自动切换到可用端口...`);
+      server = await startServer(hub, { host: args.host, port: 0 });
+    } else {
+      throw err;
+    }
+  }
 
   console.log('');
   console.log('  ============================================================');
