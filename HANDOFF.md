@@ -15,8 +15,8 @@
    git status; git log --oneline -n 5
    ```
 3. **当前所处卡点说明**：
-   - **P2.0.1 已开发完成、测试全部通过并已提交推送**（功能提交 `16c19cf` + 本批接手文档提交）。
-   - **暂勿直接开工 P2.1**，除非用户明确通知 Codex 已复验通过并下达进入 P2.1 的开发指令。
+   - **P2.0.2 连续恢复上下文持久化已开发完成、测试全部通过并已提交推送**（功能提交 `4a075da`，V2 EXE SHA-256 `8B7AA6DE10F397A3857758B56288F8ED5DE62C61B026BEE55C5CB293AD423974`）。
+   - **暂勿直接开工 P2.1，暂未创建 P2.0.2 标签**，等待用户通知 Codex 对 `4a075da` 复验通过并下达进入 P2.1 的开发指令。
 
 ---
 
@@ -24,9 +24,9 @@
 
 | 模块 / 文件 | 关注重点与关键函数 |
 |---|---|
-| [src/types.ts](file:///I:/Antigravity/Antigravity%20Project/AI%20Combazation/src/types.ts) | 核心数据模型：`AgentConfig`、`PipelineConfig`、`PipelineStep`、`PipelineCapabilities`、`SnapshotAgentBinding`、`PipelineRunSnapshot`、`NodeExecutionRecord`、`WorkflowGraph`、`RunRecord`、`FinalizationRoundRecord` |
+| [src/types.ts](file:///I:/Antigravity/Antigravity%20Project/AI%20Combazation/src/types.ts) | 核心数据模型：`AgentConfig`、`PipelineConfig`、`PipelineStep`、`PipelineCapabilities`、`SnapshotAgentBinding`、`PipelineRunSnapshot`、`NodeExecutionRecord`、`PersistedStepOutput`、`RunContinuationState`、`WorkflowGraph`、`RunRecord`、`FinalizationRoundRecord` |
 | [src/pipeline-engine.ts](file:///I:/Antigravity/Antigravity%20Project/AI%20Combazation/src/pipeline-engine.ts) | `inferPipelinePurpose`、`computePipelineCapabilities`、`normalizePipelineConfig`、`validatePipelineDefinition`、`buildPipelineRunSnapshot`（按节点冻结绑定与脱敏）、`renderTemplate`（`{{...}}` 双花括号与预览）、`getRunCapabilities` |
-| [src/orchestrator.ts](file:///I:/Antigravity/Antigravity%20Project/AI%20Combazation/src/orchestrator.ts) | `startPipelineRun`、`executePipeline`、`resolveEffectiveTestCommand`、`evaluateCompletionGate`、`resolveFrozenStepAgent`、`runFinalizationLoop`、`takeoverRun`、`retryRun`（严格由 `pipelineSnapshot` 重建）、`pauseRun`/`resumeRun`/`controlRunRounds`、`formatRunAsMarkdown` |
+| [src/orchestrator.ts](file:///I:/Antigravity/Antigravity%20Project/AI%20Combazation/src/orchestrator.ts) | `startPipelineRun`、`executePipeline`、`resolveEffectiveTestCommand`、`evaluateCompletionGate`、`resolveFrozenStepAgent`、`runFinalizationLoop`、`takeoverRun`、`retryRun`（由 `pipelineSnapshot` + `continuationState` / 有界 `sourceRunId` 追溯重建）、`pauseRun`/`resumeRun`/`controlRunRounds`、`formatRunAsMarkdown` |
 | [src/server.ts](file:///I:/Antigravity/Antigravity%20Project/AI%20Combazation/src/server.ts) | REST API & WebSocket 服务。**重要路由约定**：成员更新为 **`PUT /api/agents/:id`**，工作流更新为 **`PUT /api/pipelines/:id`**（并非 `PATCH`）；另有 `/api/models/*`、`/api/runs/*`、`/api/projects/*`、`/mcp`。所有面向客户端返回必须经 `sanitizeAgentForClient` 脱敏 |
 | [src/diagnostics.ts](file:///I:/Antigravity/Antigravity%20Project/AI%20Combazation/src/diagnostics.ts) | `evaluateAgentReadOnlyCapability`（判断 Codex沙箱 / API无文件系统 / 不支持只读）、`classifyRunError`（中文错误分类与建议操作，含 `test_failed`）、`getStageLabelChinese` |
 | [src/store.ts](file:///I:/Antigravity/Antigravity%20Project/AI%20Combazation/src/store.ts) | 本地 JSON 读写、`runs/` 持久化、回收站与软删除/恢复、历史格式向后兼容加载 |
@@ -72,10 +72,11 @@ Start-Process -FilePath ".\dist\ai-combazation-v2.exe" -ArgumentList "--no-open"
 
 ### 3.3 全量回归测试与 Codex 独立验收脚本
 ```powershell
-# 1. 项目官方集成回归套件（Scenarios 0–28 + Bonus + V2 EXE 冒烟与单实例唤醒）
+# 1. 项目官方集成回归套件（Scenarios 0–29 + Bonus + V2 EXE 冒烟与单实例唤醒）
 node "tests\integration.test.mjs"
 
 # 2. Codex 独立边界回归脚本（只读执行，严禁修改其断言与逻辑）
+node "I:\mklink\Codex Download\Chat with Codex\AI-Combazation-P201-chain.mjs"
 node "I:\mklink\Codex Download\Chat with Codex\AI-Combazation-P20-edge.mjs"
 node "I:\mklink\Codex Download\Chat with Codex\AI-Combazation-P16-rounds.mjs"
 node "I:\mklink\Codex Download\Chat with Codex\AI-Combazation-P161-recovery.mjs"
@@ -99,8 +100,8 @@ node "I:\mklink\Codex Download\Chat with Codex\AI-Combazation-P161-recovery.mjs"
 
 ## 5. 下一阶段衔接任务清单（P2.1 准备就绪）
 
-当 Codex 确认 `16c19cf` 复验全部通过且用户指示开始 **P2.1** 时：
+当 Codex 确认 `4a075da`（P2.0.2）复验全部通过且用户指示开始 **P2.1** 时：
 1. 在 `src/types.ts` 与 `src/pipeline-engine.ts` 中补齐画布静态图校验器与 `WorkflowGraph -> PipelineStep[]` 编译/反编译（由现有 `steps` 生成画布坐标与连线）接口（按需暴露 REST/MCP 校验与编译端点）。
 2. 在「工作流」页实现三栏式原生 HTML/SVG 可视化节点拖拽与端口连线编辑器（支持 `start`、`work`、`audit`、`human_gate`、`notify`、`end`，支持放大/缩小/平移/自动布局/Undo-Redo/双花括号模板预览）。
 3. 补齐 `human_gate` 运行挂起（`waiting_input`）及人工补充后恢复放行/退回路径。
-4. 为 P2.1 增加自动化回归测试与浏览器画布交互截图验收，打包验证后保持 P2.0.1 及先前全部测试（`P20-edge` 11/11、`P16-rounds` 8/8、`P161-recovery` 6/6、`integration.test.mjs` 0–28+）全绿。
+4. 为 P2.1 增加自动化回归测试与浏览器画布交互截图验收，打包验证后保持 P2.0.2 / P2.0.1 及先前全部测试（`P201-chain` 3/3、`P20-edge` 11/11、`P16-rounds` 8/8、`P161-recovery` 6/6、`integration.test.mjs` 0–29+）全绿。
