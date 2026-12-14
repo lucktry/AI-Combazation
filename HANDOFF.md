@@ -15,8 +15,8 @@
    git status; git log --oneline -n 5
    ```
 3. **当前所处卡点说明**：
-   - **P2.0.2 连续恢复上下文持久化已开发完成、测试全部通过并已提交推送**（功能提交 `4a075da`，V2 EXE SHA-256 `8B7AA6DE10F397A3857758B56288F8ED5DE62C61B026BEE55C5CB293AD423974`）。
-   - **暂勿直接开工 P2.1，暂未创建 P2.0.2 标签**，等待用户通知 Codex 对 `4a075da` 复验通过并下达进入 P2.1 的开发指令。
+   - **P2.0.3 审计退回游标与轮次配额修复已开发完成、测试全部通过并已提交推送**（功能提交 `fd1e342`，V2 EXE SHA-256 `F77752EF5762CD40E5FF77D7EFC698EFC3C2F0A1F4FD5217475EA3459927BDCA`）。
+   - **暂勿直接开工 P2.1，暂未创建 P2.0.2 / P2.0.3 标签**，等待用户通知 Codex 对 `fd1e342` 复验通过并下达进入 P2.1 的开发指令。
 
 ---
 
@@ -72,10 +72,11 @@ Start-Process -FilePath ".\dist\ai-combazation-v2.exe" -ArgumentList "--no-open"
 
 ### 3.3 全量回归测试与 Codex 独立验收脚本
 ```powershell
-# 1. 项目官方集成回归套件（Scenarios 0–29 + Bonus + V2 EXE 冒烟与单实例唤醒）
+# 1. 项目官方集成回归套件（Scenarios 0–30 + Bonus + V2 EXE 冒烟与单实例唤醒）
 node "tests\integration.test.mjs"
 
 # 2. Codex 独立边界回归脚本（只读执行，严禁修改其断言与逻辑）
+node "I:\mklink\Codex Download\Chat with Codex\AI-Combazation-P202-loop.mjs"
 node "I:\mklink\Codex Download\Chat with Codex\AI-Combazation-P201-chain.mjs"
 node "I:\mklink\Codex Download\Chat with Codex\AI-Combazation-P20-edge.mjs"
 node "I:\mklink\Codex Download\Chat with Codex\AI-Combazation-P16-rounds.mjs"
@@ -100,8 +101,9 @@ node "I:\mklink\Codex Download\Chat with Codex\AI-Combazation-P161-recovery.mjs"
 
 ## 5. 下一阶段衔接任务清单（P2.1 准备就绪）
 
-当 Codex 确认 `4a075da`（P2.0.2）复验全部通过且用户指示开始 **P2.1** 时：
+当 Codex 确认 `fd1e342`（P2.0.3）复验全部通过且用户指示开始 **P2.1** 时：
 1. 在 `src/types.ts` 与 `src/pipeline-engine.ts` 中补齐画布静态图校验器与 `WorkflowGraph -> PipelineStep[]` 编译/反编译（由现有 `steps` 生成画布坐标与连线）接口（按需暴露 REST/MCP 校验与编译端点）。
 2. 在「工作流」页实现三栏式原生 HTML/SVG 可视化节点拖拽与端口连线编辑器（支持 `start`、`work`、`audit`、`human_gate`、`notify`、`end`，支持放大/缩小/平移/自动布局/Undo-Redo/双花括号模板预览）。
 3. 补齐 `human_gate` 运行挂起（`waiting_input`）及人工补充后恢复放行/退回路径。
-4. 为 P2.1 增加自动化回归测试与浏览器画布交互截图验收，打包验证后保持 P2.0.2 / P2.0.1 及先前全部测试（`P201-chain` 3/3、`P20-edge` 11/11、`P16-rounds` 8/8、`P161-recovery` 6/6、`integration.test.mjs` 0–29+）全绿。
+4. 落地**角色自由分配与厂商解耦**：支持独立 `统筹师` 预设及全局/项目/模板/单次任务四级覆盖，解除 `store.ts` / `detector.ts` / `mcp/protocol.ts` / `web/app.js` 运行时隐式固定绑定（`gemini-hydrogen` 等仅作初始化默认参考），支持画布任意节点自由指派成员、角色、模型、推理等级与系统提示词。
+5. 为 P2.1 增加自动化回归测试与浏览器画布交互截图验收，打包验证后保持 P2.0.3 / P2.0.2 / P2.0.1 及先前全部测试（`P202-loop` 12/12、`P201-chain` 3/3、`P20-edge` 11/11、`P16-rounds` 8/8、`P161-recovery` 6/6、`integration.test.mjs` 0–30+）全绿。
