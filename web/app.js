@@ -1912,15 +1912,22 @@
           }
 
           ${
-            run.pipelineId === 'dev-audit-loop' || (run.maxRounds || 1) > 1 || isActive
+            run.pipelineId === 'dev-audit-loop' &&
+            run.collabMode !== 'code_review' &&
+            run.collabMode !== 'single_ai'
               ? (() => {
+                  const isFinalPhase =
+                    run.currentStepId === 'auditor-fix' || run.currentStepId === 'final-audit';
                   const finalRoundsDone = Array.isArray(run.finalizationHistory) ? run.finalizationHistory.length : 0;
-                  const finalMax = run.finalFixMaxRounds || 2;
+                  const finalMax = run.finalFixMaxRounds || 0;
+                  const activeFixDisplay = isFinalPhase
+                    ? Math.max(run.finalFixRound || 1, finalRoundsDone)
+                    : finalRoundsDone;
                   const finalStatusText =
-                    run.finalFixByAuditor === false
+                    !run.finalFixByAuditor || finalMax <= 0
                       ? '未开启'
-                      : run.currentStepId?.includes('final')
-                        ? `执行中，第 ${Math.max(1, finalRoundsDone + (run.status === 'running' ? 1 : 0))} / ${finalMax} 轮`
+                      : isFinalPhase
+                        ? `第 ${activeFixDisplay} / ${finalMax} 轮（进行中）`
                         : finalRoundsDone > 0
                           ? `第 ${finalRoundsDone} / ${finalMax} 轮`
                           : `尚未开始，最多 ${finalMax} 轮`;
@@ -1932,16 +1939,22 @@
                         : run.status === 'review_failed'
                           ? '等待人工处理或接管'
                           : run.skipToManualReview
-                            ? '即将跳过返工进入人工验收'
+                            ? '本轮完成后跳过后续自动循环，进入人工验收'
                             : run.stopAfterCurrentRound
-                              ? '本轮完成后停止循环'
+                              ? isFinalPhase
+                                ? '本轮收尾复审完成后停止自动收尾'
+                                : '本轮审计完成后停止自动循环'
                               : run.triggerAuditorFixRequested
-                                ? '即将由审计官接管修复'
-                                : run.currentStepId === 'dev'
-                                  ? '自动测试与代码审计'
-                                  : run.currentStepId === 'audit'
-                                    ? '根据结论交付或下一轮返工'
-                                    : '继续执行';
+                                ? '本轮审计未通过后转由审计官接管收尾'
+                                : isFinalPhase
+                                  ? run.currentStepId === 'auditor-fix'
+                                    ? '独立只读最终复审'
+                                    : '根据复审结果交付或下一轮收尾'
+                                  : run.currentStepId === 'implement'
+                                    ? '自动测试与代码审计'
+                                    : run.currentStepId === 'audit'
+                                      ? '根据结论交付或下一轮返工'
+                                      : '继续执行';
                   const activeStage = stages.find((s) => s.status === 'active') || stages.find((s) => s.status === 'paused');
                   return `
                     <div class="run-round-control-bar">
@@ -1952,21 +1965,24 @@
                         <span><strong>下一阶段：</strong>${escapeHtml(nextStageText)}</span>
                         ${run.stopAfterCurrentRound ? `<span class="badge badge-warning">已设定本轮后停止</span>` : ''}
                         ${run.skipToManualReview ? `<span class="badge badge-warning">待进入人工验收</span>` : ''}
+                        ${run.triggerAuditorFixRequested ? `<span class="badge badge-primary">已设定本轮后审计官接管</span>` : ''}
                       </div>
                       ${
                         isActive || run.status === 'review_failed'
                           ? `
                         <div style="display:flex;flex-wrap:wrap;gap:6px;">
-                          <button type="button" class="btn btn-secondary btn-xs" onclick="window.appUI.roundControlAction(${jsArg(run.id)}, 'add_round')">+ 追加一轮</button>
+                          <button type="button" class="btn btn-secondary btn-xs" ${isFinalPhase || (run.maxRounds || 1) >= 10 ? 'disabled' : ''} title="${isFinalPhase ? '当前已进入审计官收尾阶段，请使用“调整轮次”修改收尾上限' : '追加 1 轮开发返工上限'}" onclick="window.appUI.roundControlAction(${jsArg(run.id)}, 'add_round')">+ 追加一轮</button>
                           <button type="button" class="btn btn-secondary btn-xs" onclick="window.appUI.openSetRoundsModal(${jsArg(run.id)})">调整轮次</button>
                           ${
                             isActive
                               ? `
-                            <button type="button" class="btn btn-secondary btn-xs" onclick="window.appUI.roundControlAction(${jsArg(run.id)}, 'stop_after_round')">${run.stopAfterCurrentRound ? '✓ 本轮后停止' : '本轮后停止'}</button>
-                            <button type="button" class="btn btn-secondary btn-xs" onclick="window.appUI.roundControlAction(${jsArg(run.id)}, 'skip_to_manual')">跳过返工进入人工验收</button>
-                            <button type="button" class="btn btn-primary btn-xs" onclick="window.appUI.roundControlAction(${jsArg(run.id)}, 'trigger_auditor_fix')">立即审计官接管</button>
+                            <button type="button" class="btn btn-secondary btn-xs" ${run.stopAfterCurrentRound ? 'disabled' : ''} onclick="window.appUI.roundControlAction(${jsArg(run.id)}, 'stop_after_round')">${run.stopAfterCurrentRound ? '✓ 已设定本轮后停止' : '本轮后停止'}</button>
+                            <button type="button" class="btn btn-secondary btn-xs" ${run.skipToManualReview ? 'disabled' : ''} onclick="window.appUI.roundControlAction(${jsArg(run.id)}, 'skip_to_manual')">${run.skipToManualReview ? '✓ 已设定进入人工验收' : '跳过返工进入人工验收'}</button>
+                            <button type="button" class="btn btn-primary btn-xs" ${isFinalPhase || run.triggerAuditorFixRequested ? 'disabled' : ''} title="${isFinalPhase ? '当前已处于审计官收尾阶段' : '当前步骤与本轮审计未通过后自动转入审计官接管收尾'}" onclick="window.appUI.roundControlAction(${jsArg(run.id)}, 'trigger_auditor_fix')">${run.triggerAuditorFixRequested ? '✓ 已设定本轮后接管' : '本轮后审计官接管'}</button>
                           `
-                              : ''
+                              : `
+                            <button type="button" class="btn btn-primary btn-xs" onclick="window.appUI.roundControlAction(${jsArg(run.id)}, 'trigger_auditor_fix')">审计官接管修复</button>
+                          `
                           }
                         </div>
                       `
@@ -6701,39 +6717,67 @@
 
     async roundControlAction(runId, action, extra = {}) {
       try {
-        await api(`/api/runs/${encodeURIComponent(runId)}/round-control`, {
+        const res = await api(`/api/runs/${encodeURIComponent(runId)}/round-control`, {
           method: 'POST',
           body: JSON.stringify({ action, ...(extra || {}) }),
         });
-        await refreshStateSilent();
+        const updated = res.run;
+        if (updated) {
+          const idx = state.runs.findIndex((x) => x.id === runId);
+          if (idx >= 0) state.runs[idx] = updated;
+          renderCurrentPage();
+        }
+        void refreshStateSilent();
+        if (res.alreadyApplied) {
+          showToast('当前轮次配置或控制状态已生效，无需重复操作', 'info');
+          return { ok: true, run: updated, alreadyApplied: true };
+        }
+        const finalSummary = updated?.finalFixByAuditor
+          ? `，自动收尾上限 ${updated.finalFixMaxRounds} 轮`
+          : '（自动收尾未开启）';
         const msgMap = {
-          add_round: '已追加 1 轮开发返工上限',
-          set_rounds: '已更新轮次设置并写入任务历史',
+          add_round: `已追加开发轮次，当前上限 ${updated?.maxRounds || ''} 轮`,
+          set_rounds: `已更新轮次上限：常规开发 ${updated?.maxRounds || ''} 轮${finalSummary}`,
           stop_after_round: '已设定在当前轮次完成后停止自动循环',
-          skip_to_manual: '已标记跳过后续返工，进入人工验收',
-          trigger_auditor_fix: '已触发审计官接管修复流程',
+          skip_to_manual: '已标记跳过后续自动轮次，进入人工验收',
+          trigger_auditor_fix:
+            updated?.status === 'running' && updated?.currentStepId !== 'auditor-fix'
+              ? '已设定本轮审计未通过后转由审计官接管收尾'
+              : '已触发审计官接管修复流程',
         };
         showToast(msgMap[action] || '轮次控制已生效', 'success');
+        return { ok: true, run: updated };
       } catch (err) {
         showToast(err.message, 'error');
+        return { ok: false, error: err.message };
       }
     },
 
     openSetRoundsModal(runId) {
       const r = getRunById(runId);
       if (!r) return;
+      const isFinalPhase = r.currentStepId === 'auditor-fix' || r.currentStepId === 'final-audit';
+      const activeFixRound = isFinalPhase
+        ? Math.max(r.finalFixRound || 1, r.finalizationHistory?.length || 0)
+        : r.finalizationHistory?.length || 0;
       openModal(
         '调整任务轮次上限',
         `
           <div style="display:flex;flex-direction:column;gap:12px;">
             <div class="field-group">
-              <label class="field-label">常规开发上限（1 ～ 10 轮，当前已完成第 ${r.round || 1} 轮）</label>
-              <input id="ctrlMaxRoundsInput" type="number" min="1" max="10" class="input input-sm" value="${r.maxRounds || 3}" />
+              <label class="field-label">常规开发上限（${Math.max(1, r.round || 1)} ～ 10 轮，当前已执行第 ${r.round || 1} 轮）</label>
+              <input id="ctrlMaxRoundsInput" type="number" min="${Math.max(1, r.round || 1)}" max="10" class="input input-sm" value="${r.maxRounds || 3}" ${isFinalPhase ? 'disabled' : ''} />
+              ${isFinalPhase ? '<div class="subtle" style="font-size:11.5px;">已进入审计官收尾阶段，常规开发上限已锁定。</div>' : ''}
             </div>
-            <div class="field-group">
-              <label class="field-label">审计官收尾上限（1 ～ 5 轮）</label>
-              <input id="ctrlFinalRoundsInput" type="number" min="1" max="5" class="input input-sm" value="${r.finalFixMaxRounds || 2}" />
+            <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;">
+              <input id="ctrlAutoFinalFixToggle" type="checkbox" ${r.finalFixByAuditor ? 'checked' : ''} ${isFinalPhase ? 'disabled' : ''} onchange="const g=document.getElementById('ctrlFinalRoundsGroup');if(g)g.style.display=this.checked?'':'none';" />
+              <span>开启审计官自动接管收尾</span>
+            </label>
+            <div id="ctrlFinalRoundsGroup" class="field-group" style="${r.finalFixByAuditor ? '' : 'display:none;'}">
+              <label class="field-label">审计官收尾上限（${Math.max(1, activeFixRound)} ～ 5 轮${activeFixRound > 0 ? `，当前已执行第 ${activeFixRound} 轮` : ''}）</label>
+              <input id="ctrlFinalRoundsInput" type="number" min="${Math.max(1, activeFixRound)}" max="5" class="input input-sm" value="${Math.max(1, activeFixRound, r.finalFixMaxRounds || 2)}" />
             </div>
+            <div id="ctrlRoundsError" class="effort-hint-box hidden" style="background:var(--error-soft);border-color:rgba(239,68,68,0.4);"></div>
           </div>
         `,
         `
@@ -6744,10 +6788,35 @@
     },
 
     async submitSetRoundsModal(runId) {
-      const maxRounds = Number(document.getElementById('ctrlMaxRoundsInput')?.value);
-      const finalFixMaxRounds = Number(document.getElementById('ctrlFinalRoundsInput')?.value);
-      await this.roundControlAction(runId, 'set_rounds', { maxRounds, finalFixMaxRounds });
-      closeModal();
+      const devInp = document.getElementById('ctrlMaxRoundsInput');
+      const autoToggle = document.getElementById('ctrlAutoFinalFixToggle');
+      const finalInp = document.getElementById('ctrlFinalRoundsInput');
+      const errBox = document.getElementById('ctrlRoundsError');
+      if (errBox) {
+        errBox.classList.add('hidden');
+        errBox.textContent = '';
+      }
+
+      const payload = {};
+      if (devInp && !devInp.disabled) {
+        payload.maxRounds = Number(devInp.value);
+      }
+      if (autoToggle && !autoToggle.disabled) {
+        payload.finalFixByAuditor = Boolean(autoToggle.checked);
+        if (autoToggle.checked && finalInp) {
+          payload.finalFixMaxRounds = Number(finalInp.value);
+        }
+      } else if (autoToggle?.checked && finalInp) {
+        payload.finalFixMaxRounds = Number(finalInp.value);
+      }
+
+      const res = await this.roundControlAction(runId, 'set_rounds', payload);
+      if (res?.ok) {
+        closeModal();
+      } else if (errBox) {
+        errBox.textContent = res?.error || '轮次设置不合法，请检查后重试';
+        errBox.classList.remove('hidden');
+      }
     },
 
     async removeProjectFromRecent(projectId) {

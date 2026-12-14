@@ -1526,20 +1526,25 @@ export async function startServer(
           const body = await readJsonBody<{
             action?: 'add_round' | 'set_rounds' | 'stop_after_round' | 'skip_to_manual' | 'trigger_auditor_fix';
             maxRounds?: number;
+            finalFixByAuditor?: boolean;
             finalFixMaxRounds?: number;
             note?: string;
           }>(req);
           if (!body.action) {
             return sendJson(res, 400, { error: 'action is required' });
           }
-          const updated = controlRunRounds(hub, runId, {
+          const result = controlRunRounds(hub, runId, {
             action: body.action,
             maxRounds: body.maxRounds,
+            finalFixByAuditor: body.finalFixByAuditor,
             finalFixMaxRounds: body.finalFixMaxRounds,
             note: body.note,
           });
-          if (!updated) return sendJson(res, 404, { error: 'Run not found' });
-          return sendJson(res, 200, { run: updated });
+          if (!result) return sendJson(res, 404, { error: 'Run not found' });
+          return sendJson(res, 200, {
+            run: result.run,
+            alreadyApplied: Boolean(result.alreadyApplied),
+          });
         }
         if (action === 'takeover') {
           const body = await readJsonBody<{

@@ -371,6 +371,7 @@ export interface RunRecord {
   sourceRunId?: string;
   checkpoints?: CheckpointMeta[];
   deletedAt?: string;
+  controlRevision?: number;
   stopAfterCurrentRound?: boolean;
   skipToManualReview?: boolean;
   triggerAuditorFixRequested?: boolean;

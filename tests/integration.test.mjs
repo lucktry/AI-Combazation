@@ -1633,6 +1633,229 @@ async function runTests() {
       fs.rmSync(loopWs, { recursive: true, force: true });
       console.log('[test] PASS Scenarios 23 & 24: Runtime round control history, anti-loop alerts & path check API');
     }
+
+    // P1.6.1 Scenario 25: Live In-Flight Runtime Round Controls (Dev + Finalization + Persistence + Idempotency + Guards)
+    {
+      await setMockCliAgent(
+        baseUrl,
+        'deepseek-fish',
+        '大肥鱼 DeepSeek',
+        '开发工程师',
+        "require('fs').appendFileSync('qa.txt','x');setTimeout(()=>console.log('dev step done'),400);"
+      );
+      await setMockCliAgent(
+        baseUrl,
+        'gpt-astra',
+        'GPT 6.3 Astra',
+        '代码审计员',
+        "setTimeout(()=>console.log('[VERDICT: REJECT]\\nNeeds fix.'),350);",
+        { codexSandbox: 'read-only' }
+      );
+
+      async function waitForRunPred(runId, pred, timeoutMs = 20000) {
+        const deadline = Date.now() + timeoutMs;
+        while (Date.now() < deadline) {
+          const r = (await apiJson(baseUrl, `/api/runs/${runId}`)).data.run;
+          if (pred(r)) return r;
+          await new Promise((res) => setTimeout(res, 40));
+        }
+        throw new Error(`Timed out waiting for run predicate on ${runId}`);
+      }
+
+      async function runLiveControlCase({ label, max, fix, when, ctrl, pause = false, expect, extraCtrl }) {
+        const dir = makeTempDir(`combazation-live-${label}-`);
+        const started = await apiJson(baseUrl, '/api/runs', {
+          method: 'POST',
+          body: JSON.stringify({
+            pipelineId: 'dev-audit-loop',
+            workspaceDir: dir,
+            input: `Live control ${label}`,
+            maxRoundsOverride: max,
+            finalFixByAuditor: fix > 0,
+            ...(fix > 0 ? { maxFinalFixRoundsOverride: fix } : {}),
+          }),
+        });
+        assert.equal(started.status, 201);
+        const rid = started.data.run.id;
+        await waitForRunPred(rid, (r) => r.status === 'running' && r.currentStepId === when);
+        if (pause) {
+          const pRes = await apiJson(baseUrl, `/api/runs/${rid}/pause`, { method: 'POST', body: '{}' });
+          assert.equal(pRes.status, 200);
+        }
+        const ctrlRes = await apiJson(baseUrl, `/api/runs/${rid}/round-control`, {
+          method: 'POST',
+          body: JSON.stringify(ctrl),
+        });
+        assert.equal(ctrlRes.status, 200, `${label}: ctrlRes failed: ${JSON.stringify(ctrlRes.data)}`);
+        if (extraCtrl) {
+          await extraCtrl(rid, ctrlRes.data.run);
+        }
+        if (pause) {
+          const rRes = await apiJson(baseUrl, `/api/runs/${rid}/resume`, { method: 'POST', body: '{}' });
+          assert.equal(rRes.status, 200);
+        }
+        const done = await waitForRunEnd(baseUrl, rid, 30000);
+        const devCalls = fs.readFileSync(path.join(dir, 'qa.txt'), 'utf8').length;
+        const ctrlMsgs = (done.messages || []).filter((m) => m.metadata?.kind === 'round_control');
+        const ctrlAlerts = (done.loopAlerts || []).filter((a) => a.type === 'control_action');
+
+        if (expect.round !== undefined) assert.equal(done.round, expect.round, `${label}: round mismatch`);
+        if (expect.max !== undefined) assert.equal(done.maxRounds, expect.max, `${label}: maxRounds mismatch`);
+        if (expect.auto !== undefined) assert.equal(Boolean(done.finalFixByAuditor), expect.auto, `${label}: auto mismatch`);
+        if (expect.fixMax !== undefined) assert.equal(done.finalFixMaxRounds, expect.fixMax, `${label}: fixMax mismatch`);
+        if (expect.fixCount !== undefined) assert.equal(done.finalizationHistory?.length || 0, expect.fixCount, `${label}: fixCount mismatch`);
+        if (expect.devCalls !== undefined) assert.equal(devCalls, expect.devCalls, `${label}: devCalls mismatch`);
+        if (expect.messages !== undefined) assert.equal(ctrlMsgs.length, expect.messages, `${label}: round_control messages must persist`);
+        if (expect.alerts !== undefined) assert.equal(ctrlAlerts.length, expect.alerts, `${label}: control_action alerts mismatch`);
+
+        // Verify persisted run JSON on disk matches API
+        const persistedRaw = fs.readFileSync(path.join(tempDataDir, 'runs', `${rid}.json`), 'utf8');
+        const persisted = JSON.parse(persistedRaw);
+        assert.equal((persisted.messages || []).filter((m) => m.metadata?.kind === 'round_control').length, expect.messages ?? ctrlMsgs.length);
+
+        fs.rmSync(dir, { recursive: true, force: true });
+        return done;
+      }
+
+      // 1-9: Codex 8 cases + skip-final
+      await runLiveControlCase({
+        label: 'lower',
+        max: 3,
+        fix: 0,
+        when: 'implement',
+        pause: true,
+        ctrl: { action: 'set_rounds', maxRounds: 1 },
+        expect: { round: 1, max: 1, fixCount: 0, devCalls: 1, messages: 1, alerts: 1 },
+      });
+      await runLiveControlCase({
+        label: 'add',
+        max: 1,
+        fix: 0,
+        when: 'implement',
+        ctrl: { action: 'add_round' },
+        expect: { round: 2, max: 2, fixCount: 0, devCalls: 2, messages: 1, alerts: 1 },
+      });
+      await runLiveControlCase({
+        label: 'stop',
+        max: 3,
+        fix: 2,
+        when: 'implement',
+        ctrl: { action: 'stop_after_round' },
+        expect: { round: 1, fixCount: 0, devCalls: 1, messages: 1, alerts: 1 },
+      });
+      await runLiveControlCase({
+        label: 'skip',
+        max: 3,
+        fix: 2,
+        when: 'implement',
+        ctrl: { action: 'skip_to_manual' },
+        expect: { round: 1, fixCount: 0, devCalls: 1, messages: 1, alerts: 1 },
+      });
+      await runLiveControlCase({
+        label: 'takeover',
+        max: 3,
+        fix: 1,
+        when: 'implement',
+        ctrl: { action: 'trigger_auditor_fix' },
+        expect: { round: 1, fixCount: 1, devCalls: 1, messages: 1, alerts: 1 },
+      });
+      await runLiveControlCase({
+        label: 'stop-final',
+        max: 1,
+        fix: 3,
+        when: 'auditor-fix',
+        ctrl: { action: 'stop_after_round' },
+        expect: { round: 1, fixCount: 1, devCalls: 1, messages: 1, alerts: 1 },
+      });
+      await runLiveControlCase({
+        label: 'skip-final',
+        max: 1,
+        fix: 3,
+        when: 'auditor-fix',
+        ctrl: { action: 'skip_to_manual' },
+        expect: { round: 1, fixCount: 1, devCalls: 1, messages: 1, alerts: 1 },
+      });
+      await runLiveControlCase({
+        label: 'lower-final',
+        max: 1,
+        fix: 3,
+        when: 'auditor-fix',
+        ctrl: { action: 'set_rounds', maxRounds: 1, finalFixMaxRounds: 1 },
+        expect: { round: 1, fixMax: 1, fixCount: 1, devCalls: 1, messages: 1, alerts: 1 },
+      });
+      await runLiveControlCase({
+        label: 'edit-like-ui',
+        max: 2,
+        fix: 0,
+        when: 'implement',
+        pause: true,
+        ctrl: { action: 'set_rounds', maxRounds: 3, finalFixMaxRounds: 2 },
+        expect: { round: 3, auto: false, fixCount: 0, devCalls: 3, messages: 1, alerts: 1 },
+      });
+
+      // 10: Double consecutive adjustment (3 -> 5 -> 2) retains both control records
+      await runLiveControlCase({
+        label: 'double-adjust',
+        max: 3,
+        fix: 0,
+        when: 'implement',
+        pause: true,
+        ctrl: { action: 'set_rounds', maxRounds: 5 },
+        extraCtrl: async (rid) => {
+          const second = await apiJson(baseUrl, `/api/runs/${rid}/round-control`, {
+            method: 'POST',
+            body: JSON.stringify({ action: 'set_rounds', maxRounds: 2 }),
+          });
+          assert.equal(second.status, 200);
+          assert.equal(second.data.run.maxRounds, 2);
+        },
+        expect: { round: 2, max: 2, fixCount: 0, devCalls: 2, messages: 2, alerts: 2 },
+      });
+
+      // 11 & 12: Duplicate submission idempotency & unsupported stage rejection in finalization phase
+      await runLiveControlCase({
+        label: 'dup-and-stage-guard',
+        max: 1,
+        fix: 3,
+        when: 'auditor-fix',
+        ctrl: { action: 'stop_after_round' },
+        extraCtrl: async (rid) => {
+          const dupStop = await apiJson(baseUrl, `/api/runs/${rid}/round-control`, {
+            method: 'POST',
+            body: JSON.stringify({ action: 'stop_after_round' }),
+          });
+          assert.equal(dupStop.status, 200);
+          assert.equal(dupStop.data.alreadyApplied, true);
+
+          const badAdd = await apiJson(baseUrl, `/api/runs/${rid}/round-control`, {
+            method: 'POST',
+            body: JSON.stringify({ action: 'add_round' }),
+          });
+          assert.equal(badAdd.status, 400);
+
+          const badTakeover = await apiJson(baseUrl, `/api/runs/${rid}/round-control`, {
+            method: 'POST',
+            body: JSON.stringify({ action: 'trigger_auditor_fix' }),
+          });
+          assert.equal(badTakeover.status, 400);
+        },
+        expect: { round: 1, fixCount: 1, devCalls: 1, messages: 1, alerts: 1 },
+      });
+
+      // 12b: Unsupported mode rejection (direct-relay / single_ai & code-review-only)
+      const singleStart = await apiJson(baseUrl, '/api/runs', {
+        method: 'POST',
+        body: JSON.stringify({ pipelineId: 'direct-relay', collabMode: 'single_ai', input: '单 AI 模式' }),
+      });
+      const singleCtrl = await apiJson(baseUrl, `/api/runs/${singleStart.data.run.id}/round-control`, {
+        method: 'POST',
+        body: JSON.stringify({ action: 'add_round' }),
+      });
+      assert.equal(singleCtrl.status, 400);
+      await waitForRunEnd(baseUrl, singleStart.data.run.id);
+
+      console.log('[test] PASS Scenario 25: All live in-flight runtime round controls, finalization stops, persistence & guards');
+    }
   } finally {
     hubProc.kill();
   }
@@ -1686,7 +1909,7 @@ async function runTests() {
     }
   }
 
-  console.log('\nALL 24 REGRESSION SCENARIOS + P1.6 WORKBENCH + V2 BINARY SMOKE TESTS PASSED!');
+  console.log('\nALL 25 REGRESSION SCENARIOS + P1.6.1 LIVE CONTROLS + V2 BINARY SMOKE TESTS PASSED!');
 }
 
 runTests().catch((err) => {
