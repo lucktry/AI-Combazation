@@ -27,7 +27,10 @@ export async function runApiAdapter(
   const apiKey = agent.config.apiKey?.trim() || '';
   const model = agent.config.model?.trim() || agent.config.cliModel?.trim() || '';
   const reasoningEffort = agent.config.reasoningEffort?.trim() || '';
-  const timeoutMs = (agent.config.apiTimeoutSec ?? 120) * 1000 || ctx.timeoutMs;
+  const timeoutMs =
+    ctx.timeoutOverrideMs && ctx.timeoutOverrideMs > 0
+      ? ctx.timeoutOverrideMs
+      : (agent.config.apiTimeoutSec ?? 120) * 1000 || ctx.timeoutMs;
 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(new Error('API request timed out')), timeoutMs);

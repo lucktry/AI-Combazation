@@ -117,13 +117,15 @@ export function getStageBaseNameChinese(stepId: string): string {
 }
 
 export function getStageLabelChinese(run: RunRecord): string {
-  const base = getStageBaseNameChinese(run.currentStepId);
+  const snapStep = run.pipelineSnapshot?.steps?.find((s) => s.id === run.currentStepId);
+  const base = snapStep?.name || getStageBaseNameChinese(run.currentStepId);
   if (run.currentStepId === 'auditor-fix' || run.currentStepId === 'final-audit') {
     const fRound = run.finalFixRound || 1;
     const fMax = run.finalFixMaxRounds || 2;
     return `${base}（收尾第 ${fRound} / ${fMax} 轮）`;
   }
   const isLoopPipeline =
+    run.pipelineSnapshot?.capabilities?.supportsReworkLoop === true ||
     run.maxRounds > 1 ||
     run.pipelineId === 'dev-audit-loop' ||
     run.pipelineId === 'two-ai-dialogue';
@@ -145,6 +147,12 @@ function resolveAgentDisplay(
     .find((l) => l.agentId && l.agentId !== 'hub')?.agentId;
 
   let agentId = lastDispatch?.toAgentId || lastLogAgent;
+  if (!agentId && run.pipelineSnapshot?.steps?.length) {
+    const matchedStep = run.pipelineSnapshot.steps.find((s) => s.id === run.currentStepId);
+    if (matchedStep?.agentId) {
+      agentId = matchedStep.agentId;
+    }
+  }
   if (!agentId) {
     if (run.currentStepId === 'implement' || run.currentStepId === 'turn-a') {
       agentId = run.roleAssignments?.developer || 'deepseek-fish';

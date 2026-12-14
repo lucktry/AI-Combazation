@@ -2015,6 +2015,584 @@ async function runTests() {
 
       console.log('[test] PASS Scenario 26: Pause across phases, continue vs add semantics, cap 10 & re-takeover batch counts');
     }
+
+    // =========================================================================
+    // P2.0 Scenario 27: Custom Workflows, Parameter Precedence, Capabilities,
+    //                   Prompt Validation/Preview, Secret-Free Snapshot Freeze,
+    //                   MCP + REST Consistency & Read-Only/Roundtable Separation
+    // =========================================================================
+    {
+      // 27.1: Cloned custom template vs stale Home defaults conflict
+      await apiJson(baseUrl, '/api/settings', {
+        method: 'PUT',
+        body: JSON.stringify({
+          defaultMaxRounds: 3,
+          autoFinalFixByAuditor: true,
+          defaultMaxFinalFixRounds: 2,
+        }),
+      });
+
+      const markerLog = [];
+      await setMockCliAgent(
+        baseUrl,
+        'p20-dev-c',
+        'Mock Dev C',
+        '开发工程师',
+        [
+          "const fs = require('fs');",
+          "const inp = fs.readFileSync(0, 'utf8');",
+          "fs.writeFileSync('p20_dev_trace.txt', inp + '\\nMODEL=' + (process.env.AI_COMBAZATION_MODEL || '') + '\\nEFFORT=' + (process.env.AI_COMBAZATION_REASONING_EFFORT || ''), 'utf8');",
+          "fs.writeFileSync('deliverable.js', 'module.exports = { ok: true };\\n', 'utf8');",
+          "console.log('DEV_C_DONE model=' + (process.env.AI_COMBAZATION_MODEL || 'default'));",
+        ].join(' '),
+        { cliModel: 'c-default-model', reasoningEffort: 'medium' }
+      );
+      await setMockCliAgent(
+        baseUrl,
+        'p20-aud-d',
+        'Mock Auditor D',
+        '代码审计员',
+        [
+          "const fs = require('fs');",
+          "const inp = fs.readFileSync(0, 'utf8');",
+          "fs.appendFileSync('p20_aud_trace.txt', '\\n---AUDIT---\\n' + inp);",
+          "if (fs.existsSync('approve_flag.txt')) { console.log('[VERDICT: APPROVE]\\nLGTM from D'); }",
+          "else { console.log('[VERDICT: REJECT]\\nNeeds fix from D'); }",
+        ].join(' '),
+        { codexSandbox: 'read-only', cliModel: 'd-default-model' }
+      );
+      // Poison built-in default agents to fail loudly if ever mistakenly invoked by cloned template!
+      await setMockCliAgent(
+        baseUrl,
+        'deepseek-fish',
+        'Built-in A Trap',
+        '开发工程师',
+        "console.error('STALE_AGENT_A_CALLED'); process.exit(2);"
+      );
+      await setMockCliAgent(
+        baseUrl,
+        'gpt-astra',
+        'Built-in B Trap',
+        '代码审计员',
+        "console.error('STALE_AGENT_B_CALLED'); process.exit(2);",
+        { codexSandbox: 'read-only' }
+      );
+
+      // Clone built-in dev-audit-loop
+      const cloneRes = await apiJson(baseUrl, '/api/pipelines/dev-audit-loop/clone', {
+        method: 'POST',
+        body: JSON.stringify({
+          id: 'p20-custom-dev',
+          name: 'P2.0 定制开发审计流',
+        }),
+      });
+      assert.equal(cloneRes.status, 201);
+      const cloned = cloneRes.data.pipeline;
+      assert.equal(cloned.isBuiltin, false);
+      assert.equal(cloned.version, 1);
+      assert.equal(cloned.revision, 1);
+
+      // Edit clone -> assign C/D (keeping implement/audit step IDs!), unique double-brace prompt, 2 rounds, autoFinalFix OFF
+      const updatedSteps = cloned.steps.map((s) =>
+        s.id === 'implement'
+          ? {
+              ...s,
+              agentId: 'p20-dev-c',
+              promptTemplate: 'P20_CUSTOM_MARKER\n需求：{{input}}\n轮次：{{round}}/{{max_rounds}}\n{{#if last_audit}}意见：{{last_audit}}{{/if}}',
+            }
+          : {
+              ...s,
+              agentId: 'p20-aud-d',
+              maxRounds: 2,
+              promptTemplate: 'P20_AUD_MARKER\n需求：{{input}}\n开发说明：{{prev_output}}\n测试：{{test_results}}',
+            }
+      );
+      const putClone = await apiJson(baseUrl, '/api/pipelines/p20-custom-dev', {
+        method: 'PUT',
+        body: JSON.stringify({
+          expectedRevision: cloned.revision,
+          defaultMaxRounds: 2,
+          defaultAutoFinalFix: false,
+          defaultMaxFinalFixRounds: 0,
+          steps: updatedSteps,
+        }),
+      });
+      assert.equal(putClone.status, 200);
+      assert.equal(putClone.data.pipeline.version, 2);
+      assert.equal(putClone.data.pipeline.revision, 2);
+
+      // Preview double-brace prompt API check
+      const prevRes = await apiJson(baseUrl, '/api/pipelines/preview-prompt', {
+        method: 'POST',
+        body: JSON.stringify({
+          promptTemplate: updatedSteps[0].promptTemplate,
+          validStepIds: ['implement', 'audit'],
+        }),
+      });
+      assert.equal(prevRes.status, 200);
+      assert.ok(prevRes.data.rendered.includes('P20_CUSTOM_MARKER'));
+      assert.ok(!prevRes.data.rendered.includes('{{input}}'));
+      assert.equal(prevRes.data.unknownVariables.length, 0);
+
+      // Launch WITHOUT explicit overrides (must ignore stale Home roles/rounds=3/autoFinalFix=true!)
+      const ws27_1 = makeTempDir('combazation-p20-1-');
+      const run27_1Start = await apiJson(baseUrl, '/api/runs', {
+        method: 'POST',
+        body: JSON.stringify({
+          pipelineId: 'p20-custom-dev',
+          collabMode: 'custom_workflow',
+          input: '验证模板参数优先级',
+          workspaceDir: ws27_1,
+          // Even if a stale caller sent legacy roles, custom workflow must ignore developer/auditor alias
+          roleAssignments: { developer: 'deepseek-fish', auditor: 'gpt-astra' },
+        }),
+      });
+      assert.equal(run27_1Start.status, 201);
+      const done27_1 = await waitForRunEnd(baseUrl, run27_1Start.data.run.id);
+      assert.equal(done27_1.pipelineId, 'p20-custom-dev');
+      assert.equal(done27_1.pipelineVersion, 2);
+      assert.equal(done27_1.status, 'review_failed');
+      assert.equal(done27_1.round, 2, 'Custom pipeline 2 rounds must override global default 3');
+      assert.equal(done27_1.maxRounds, 2);
+      assert.equal(done27_1.finalFixByAuditor, false, 'Custom autoFinalFix=false must override global true');
+      assert.equal(done27_1.finalizationHistory.length, 0, 'Must NOT enter auditor finalization');
+      assert.ok(done27_1.messages.some((m) => m.fromAgentId === 'p20-dev-c'));
+      assert.ok(done27_1.messages.some((m) => m.fromAgentId === 'p20-aud-d'));
+      assert.ok(!done27_1.messages.some((m) => m.fromAgentId === 'deepseek-fish' || m.fromAgentId === 'gpt-astra'));
+      const traceC = fs.readFileSync(path.join(ws27_1, 'p20_dev_trace.txt'), 'utf8');
+      assert.ok(traceC.includes('P20_CUSTOM_MARKER'));
+      assert.ok(!traceC.includes('{{input}}'));
+      const traceD = fs.readFileSync(path.join(ws27_1, 'p20_aud_trace.txt'), 'utf8');
+      assert.ok(traceD.includes('P20_AUD_MARKER'));
+      assert.ok(Array.isArray(done27_1.nodeExecutions) && done27_1.nodeExecutions.length >= 4);
+      assert.ok(done27_1.nodeExecutions.every((ne) => ne.executionId && ne.status === 'completed'));
+
+      // 27.2: One-time per-run overrides (stepOverrides + maxRoundsOverride=1), isolated from template & agent defaults
+      const ws27_2a = makeTempDir('combazation-p20-2a-');
+      const r27_2a = await apiJson(baseUrl, '/api/runs', {
+        method: 'POST',
+        body: JSON.stringify({
+          pipelineId: 'p20-custom-dev',
+          input: '单次节点覆盖验证',
+          workspaceDir: ws27_2a,
+          maxRoundsOverride: 1,
+          stepOverrides: {
+            implement: { modelOverride: 'p20-once-model', reasoningEffortOverride: 'xhigh' },
+          },
+        }),
+      });
+      assert.equal(r27_2a.status, 201);
+      const done27_2a = await waitForRunEnd(baseUrl, r27_2a.data.run.id);
+      assert.equal(done27_2a.maxRounds, 1);
+      assert.equal(done27_2a.round, 1);
+      const trace2a = fs.readFileSync(path.join(ws27_2a, 'p20_dev_trace.txt'), 'utf8');
+      assert.ok(trace2a.includes('MODEL=p20-once-model'), 'Child process must receive step modelOverride');
+      assert.ok(trace2a.includes('EFFORT=xhigh'), 'Child process must receive step reasoningEffortOverride');
+      // Verify stored agent C & template were NOT mutated
+      const agentCAfter = (await apiJson(baseUrl, '/api/state')).data.agents.find((a) => a.id === 'p20-dev-c');
+      assert.equal(agentCAfter.config.cliModel, 'c-default-model');
+      // Run again WITHOUT overrides -> restores template 2 rounds & default model
+      const ws27_2b = makeTempDir('combazation-p20-2b-');
+      const r27_2b = await apiJson(baseUrl, '/api/runs', {
+        method: 'POST',
+        body: JSON.stringify({
+          pipelineId: 'p20-custom-dev',
+          input: '恢复模板默认验证',
+          workspaceDir: ws27_2b,
+        }),
+      });
+      const done27_2b = await waitForRunEnd(baseUrl, r27_2b.data.run.id);
+      assert.equal(done27_2b.maxRounds, 2);
+      const trace2b = fs.readFileSync(path.join(ws27_2b, 'p20_dev_trace.txt'), 'utf8');
+      assert.ok(trace2b.includes('MODEL=c-default-model'));
+      fs.rmSync(ws27_1, { recursive: true, force: true });
+      fs.rmSync(ws27_2a, { recursive: true, force: true });
+      fs.rmSync(ws27_2b, { recursive: true, force: true });
+
+      // 27.3: Custom code_dev 4 gate paths (reject->approve, cap->review_failed, test fail+approve, no deliverable+approve)
+      const ws27_3 = makeTempDir('combazation-p20-3-');
+      await setMockCliAgent(
+        baseUrl,
+        'p20-aud-d',
+        'Mock Auditor D',
+        '代码审计员',
+        [
+          "const fs = require('fs');",
+          "fs.readFileSync(0, 'utf8');",
+          "if (fs.existsSync('r2.ok')) { console.log('[VERDICT: APPROVE]\\nFixed on round 2'); }",
+          "else { fs.writeFileSync('r2.ok', '1'); console.log('[VERDICT: REJECT]\\nFix on r2'); }",
+        ].join(' '),
+        { codexSandbox: 'read-only', cliModel: 'd-default-model' }
+      );
+      // Use clean directory for APPROVE path with passing test command
+      fs.writeFileSync(path.join(ws27_3, 'unit.test.js'), 'console.log("ok"); process.exit(0);', 'utf8');
+      const r3a = await apiJson(baseUrl, '/api/runs', {
+        method: 'POST',
+        body: JSON.stringify({
+          pipelineId: 'p20-custom-dev',
+          input: '拒绝后通过测试',
+          workspaceDir: ws27_3,
+          testCommand: 'node unit.test.js',
+        }),
+      });
+      const done3a = await waitForRunEnd(baseUrl, r3a.data.run.id);
+      assert.equal(done3a.status, 'completed');
+      assert.equal(done3a.round, 2);
+      const md3a = await (await fetch(`${baseUrl}/api/runs/${done3a.id}/export`)).text();
+      assert.ok(md3a.includes('P2.0 定制开发审计流') && md3a.includes('v2'));
+
+      // Failing testCommand + APPROVE -> blocked by completion gate!
+      const ws27_3b = makeTempDir('combazation-p20-3b-');
+      fs.writeFileSync(path.join(ws27_3b, 'fail.test.js'), 'process.exit(1);', 'utf8');
+      await setMockCliAgent(
+        baseUrl,
+        'p20-aud-d',
+        'Mock Auditor D',
+        '代码审计员',
+        "require('fs').readFileSync(0,'utf8'); console.log('[VERDICT: APPROVE]\\nLooks ok');",
+        { codexSandbox: 'read-only' }
+      );
+      const r3c = await apiJson(baseUrl, '/api/runs', {
+        method: 'POST',
+        body: JSON.stringify({
+          pipelineId: 'p20-custom-dev',
+          input: '测试失败门禁拦截',
+          workspaceDir: ws27_3b,
+          maxRoundsOverride: 1,
+          testCommand: 'node fail.test.js',
+        }),
+      });
+      const done3c = await waitForRunEnd(baseUrl, r3c.data.run.id);
+      assert.equal(done3c.status, 'review_failed', 'Failing test must block APPROVE even on custom pipeline');
+
+      // No deliverable files + APPROVE -> blocked by gate!
+      const ws27_3d = makeTempDir('combazation-p20-3d-');
+      await setMockCliAgent(
+        baseUrl,
+        'p20-dev-nodisk',
+        'Mock Dev NoDisk',
+        '开发工程师',
+        "require('fs').readFileSync(0,'utf8'); console.log('Only talked, created zero files');"
+      );
+      const r3d = await apiJson(baseUrl, '/api/runs', {
+        method: 'POST',
+        body: JSON.stringify({
+          pipelineId: 'p20-custom-dev',
+          input: '无文件变更门禁拦截',
+          workspaceDir: ws27_3d,
+          maxRoundsOverride: 1,
+          stepOverrides: { implement: { agentId: 'p20-dev-nodisk' } },
+        }),
+      });
+      const done3d = await waitForRunEnd(baseUrl, r3d.data.run.id);
+      assert.equal(done3d.status, 'review_failed', 'Missing deliverables must block APPROVE on code_dev custom pipeline');
+      fs.rmSync(ws27_3, { recursive: true, force: true });
+      fs.rmSync(ws27_3b, { recursive: true, force: true });
+      fs.rmSync(ws27_3d, { recursive: true, force: true });
+
+      // 27.4: Snapshot freeze across template edit & deletion + legacy run compatibility
+      const ws27_4 = makeTempDir('combazation-p20-4-');
+      await setMockCliAgent(
+        baseUrl,
+        'p20-slow-c',
+        'Slow Dev C',
+        '开发工程师',
+        "const fs = require('fs'); fs.readFileSync(0,'utf8'); setTimeout(()=>{ fs.writeFileSync('frozen.js','1'); console.log('V2_SNAP_DEV'); }, 650);"
+      );
+      const freezeClone = (
+        await apiJson(baseUrl, '/api/pipelines', {
+          method: 'POST',
+          body: JSON.stringify({
+            id: 'p20-freeze-test',
+            name: '快照冻结工作流',
+            description: 'Test freeze',
+            purpose: 'code_dev',
+            defaultMaxRounds: 1,
+            defaultAutoFinalFix: false,
+            steps: [
+              { id: 's1', name: '开发', agentId: 'p20-slow-c', stepType: 'work', promptTemplate: 'SNAP_V1 {{input}}' },
+              { id: 's2', name: '审计', agentId: 'p20-aud-d', stepType: 'audit', loopTargetStepId: 's1', maxRounds: 1, promptTemplate: 'SNAP_AUD_V1 {{prev_output}}' },
+            ],
+          }),
+        })
+      ).data.pipeline;
+      const runFreezeStart = await apiJson(baseUrl, '/api/runs', {
+        method: 'POST',
+        body: JSON.stringify({ pipelineId: 'p20-freeze-test', input: '快照冻结测试', workspaceDir: ws27_4 }),
+      });
+      assert.equal(runFreezeStart.status, 201);
+      const freezeRunId = runFreezeStart.data.run.id;
+      await apiJson(baseUrl, `/api/runs/${freezeRunId}/pause`, { method: 'POST', body: '{}' });
+      // Edit template to v2 with completely different broken steps, THEN DELETE IT!
+      const putV2 = await apiJson(baseUrl, '/api/pipelines/p20-freeze-test', {
+        method: 'PUT',
+        body: JSON.stringify({
+          expectedRevision: freezeClone.revision,
+          name: '快照冻结工作流-v2',
+          steps: [
+            { id: 's1', name: '开发V2', agentId: 'p20-dev-c', stepType: 'work', promptTemplate: 'BROKEN_V2 {{input}}' },
+          ],
+        }),
+      });
+      assert.equal(putV2.status, 200);
+      assert.equal(putV2.data.pipeline.version, 2);
+      const delFreeze = await apiJson(baseUrl, '/api/pipelines/p20-freeze-test', { method: 'DELETE' });
+      assert.equal(delFreeze.status, 200);
+      // Resume v1 run -> must complete cleanly using frozen v1 snapshot!
+      await apiJson(baseUrl, `/api/runs/${freezeRunId}/resume`, { method: 'POST', body: '{}' });
+      const doneFreeze = await waitForRunEnd(baseUrl, freezeRunId);
+      assert.equal(doneFreeze.status, 'completed');
+      assert.equal(doneFreeze.pipelineVersion, 1);
+      assert.equal(doneFreeze.pipelineSnapshot.pipelineName, '快照冻结工作流');
+      const mdFreeze = await (await fetch(`${baseUrl}/api/runs/${freezeRunId}/export`)).text();
+      assert.ok(mdFreeze.includes('快照 v1'));
+      // Launching a NEW run with deleted pipelineId must return 404 (NO fallback to dev-audit-loop!)
+      const launchDeleted = await apiJson(baseUrl, '/api/runs', {
+        method: 'POST',
+        body: JSON.stringify({ pipelineId: 'p20-freeze-test', input: '已删工作流拦截测试' }),
+      });
+      assert.equal(launchDeleted.status, 404);
+      // Legacy run without snapshot remains readable & exportable
+      const legacyRun = (await apiJson(baseUrl, '/api/runs/run_3a26ed1c3318')).data.run;
+      assert.equal(legacyRun.isLegacyCompat, true);
+      const legacyMd = await fetch(`${baseUrl}/api/runs/run_3a26ed1c3318/export`);
+      assert.equal(legacyMd.status, 200);
+      fs.rmSync(ws27_4, { recursive: true, force: true });
+
+      // 27.5: Roundtable clone & Read-only clone capabilities separation
+      const rtClone = (
+        await apiJson(baseUrl, '/api/pipelines/two-ai-dialogue/clone', {
+          method: 'POST',
+          body: JSON.stringify({ id: 'p20-rt-clone', name: 'P2.0 圆桌克隆' }),
+        })
+      ).data.pipeline;
+      assert.equal(rtClone.purpose, 'roundtable');
+      assert.equal(rtClone.capabilities.supportsAutoFinalFix, false);
+      assert.equal(rtClone.capabilities.requiresDeliverableFiles, false);
+      assert.equal(rtClone.capabilities.allowsTestCommand, false);
+      const ws27_5 = makeTempDir('combazation-p20-5-');
+      await setMockCliAgent(
+        baseUrl,
+        'p20-rt-aud',
+        'RT Auditor',
+        '讨论成员',
+        "require('fs').readFileSync(0,'utf8'); console.log('[VERDICT: REJECT]\\nKeep discussing');"
+      );
+      const putRt = await apiJson(baseUrl, '/api/pipelines/p20-rt-clone', {
+        method: 'PUT',
+        body: JSON.stringify({
+          expectedRevision: rtClone.revision,
+          defaultMaxRounds: 1,
+          steps: rtClone.steps.map((s) =>
+            s.id === 'turn-a'
+              ? { ...s, agentId: 'p20-dev-nodisk' }
+              : s.id === 'turn-b'
+                ? { ...s, agentId: 'p20-rt-aud', maxRounds: 1 }
+                : { ...s, agentId: 'p20-dev-nodisk' }
+          ),
+        }),
+      });
+      assert.equal(putRt.status, 200);
+      // Roundtable REJECT to cap stops at review_failed and refuses auditor_fix code takeover
+      const rRtReject = await apiJson(baseUrl, '/api/runs', {
+        method: 'POST',
+        body: JSON.stringify({ pipelineId: 'p20-rt-clone', input: '圆桌分歧不触发写修复', workspaceDir: ws27_5 }),
+      });
+      const doneRtReject = await waitForRunEnd(baseUrl, rRtReject.data.run.id);
+      assert.equal(doneRtReject.status, 'review_failed');
+      assert.equal(doneRtReject.finalFixByAuditor, false);
+      assert.equal(doneRtReject.finalizationHistory.length, 0);
+      const rtTakeoverFix = await apiJson(baseUrl, `/api/runs/${doneRtReject.id}/takeover`, {
+        method: 'POST',
+        body: JSON.stringify({ action: 'auditor_fix' }),
+      });
+      assert.equal(rtTakeoverFix.status, 400, 'Roundtable must reject auditor_fix code takeover');
+
+      // Roundtable APPROVE succeeds cleanly WITHOUT any file modifications!
+      await setMockCliAgent(
+        baseUrl,
+        'p20-rt-aud',
+        'RT Auditor',
+        '讨论成员',
+        "require('fs').readFileSync(0,'utf8'); console.log('[VERDICT: APPROVE]\\nConsensus reached');"
+      );
+      const rRtApprove = await apiJson(baseUrl, '/api/runs', {
+        method: 'POST',
+        body: JSON.stringify({ pipelineId: 'p20-rt-clone', input: '圆桌共识通过', workspaceDir: ws27_5 }),
+      });
+      const doneRtApprove = await waitForRunEnd(baseUrl, rRtApprove.data.run.id);
+      assert.equal(doneRtApprove.status, 'completed', 'Roundtable APPROVE must succeed with zero changed files');
+
+      // Restore gpt-astra to a read-only-capable adapter before cloning code-review-only
+      await apiJson(baseUrl, '/api/agents', {
+        method: 'POST',
+        body: JSON.stringify({
+          id: 'gpt-astra',
+          name: 'GPT 6.3 Astra',
+          role: '代码审计员',
+          adapter: 'api',
+          systemPrompt: '',
+          config: { apiFormat: 'openai', apiBaseUrl: 'http://127.0.0.1:9/v1', model: 'gpt-6.3-astra' },
+        }),
+      });
+
+      // Read-only review clone: rejects mutating testCommand & non-readonly agents, succeeds cleanly without disk writes
+      const roCloneRes = await apiJson(baseUrl, '/api/pipelines/code-review-only/clone', {
+        method: 'POST',
+        body: JSON.stringify({ id: 'p20-ro-clone', name: 'P2.0 只读审查克隆' }),
+      });
+      assert.equal(roCloneRes.status, 201);
+      const roClone = roCloneRes.data.pipeline;
+      assert.equal(roClone.capabilities.readOnly, true);
+      const roBadTest = await apiJson(baseUrl, '/api/runs', {
+        method: 'POST',
+        body: JSON.stringify({
+          pipelineId: 'p20-ro-clone',
+          input: '试图传入测试命令',
+          workspaceDir: ws27_5,
+          testCommand: 'node -e "console.log(1)"',
+        }),
+      });
+      assert.equal(roBadTest.status, 400, 'Strict read-only clone must reject testCommand');
+
+      const roBadSaveAgent = await apiJson(baseUrl, `/api/pipelines/p20-ro-clone`, {
+        method: 'PUT',
+        body: JSON.stringify({
+          expectedRevision: roClone.revision,
+          steps: [{ ...roClone.steps[0], agentId: 'p20-dev-nodisk' }], // generic cli -> unsupported read-only!
+        }),
+      });
+      assert.equal(roBadSaveAgent.status, 400, 'Read-only workflow must reject unsandboxed agent');
+
+      // Assign verified read-only web_bridge reviewer & verify zero disk edits
+      fs.writeFileSync(path.join(ws27_5, 'ro_guard.txt'), 'UNCHANGED', 'utf8');
+      const mtimeBefore = fs.statSync(path.join(ws27_5, 'ro_guard.txt')).mtimeMs;
+      const roUpd = await apiJson(baseUrl, '/api/pipelines/p20-ro-clone', {
+        method: 'PUT',
+        body: JSON.stringify({
+          expectedRevision: roClone.revision,
+          steps: [{ ...roClone.steps[0], agentId: 'ro-bridge-reviewer' }],
+        }),
+      });
+      assert.equal(roUpd.status, 200);
+      const roWsClient = new WebSocket(`${baseUrl.replace(/^http/, 'ws')}/ws/bridge`);
+      await new Promise((res, rej) => { roWsClient.once('open', res); roWsClient.once('error', rej); });
+      roWsClient.on('message', (raw) => {
+        const msg = JSON.parse(raw.toString('utf8'));
+        if (msg.type === 'dispatch') {
+          roWsClient.send(JSON.stringify({ type: 'result', taskId: msg.taskId, content: '## 总体评估\nOK' }));
+        }
+      });
+      roWsClient.send(JSON.stringify({ type: 'register', agentId: 'ro-bridge-reviewer' }));
+      await new Promise((r) => setTimeout(r, 100));
+      const rRoOk = await apiJson(baseUrl, '/api/runs', {
+        method: 'POST',
+        body: JSON.stringify({ pipelineId: 'p20-ro-clone', input: '只读审查安全检查', workspaceDir: ws27_5 }),
+      });
+      assert.equal(rRoOk.status, 201);
+      const doneRoOk = await waitForRunEnd(baseUrl, rRoOk.data.run.id);
+      roWsClient.close();
+      assert.equal(doneRoOk.status, 'completed');
+      assert.equal(fs.statSync(path.join(ws27_5, 'ro_guard.txt')).mtimeMs, mtimeBefore);
+      fs.rmSync(ws27_5, { recursive: true, force: true });
+
+      // 27.6: MCP consistency, invalid topology/vars rejection, optimistic 409, builtin protection & zero secrets
+      // MCP run custom pipeline + reject nonexistent ID
+      const mcpGood = await apiJson(baseUrl, '/mcp', {
+        method: 'POST',
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 901,
+          method: 'tools/call',
+          params: {
+            name: 'combazation_run_pipeline',
+            arguments: { pipeline_id: 'p20-rt-clone', input: 'MCP 调用圆桌工作流', wait_for_completion: true },
+          },
+        }),
+      });
+      assert.equal(mcpGood.data.result.isError, false);
+      const mcpGoodData = JSON.parse(mcpGood.data.result.content[0].text);
+      assert.equal(mcpGoodData.pipelineId, 'p20-rt-clone');
+      assert.equal(mcpGoodData.status, 'completed');
+
+      const mcpMissing = await apiJson(baseUrl, '/mcp', {
+        method: 'POST',
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 902,
+          method: 'tools/call',
+          params: {
+            name: 'combazation_run_pipeline',
+            arguments: { pipeline_id: 'nonexistent-p20-wf', input: 'should fail cleanly' },
+          },
+        }),
+      });
+      assert.equal(mcpMissing.data.result.isError, true, 'MCP must reject unknown pipeline_id instead of fallback');
+
+      // Built-in overwrite/delete protection
+      const putBuiltin = await apiJson(baseUrl, '/api/pipelines/dev-audit-loop', {
+        method: 'PUT',
+        body: JSON.stringify({ name: 'hacked' }),
+      });
+      assert.equal(putBuiltin.status, 400);
+      const delBuiltin = await apiJson(baseUrl, '/api/pipelines/dev-audit-loop', { method: 'DELETE' });
+      assert.equal(delBuiltin.status, 400);
+
+      // Optimistic revision 409 conflict
+      const stalePut = await apiJson(baseUrl, '/api/pipelines/p20-custom-dev', {
+        method: 'PUT',
+        body: JSON.stringify({ expectedRevision: 1, name: 'Stale write' }),
+      });
+      assert.equal(stalePut.status, 409);
+
+      // Reject unknown var, missing agent, undefined loop target, >1 loops, human_gate, audit onFailure: continue
+      for (const badBody of [
+        { id: 'bad-agent', name: 'Bad', steps: [{ id: 's1', name: 'S1', agentId: 'no-such-agent', stepType: 'work', promptTemplate: '{{input}}' }] },
+        { id: 'bad-loop', name: 'Bad', steps: [{ id: 's1', name: 'S1', agentId: 'p20-dev-c', stepType: 'audit', loopTargetStepId: 'missing', maxRounds: 2, promptTemplate: '{{input}}' }] },
+        { id: 'bad-var', name: 'Bad', steps: [{ id: 's1', name: 'S1', agentId: 'p20-dev-c', stepType: 'work', promptTemplate: '{{unknown_var_xyz}}' }] },
+        { id: 'bad-node', name: 'Bad', steps: [{ id: 's1', name: 'S1', agentId: 'p20-dev-c', stepType: 'human_gate', promptTemplate: '{{input}}' }] },
+        { id: 'bad-cont', name: 'Bad', steps: [{ id: 's1', name: 'S1', agentId: 'p20-aud-d', stepType: 'audit', onFailure: 'continue', promptTemplate: '{{input}}' }] },
+      ]) {
+        const res = await apiJson(baseUrl, '/api/pipelines', { method: 'POST', body: JSON.stringify(badBody) });
+        assert.equal(res.status, 400, `Expected 400 for invalid pipeline ${badBody.id}`);
+      }
+
+      // Secret redaction check in frozen snapshot & run export using an API agent with secret key
+      const secretKey = 'sk-p20-super-secret-999';
+      await apiJson(baseUrl, '/api/agents', {
+        method: 'POST',
+        body: JSON.stringify({
+          id: 'p20-secret-api',
+          name: 'Secret API Check',
+          role: '开发工程师',
+          adapter: 'api',
+          systemPrompt: 'sys',
+          config: {
+            apiFormat: 'openai',
+            apiBaseUrl: 'http://127.0.0.1:9/v1',
+            apiKey: secretKey,
+            model: 'gpt-test',
+          },
+        }),
+      });
+      const rSec = await apiJson(baseUrl, '/api/runs', {
+        method: 'POST',
+        body: JSON.stringify({
+          pipelineId: 'p20-rt-clone',
+          input: '脱敏校验',
+          stepOverrides: { 'turn-a': { agentId: 'p20-secret-api' } },
+        }),
+      });
+      assert.equal(rSec.status, 201);
+      await waitForRunEnd(baseUrl, rSec.data.run.id);
+      const secRun = (await apiJson(baseUrl, `/api/runs/${rSec.data.run.id}`)).data.run;
+      const secRunStr = JSON.stringify(secRun);
+      assert.ok(!secRunStr.includes(secretKey), 'Snapshot & run JSON must NEVER contain plain apiKey');
+      const secMd = await (await fetch(`${baseUrl}/api/runs/${rSec.data.run.id}/export`)).text();
+      assert.ok(!secMd.includes(secretKey), 'Markdown export must NEVER contain plain apiKey');
+
+      console.log('[test] PASS Scenario 27: P2.0 Custom Workflows, Precedence, Capabilities, Snapshot Freeze & MCP Consistency');
+    }
   } finally {
     hubProc.kill();
   }
@@ -2068,7 +2646,7 @@ async function runTests() {
     }
   }
 
-  console.log('\nALL 26 REGRESSION SCENARIOS + P1.6.2 STABILITY + V2 BINARY SMOKE TESTS PASSED!');
+  console.log('\nALL 27 REGRESSION SCENARIOS + P2.0 CUSTOM WORKFLOW + P1.6.2 STABILITY + V2 BINARY SMOKE TESTS PASSED!');
 }
 
 runTests().catch((err) => {

@@ -222,6 +222,32 @@ export interface AgentConfig {
 
 export type StepType = 'work' | 'audit' | 'notify';
 
+export type PipelinePurpose =
+  | 'code_dev'
+  | 'roundtable'
+  | 'code_review'
+  | 'single_ai'
+  | 'custom';
+
+export interface PipelineCapabilities {
+  purpose: PipelinePurpose;
+  supportsReworkLoop: boolean;
+  supportsAutoFinalFix: boolean;
+  supportsRoundControl: boolean;
+  readOnly: boolean;
+  requiresDeliverableFiles: boolean;
+  allowsTestCommand: boolean;
+}
+
+export interface StepRunOverride {
+  agentId?: string;
+  modelOverride?: string;
+  reasoningEffortOverride?: string;
+  systemPromptOverride?: string;
+  timeoutSec?: number;
+  promptTemplate?: string;
+}
+
 export interface PipelineStep {
   id: string;
   name: string;
@@ -233,6 +259,13 @@ export interface PipelineStep {
   loopTargetStepId?: string;
   maxRounds?: number;
   auditFormatRetryLimit?: number;
+  modelOverride?: string;
+  reasoningEffortOverride?: string;
+  systemPromptOverride?: string;
+  timeoutSec?: number;
+  testCommand?: string;
+  readOnly?: boolean;
+  onFailure?: 'fail' | 'review_failed' | 'continue';
 }
 
 export interface PipelineConfig {
@@ -240,6 +273,83 @@ export interface PipelineConfig {
   name: string;
   description: string;
   steps: PipelineStep[];
+  schemaVersion?: number;
+  version?: number;
+  revision?: number;
+  isBuiltin?: boolean;
+  basedOnPipelineId?: string;
+  purpose?: PipelinePurpose;
+  requiresDeliverableFiles?: boolean;
+  readOnly?: boolean;
+  defaultMaxRounds?: number;
+  defaultAutoFinalFix?: boolean;
+  defaultMaxFinalFixRounds?: number;
+  defaultFinalReviewerId?: string;
+  defaultTimeoutSec?: number;
+  defaultTestCommand?: string;
+  capabilities?: PipelineCapabilities;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+export interface SnapshotAgentBinding {
+  agentId: string;
+  agentName: string;
+  role: string;
+  adapter: AdapterType;
+  cliPreset?: CliPreset;
+  providerId?: string;
+  effectiveModel?: string;
+  effectiveReasoningEffort?: string;
+  readOnlyCapability?: ReadOnlyCapability;
+  credentialRef?: string;
+}
+
+export interface PipelineRunSnapshot {
+  snapshotVersion: number;
+  capturedAt: string;
+  pipelineId: string;
+  pipelineName: string;
+  pipelineDescription: string;
+  pipelineVersion: number;
+  pipelineRevision: number;
+  isBuiltin: boolean;
+  basedOnPipelineId?: string;
+  purpose: PipelinePurpose;
+  capabilities: PipelineCapabilities;
+  steps: PipelineStep[];
+  agentBindings: SnapshotAgentBinding[];
+  policy: {
+    maxRounds: number;
+    finalFixByAuditor: boolean;
+    finalFixMaxRounds: number;
+    finalReviewerAgentId?: string;
+    timeoutSec: number;
+    testCommand?: string;
+    requiresDeliverableFiles: boolean;
+    readOnly: boolean;
+  };
+}
+
+export interface NodeExecutionRecord {
+  executionId: string;
+  stepId: string;
+  stepName: string;
+  stepType: StepType | 'auditor_fix' | 'final_audit';
+  round: number;
+  attempt: number;
+  batchIndex?: number;
+  agentId: string;
+  agentName: string;
+  model?: string;
+  reasoningEffort?: string;
+  status: 'running' | 'completed' | 'failed' | 'aborted';
+  verdict?: AuditVerdict;
+  startedAt: string;
+  finishedAt?: string;
+  durationMs?: number;
+  summary?: string;
+  error?: string;
 }
 
 export type AuditVerdict = 'APPROVE' | 'REJECT';
@@ -398,6 +508,10 @@ export interface RunRecord {
   errorInfo?: ClassifiedError;
   pipelineId: string;
   pipelineName: string;
+  pipelineVersion?: number;
+  pipelineSnapshot?: PipelineRunSnapshot;
+  nodeExecutions?: NodeExecutionRecord[];
+  isLegacyCompat?: boolean;
   initiatorAgentId: string;
   input: string;
   contextText: string;

@@ -1,0 +1,722 @@
+import crypto from 'node:crypto';
+import { evaluateAgentReadOnlyCapability, inferCollabMode } from './diagnostics';
+import { redactSecrets } from './model-discovery/types';
+import type {
+  AgentConfig,
+  CollabMode,
+  PipelineCapabilities,
+  PipelineConfig,
+  PipelinePurpose,
+  PipelineRunSnapshot,
+  PipelineStep,
+  RunRecord,
+  SnapshotAgentBinding,
+} from './types';
+
+export const BUILTIN_PIPELINE_IDS = new Set([
+  'dev-audit-loop',
+  'two-ai-dialogue',
+  'direct-relay',
+  'code-review-only',
+]);
+
+const KNOWN_TEMPLATE_VARS = new Set([
+  'input',
+  'context',
+  'prev_output',
+  'last_audit',
+  'changed_files',
+  'git_diff',
+  'test_results',
+  'review_scope',
+  'round',
+  'max_rounds',
+  'initiator',
+]);
+
+export function isBuiltinPipelineId(id: string | undefined | null): boolean {
+  return Boolean(id && BUILTIN_PIPELINE_IDS.has(id.trim()));
+}
+
+export function isBuiltinPipeline(pipeline: Pick<PipelineConfig, 'id' | 'isBuiltin'>): boolean {
+  return pipeline.isBuiltin === true || isBuiltinPipelineId(pipeline.id);
+}
+
+export function inferPipelinePurpose(pipeline: Partial<PipelineConfig>): PipelinePurpose {
+  if (
+    pipeline.purpose === 'code_dev' ||
+    pipeline.purpose === 'roundtable' ||
+    pipeline.purpose === 'code_review' ||
+    pipeline.purpose === 'single_ai' ||
+    pipeline.purpose === 'custom'
+  ) {
+    return pipeline.purpose;
+  }
+  const refId = pipeline.id || pipeline.basedOnPipelineId || '';
+  if (refId === 'dev-audit-loop') return 'code_dev';
+  if (refId === 'two-ai-dialogue') return 'roundtable';
+  if (refId === 'code-review-only') return 'code_review';
+  if (refId === 'direct-relay') return 'single_ai';
+  return 'custom';
+}
+
+export function mapPurposeToCollabMode(
+  purpose: PipelinePurpose,
+  isBuiltin: boolean,
+  pipelineId?: string
+): CollabMode {
+  if (isBuiltin && pipelineId) {
+    return inferCollabMode(pipelineId);
+  }
+  if (!isBuiltin) return 'custom_workflow';
+  switch (purpose) {
+    case 'code_dev':
+      return 'auto_dev_audit';
+    case 'roundtable':
+      return 'roundtable';
+    case 'code_review':
+      return 'code_review';
+    case 'single_ai':
+      return 'single_ai';
+    default:
+      return 'custom_workflow';
+  }
+}
+
+export function computePipelineCapabilities(pipeline: Partial<PipelineConfig>): PipelineCapabilities {
+  const purpose = inferPipelinePurpose(pipeline);
+  const steps = Array.isArray(pipeline.steps) ? pipeline.steps : [];
+  const readOnly =
+    purpose === 'code_review' ||
+    pipeline.readOnly === true ||
+    (steps.length > 0 && steps.every((s) => s.readOnly === true));
+
+  const auditLoopStep = steps.find(
+    (s) => s.stepType === 'audit' && typeof s.loopTargetStepId === 'string' && s.loopTargetStepId.trim().length > 0
+  );
+
+  const supportsReworkLoop = !readOnly && Boolean(auditLoopStep);
+  const supportsAutoFinalFix =
+    !readOnly &&
+    Boolean(auditLoopStep) &&
+    (purpose === 'code_dev' ||
+      (purpose === 'custom' &&
+        pipeline.defaultAutoFinalFix === true &&
+        pipeline.requiresDeliverableFiles !== false));
+
+  const supportsRoundControl = !readOnly && Boolean(auditLoopStep);
+
+  const requiresDeliverableFiles =
+    readOnly || purpose === 'roundtable' || purpose === 'single_ai'
+      ? false
+      : purpose === 'code_dev'
+        ? pipeline.requiresDeliverableFiles !== false
+        : pipeline.requiresDeliverableFiles === true;
+
+  const allowsTestCommand = !readOnly && purpose !== 'roundtable';
+
+  return {
+    purpose,
+    supportsReworkLoop,
+    supportsAutoFinalFix,
+    supportsRoundControl,
+    readOnly,
+    requiresDeliverableFiles,
+    allowsTestCommand,
+  };
+}
+
+export function normalizePipelineConfig(
+  raw: PipelineConfig,
+  existing?: PipelineConfig
+): PipelineConfig {
+  const builtin = isBuiltinPipelineId(raw.id) || existing?.isBuiltin === true;
+  const now = new Date().toISOString();
+  const cleanSteps: PipelineStep[] = Array.isArray(raw.steps)
+    ? raw.steps.map((s) => {
+        const step: PipelineStep = {
+          id: String(s.id || '').trim(),
+          name: String(s.name || s.id || '').trim(),
+          agentId: String(s.agentId || '').trim(),
+          promptTemplate: String(s.promptTemplate || ''),
+          stepType: (s.stepType || 'work') as PipelineStep['stepType'],
+        };
+        if (s.rejectPattern) step.rejectPattern = String(s.rejectPattern);
+        if (s.approvePattern) step.approvePattern = String(s.approvePattern);
+        if (s.loopTargetStepId?.trim()) step.loopTargetStepId = s.loopTargetStepId.trim();
+        if (typeof s.maxRounds === 'number' && Number.isFinite(s.maxRounds)) {
+          step.maxRounds = Math.trunc(s.maxRounds);
+        }
+        if (typeof s.auditFormatRetryLimit === 'number' && Number.isFinite(s.auditFormatRetryLimit)) {
+          step.auditFormatRetryLimit = Math.trunc(s.auditFormatRetryLimit);
+        }
+        if (s.modelOverride?.trim()) step.modelOverride = s.modelOverride.trim();
+        if (s.reasoningEffortOverride?.trim()) {
+          step.reasoningEffortOverride = s.reasoningEffortOverride.trim();
+        }
+        if (s.systemPromptOverride?.trim()) step.systemPromptOverride = s.systemPromptOverride.trim();
+        if (typeof s.timeoutSec === 'number' && Number.isFinite(s.timeoutSec)) {
+          step.timeoutSec = Math.trunc(s.timeoutSec);
+        }
+        if (s.testCommand?.trim()) step.testCommand = s.testCommand.trim();
+        if (s.readOnly === true) step.readOnly = true;
+        if (s.onFailure) step.onFailure = s.onFailure;
+        return step;
+      })
+    : [];
+
+  const purpose = inferPipelinePurpose({
+    ...raw,
+    id: raw.id,
+    basedOnPipelineId: raw.basedOnPipelineId ?? existing?.basedOnPipelineId,
+  });
+
+  const normalized: PipelineConfig = {
+    id: String(raw.id || '').trim(),
+    name: String(raw.name || '').trim(),
+    description: String(raw.description || '').trim(),
+    steps: cleanSteps,
+    schemaVersion: 2,
+    version:
+      typeof raw.version === 'number' && raw.version >= 1
+        ? Math.trunc(raw.version)
+        : existing?.version ?? 1,
+    revision:
+      typeof raw.revision === 'number' && raw.revision >= 1
+        ? Math.trunc(raw.revision)
+        : existing?.revision ?? 1,
+    isBuiltin: builtin,
+    basedOnPipelineId: raw.basedOnPipelineId?.trim() || existing?.basedOnPipelineId,
+    purpose,
+    requiresDeliverableFiles:
+      typeof raw.requiresDeliverableFiles === 'boolean'
+        ? raw.requiresDeliverableFiles
+        : purpose === 'code_dev',
+    readOnly:
+      raw.readOnly === true || purpose === 'code_review',
+    defaultMaxRounds:
+      typeof raw.defaultMaxRounds === 'number' && Number.isFinite(raw.defaultMaxRounds)
+        ? Math.trunc(raw.defaultMaxRounds)
+        : existing?.defaultMaxRounds ??
+          (purpose === 'code_review' || purpose === 'single_ai'
+            ? 1
+            : cleanSteps.find((s) => typeof s.maxRounds === 'number' && s.maxRounds > 0)?.maxRounds ??
+              3),
+    defaultAutoFinalFix:
+      typeof raw.defaultAutoFinalFix === 'boolean'
+        ? raw.defaultAutoFinalFix
+        : existing?.defaultAutoFinalFix ?? (purpose === 'code_dev'),
+    defaultMaxFinalFixRounds:
+      typeof raw.defaultMaxFinalFixRounds === 'number' && Number.isFinite(raw.defaultMaxFinalFixRounds)
+        ? Math.trunc(raw.defaultMaxFinalFixRounds)
+        : existing?.defaultMaxFinalFixRounds ?? (purpose === 'code_dev' ? 2 : 0),
+    defaultFinalReviewerId:
+      raw.defaultFinalReviewerId?.trim() || existing?.defaultFinalReviewerId || undefined,
+    defaultTimeoutSec:
+      typeof raw.defaultTimeoutSec === 'number' && Number.isFinite(raw.defaultTimeoutSec)
+        ? Math.trunc(raw.defaultTimeoutSec)
+        : existing?.defaultTimeoutSec || undefined,
+    defaultTestCommand:
+      raw.defaultTestCommand?.trim() || existing?.defaultTestCommand || undefined,
+    createdAt: raw.createdAt || existing?.createdAt || now,
+    updatedAt: raw.updatedAt || now,
+  };
+
+  // Synchronize defaultMaxRounds and audit loop step maxRounds if only one side was updated
+  const loopStep = normalized.steps.find(
+    (s) => s.stepType === 'audit' && typeof s.loopTargetStepId === 'string' && s.loopTargetStepId.trim()
+  );
+  if (loopStep) {
+    const rawDefault = raw.defaultMaxRounds;
+    const rawStepMax = raw.steps?.find((s) => s.id === loopStep.id)?.maxRounds;
+    const prevDefault = existing?.defaultMaxRounds;
+    const prevStepMax = existing?.steps?.find((s) => s.id === loopStep.id)?.maxRounds;
+    if (
+      typeof rawDefault === 'number' &&
+      rawDefault !== prevDefault &&
+      (rawStepMax === undefined || rawStepMax === prevStepMax)
+    ) {
+      loopStep.maxRounds = Math.trunc(rawDefault);
+    } else if (
+      typeof rawStepMax === 'number' &&
+      rawStepMax !== prevStepMax &&
+      (rawDefault === undefined || rawDefault === prevDefault)
+    ) {
+      normalized.defaultMaxRounds = Math.trunc(rawStepMax);
+    } else if (loopStep.maxRounds === undefined && normalized.defaultMaxRounds !== undefined) {
+      loopStep.maxRounds = normalized.defaultMaxRounds;
+    }
+  }
+
+  // Server-authoritative capabilities calculation (ignores any client attempt to escalate)
+  normalized.capabilities = computePipelineCapabilities(normalized);
+  if (normalized.capabilities.readOnly) {
+    normalized.readOnly = true;
+    normalized.requiresDeliverableFiles = false;
+    normalized.defaultAutoFinalFix = false;
+    normalized.defaultMaxFinalFixRounds = 0;
+  } else if (normalized.purpose === 'roundtable') {
+    normalized.requiresDeliverableFiles = false;
+    normalized.defaultAutoFinalFix = false;
+    normalized.defaultMaxFinalFixRounds = 0;
+  }
+
+  return normalized;
+}
+
+export function renderTemplateString(template: string, vars: Record<string, string>): string {
+  let output = (template || '').replace(
+    /\{\{#if\s+([a-zA-Z0-9_.-]+)\}\}([\s\S]*?)\{\{\/if\}\}/g,
+    (_match, key: string, inner: string) => {
+      const val = vars[key];
+      return val && val.trim().length > 0 ? inner : '';
+    }
+  );
+
+  output = output.replace(/\{\{([a-zA-Z0-9_.-]+)\}\}/g, (_match, key: string) => {
+    return key in vars ? vars[key] : '';
+  });
+
+  return output.replace(/\n{3,}/g, '\n\n').trim();
+}
+
+export interface TemplateCheckResult {
+  variables: string[];
+  unknownVariables: string[];
+  warnings: string[];
+}
+
+export function inspectPromptTemplate(
+  template: string,
+  validStepIds: string[]
+): TemplateCheckResult {
+  const varsFound = new Set<string>();
+  const unknownSet = new Set<string>();
+  const warnings: string[] = [];
+  const stepSet = new Set(validStepIds);
+
+  const src = template || '';
+  const doubleRe = /\{\{\s*(?:#if\s+)?([a-zA-Z0-9_.-]+)\s*\}\}|\{\{\/if\}\}/g;
+  let m: RegExpExecArray | null;
+  while ((m = doubleRe.exec(src)) !== null) {
+    if (!m[1]) continue;
+    const key = m[1].trim();
+    varsFound.add(key);
+    if (KNOWN_TEMPLATE_VARS.has(key)) continue;
+    const stepMatch = key.match(/^step\.([a-zA-Z0-9_.-]+)\.output$/);
+    if (stepMatch && stepSet.has(stepMatch[1])) continue;
+    unknownSet.add(key);
+  }
+
+  // Warn about accidental single-brace variables like {input}
+  const stripped = src.replace(/\{\{[\s\S]*?\}\}/g, '');
+  const singleVarMatches = stripped.match(/(?<!\{)\{(input|context|prev_output|last_audit|changed_files|git_diff|test_results|review_scope|round|max_rounds|initiator)\}(?!\})/g);
+  if (singleVarMatches && singleVarMatches.length > 0) {
+    warnings.push(
+      `检测到单花括号变量写法 ${singleVarMatches.join(', ')}，系统统一使用双花括号（例如 {{input}}）进行替换。`
+    );
+  }
+
+  // Check unbalanced {{#if}} / {{/if}}
+  const ifOpens = (src.match(/\{\{#if\s+[a-zA-Z0-9_.-]+\}\}/g) || []).length;
+  const ifCloses = (src.match(/\{\{\/if\}\}/g) || []).length;
+  if (ifOpens !== ifCloses) {
+    unknownSet.add('__unbalanced_if__');
+    warnings.push('条件块 {{#if ...}} 与 {{/if}} 数量不匹配。');
+  }
+
+  return {
+    variables: Array.from(varsFound),
+    unknownVariables: Array.from(unknownSet).filter((v) => v !== '__unbalanced_if__'),
+    warnings,
+  };
+}
+
+export function previewPromptTemplate(
+  template: string,
+  sampleVars: Record<string, string>,
+  validStepIds: string[] = []
+): {
+  rendered: string;
+  variables: string[];
+  unknownVariables: string[];
+  warnings: string[];
+} {
+  const defaultSamples: Record<string, string> = {
+    input: '示例需求：制作一个支持三档难度的扫雷网页版。',
+    context: '技术栈：原生 HTML/CSS/JS；单文件优先。',
+    prev_output: '已完成核心逻辑初稿并补充基础测试。',
+    last_audit: '[VERDICT: REJECT]\n请补充首击安全与雷数边界校验。',
+    changed_files: 'index.html\ngame.js',
+    git_diff: '+++ b/game.js\n+function initBoard() {}',
+    test_results: '命令: node --test\n退出码: 0\n输出:\nAll 6 tests passed.',
+    review_scope: '整个项目',
+    round: '1',
+    max_rounds: '3',
+    initiator: '用户',
+  };
+  const merged = { ...defaultSamples, ...sampleVars };
+  for (const sid of validStepIds) {
+    if (!(`step.${sid}.output` in merged)) {
+      merged[`step.${sid}.output`] = `（步骤 ${sid} 的示例输出）`;
+    }
+  }
+  const check = inspectPromptTemplate(template, validStepIds);
+  const rendered = renderTemplateString(template, merged);
+  return {
+    rendered,
+    ...check,
+  };
+}
+
+export interface PipelineValidationResult {
+  valid: boolean;
+  errors: string[];
+  warnings: string[];
+  capabilities: PipelineCapabilities;
+}
+
+export function validatePipelineDefinition(
+  pipeline: PipelineConfig,
+  agents: AgentConfig[],
+  options?: { allowMissingAgents?: boolean; validatePromptVars?: boolean }
+): PipelineValidationResult {
+  const errors: string[] = [];
+  const warnings: string[] = [];
+  const caps = computePipelineCapabilities(pipeline);
+
+  if (!pipeline.id || !pipeline.id.trim()) {
+    errors.push('工作流 ID 不能为空');
+  } else if (!/^[a-zA-Z0-9_-]{2,64}$/.test(pipeline.id.trim())) {
+    errors.push('工作流 ID 只能包含字母、数字、下划线或连字符（2–64 位）');
+  }
+
+  if (!pipeline.name || !pipeline.name.trim()) {
+    errors.push('工作流名称不能为空');
+  }
+
+  const steps = Array.isArray(pipeline.steps) ? pipeline.steps : [];
+  if (steps.length === 0) {
+    errors.push('工作流至少需要包含 1 个执行步骤');
+  }
+
+  const seenIds = new Set<string>();
+  const stepIndexById = new Map<string, number>();
+  const agentMap = new Map(agents.map((a) => [a.id, a]));
+  const stepIds = steps.map((s) => (s.id || '').trim()).filter(Boolean);
+
+  steps.forEach((step, idx) => {
+    const sid = (step.id || '').trim();
+    const sname = (step.name || sid || `第 ${idx + 1} 步`).trim();
+    if (!sid) {
+      errors.push(`第 ${idx + 1} 个步骤缺少步骤 ID`);
+    } else if (seenIds.has(sid)) {
+      errors.push(`存在重复的步骤 ID：「${sid}」`);
+    } else {
+      seenIds.add(sid);
+      stepIndexById.set(sid, idx);
+    }
+
+    const rawType = String(step.stepType || '');
+    if (rawType !== 'work' && rawType !== 'audit' && rawType !== 'notify') {
+      errors.push(
+        `步骤「${sname}」使用了 P2.0 尚未支持的节点类型「${rawType}」（human_gate / 条件分支 / 并行节点将在后续里程碑开放）。`
+      );
+    }
+
+    if (!step.agentId || !step.agentId.trim()) {
+      errors.push(`步骤「${sname}」未选择执行 AI 成员`);
+    } else if (!options?.allowMissingAgents && !agentMap.has(step.agentId.trim())) {
+      errors.push(`步骤「${sname}」指定的 AI 成员「${step.agentId}」不存在或已被删除`);
+    }
+
+    if (!step.promptTemplate || !step.promptTemplate.trim()) {
+      errors.push(`步骤「${sname}」的提示词模板不能为空`);
+    } else if (options?.validatePromptVars !== false) {
+      const tplCheck = inspectPromptTemplate(step.promptTemplate, stepIds);
+      if (tplCheck.unknownVariables.length > 0) {
+        errors.push(
+          `步骤「${sname}」的提示词包含未知变量：${tplCheck.unknownVariables.map((v) => `{{${v}}}`).join('、')}`
+        );
+      }
+      if (tplCheck.warnings.length > 0) {
+        for (const w of tplCheck.warnings) {
+          if (w.includes('不匹配')) {
+            errors.push(`步骤「${sname}」：${w}`);
+          } else {
+            warnings.push(`步骤「${sname}」：${w}`);
+          }
+        }
+      }
+    }
+
+    if (typeof step.timeoutSec === 'number') {
+      if (!Number.isInteger(step.timeoutSec) || step.timeoutSec < 10 || step.timeoutSec > 3600) {
+        errors.push(`步骤「${sname}」单步超时必须为 10–3600 秒的整数`);
+      }
+    }
+
+    if (step.stepType === 'audit' && step.onFailure === 'continue') {
+      errors.push(`审计步骤「${sname}」不允许配置为失败后继续放行（onFailure: continue）`);
+    }
+  });
+
+  // Loop topology checks (P2.0 supports sequential + at most 1 bounded audit loop)
+  const loopSteps = steps.filter(
+    (s) => typeof s.loopTargetStepId === 'string' && s.loopTargetStepId.trim().length > 0
+  );
+  if (loopSteps.length > 1) {
+    errors.push('P2.0 暂不支持同一工作流中配置多个循环返工回路（最多允许 1 组审计返工回路）。');
+  }
+  for (const ls of loopSteps) {
+    const targetId = ls.loopTargetStepId!.trim();
+    const targetIdx = stepIndexById.get(targetId);
+    const curIdx = stepIndexById.get((ls.id || '').trim());
+    if (targetIdx === undefined) {
+      errors.push(`步骤「${ls.name}」的返工目标步骤「${targetId}」不存在`);
+    } else if (curIdx !== undefined && targetIdx > curIdx) {
+      errors.push(`步骤「${ls.name}」的返工目标「${targetId}」不能指向后续步骤`);
+    }
+    const loopMax = ls.maxRounds ?? pipeline.defaultMaxRounds;
+    if (typeof loopMax !== 'number' || !Number.isInteger(loopMax) || loopMax < 1 || loopMax > 10) {
+      errors.push(`包含循环返工的工作流必须设置 1–10 的整数轮次上限（禁止无上限死循环）`);
+    }
+  }
+
+  if (pipeline.defaultMaxRounds !== undefined) {
+    if (
+      !Number.isInteger(pipeline.defaultMaxRounds) ||
+      pipeline.defaultMaxRounds < 1 ||
+      pipeline.defaultMaxRounds > 10
+    ) {
+      errors.push('工作流默认最大轮次必须为 1–10 的整数');
+    }
+  }
+  if (pipeline.defaultMaxFinalFixRounds !== undefined) {
+    if (
+      !Number.isInteger(pipeline.defaultMaxFinalFixRounds) ||
+      pipeline.defaultMaxFinalFixRounds < 0 ||
+      pipeline.defaultMaxFinalFixRounds > 5
+    ) {
+      errors.push('审计官自动收尾轮次必须为 0–5 的整数');
+    }
+  }
+  if (pipeline.defaultTimeoutSec !== undefined) {
+    if (
+      !Number.isInteger(pipeline.defaultTimeoutSec) ||
+      pipeline.defaultTimeoutSec < 10 ||
+      pipeline.defaultTimeoutSec > 3600
+    ) {
+      errors.push('工作流默认超时时间必须为 10–3600 秒的整数');
+    }
+  }
+
+  // Strict read-only guardrails
+  if (caps.readOnly) {
+    if (pipeline.defaultAutoFinalFix === true) {
+      errors.push('只读工作流禁止开启「审计官接管写入修改收尾」');
+    }
+    if (pipeline.defaultTestCommand?.trim() || steps.some((s) => Boolean(s.testCommand?.trim()))) {
+      errors.push('严格只读工作流禁止配置可能修改工作区的自动化测试命令');
+    }
+    for (const s of steps) {
+      const ag = agentMap.get(s.agentId?.trim() || '');
+      if (ag) {
+        const ro = evaluateAgentReadOnlyCapability(ag);
+        if (!ro.canEnforceReadOnly) {
+          errors.push(
+            `只读工作流中的步骤「${s.name}」选用了不支持强制只读保护的成员「${ag.name}」（${ro.label}）`
+          );
+        }
+      }
+    }
+  }
+
+  return {
+    valid: errors.length === 0,
+    errors,
+    warnings,
+    capabilities: caps,
+  };
+}
+
+export function sanitizeCredentialRef(agent: AgentConfig): string {
+  if (agent.adapter === 'api') {
+    const provider = agent.config.apiProviderId || agent.config.apiFormat || 'openai';
+    const hasKey = Boolean(agent.config.apiKey?.trim() || agent.config.hasApiKey);
+    return hasKey ? `api_key:${provider}:configured` : `api_key:${provider}:none`;
+  }
+  if (agent.adapter === 'cli') {
+    if (agent.config.cliPreset === 'codex') return 'cli:codex_local_auth';
+    if (agent.config.cliPreset === 'dsh') {
+      return `cli:dsh_${agent.config.dshProvider || 'deepseek-account'}`;
+    }
+    return 'cli:local_env';
+  }
+  return `adapter:${agent.adapter}`;
+}
+
+export function buildPipelineRunSnapshot(params: {
+  pipeline: PipelineConfig;
+  resolvedSteps: PipelineStep[];
+  agents: AgentConfig[];
+  capabilities: PipelineCapabilities;
+  policy: PipelineRunSnapshot['policy'];
+}): PipelineRunSnapshot {
+  const agentMap = new Map(params.agents.map((a) => [a.id, a]));
+  const seenBindingIds = new Set<string>();
+  const agentBindings: SnapshotAgentBinding[] = [];
+
+  for (const step of params.resolvedSteps) {
+    const ag = agentMap.get(step.agentId);
+    if (!ag || seenBindingIds.has(ag.id)) continue;
+    seenBindingIds.add(ag.id);
+
+    const effectiveModel =
+      step.modelOverride?.trim() ||
+      ag.config.model?.trim() ||
+      ag.config.cliModel?.trim() ||
+      undefined;
+    const effectiveReasoningEffort =
+      step.reasoningEffortOverride?.trim() ||
+      ag.config.reasoningEffort?.trim() ||
+      ag.config.codexReasoningEffort?.trim() ||
+      ag.config.dshReasoningEffort?.trim() ||
+      undefined;
+    const ro = evaluateAgentReadOnlyCapability(ag);
+
+    agentBindings.push({
+      agentId: ag.id,
+      agentName: ag.name,
+      role: ag.role,
+      adapter: ag.adapter,
+      cliPreset: ag.config.cliPreset,
+      providerId: ag.config.apiProviderId || ag.config.dshProvider || ag.config.apiFormat,
+      effectiveModel,
+      effectiveReasoningEffort,
+      readOnlyCapability: ro.capability,
+      credentialRef: sanitizeCredentialRef(ag),
+    });
+  }
+
+  const knownSecrets = params.agents
+    .map((a) => a.config.apiKey)
+    .filter((k): k is string => Boolean(k && k.trim()));
+
+  const sanitizeStep = (step: PipelineStep): PipelineStep => ({
+    ...structuredClone(step),
+    promptTemplate: redactSecrets(step.promptTemplate, knownSecrets),
+    systemPromptOverride: step.systemPromptOverride
+      ? redactSecrets(step.systemPromptOverride, knownSecrets)
+      : undefined,
+    testCommand: step.testCommand ? redactSecrets(step.testCommand, knownSecrets) : undefined,
+  });
+
+  return {
+    snapshotVersion: 1,
+    capturedAt: new Date().toISOString(),
+    pipelineId: params.pipeline.id,
+    pipelineName: params.pipeline.name,
+    pipelineDescription: redactSecrets(params.pipeline.description || '', knownSecrets),
+    pipelineVersion: params.pipeline.version ?? 1,
+    pipelineRevision: params.pipeline.revision ?? 1,
+    isBuiltin: isBuiltinPipeline(params.pipeline),
+    basedOnPipelineId: params.pipeline.basedOnPipelineId,
+    purpose: params.capabilities.purpose,
+    capabilities: structuredClone(params.capabilities),
+    steps: params.resolvedSteps.map(sanitizeStep),
+    agentBindings,
+    policy: {
+      ...params.policy,
+      testCommand: params.policy.testCommand
+        ? redactSecrets(params.policy.testCommand, knownSecrets)
+        : undefined,
+    },
+  };
+}
+
+export function getRunCapabilities(
+  run: Pick<RunRecord, 'pipelineId' | 'collabMode' | 'pipelineSnapshot' | 'finalFixByAuditor'>,
+  fallbackPipeline?: PipelineConfig
+): PipelineCapabilities {
+  if (run.pipelineSnapshot?.capabilities) {
+    return run.pipelineSnapshot.capabilities;
+  }
+  if (fallbackPipeline) {
+    return computePipelineCapabilities(fallbackPipeline);
+  }
+  if (run.collabMode === 'code_review' || run.pipelineId === 'code-review-only') {
+    return {
+      purpose: 'code_review',
+      supportsReworkLoop: false,
+      supportsAutoFinalFix: false,
+      supportsRoundControl: false,
+      readOnly: true,
+      requiresDeliverableFiles: false,
+      allowsTestCommand: false,
+    };
+  }
+  if (run.collabMode === 'roundtable' || run.pipelineId === 'two-ai-dialogue') {
+    return {
+      purpose: 'roundtable',
+      supportsReworkLoop: true,
+      supportsAutoFinalFix: false,
+      supportsRoundControl: true,
+      readOnly: false,
+      requiresDeliverableFiles: false,
+      allowsTestCommand: false,
+    };
+  }
+  if (
+    run.collabMode === 'single_ai' ||
+    run.pipelineId === 'direct-relay' ||
+    run.pipelineId === 'direct-message'
+  ) {
+    return {
+      purpose: 'single_ai',
+      supportsReworkLoop: false,
+      supportsAutoFinalFix: false,
+      supportsRoundControl: false,
+      readOnly: false,
+      requiresDeliverableFiles: false,
+      allowsTestCommand: true,
+    };
+  }
+  return {
+    purpose: 'code_dev',
+    supportsReworkLoop: true,
+    supportsAutoFinalFix: true,
+    supportsRoundControl: true,
+    readOnly: false,
+    requiresDeliverableFiles: true,
+    allowsTestCommand: true,
+  };
+}
+
+export function getSnapshotAsPipeline(snapshot: PipelineRunSnapshot): PipelineConfig {
+  return {
+    id: snapshot.pipelineId,
+    name: snapshot.pipelineName,
+    description: snapshot.pipelineDescription,
+    steps: structuredClone(snapshot.steps),
+    schemaVersion: 2,
+    version: snapshot.pipelineVersion,
+    revision: snapshot.pipelineRevision,
+    isBuiltin: snapshot.isBuiltin,
+    basedOnPipelineId: snapshot.basedOnPipelineId,
+    purpose: snapshot.purpose,
+    requiresDeliverableFiles: snapshot.policy.requiresDeliverableFiles,
+    readOnly: snapshot.policy.readOnly,
+    defaultMaxRounds: snapshot.policy.maxRounds,
+    defaultAutoFinalFix: snapshot.policy.finalFixByAuditor,
+    defaultMaxFinalFixRounds: snapshot.policy.finalFixMaxRounds,
+    defaultFinalReviewerId: snapshot.policy.finalReviewerAgentId,
+    defaultTimeoutSec: snapshot.policy.timeoutSec,
+    defaultTestCommand: snapshot.policy.testCommand,
+    capabilities: structuredClone(snapshot.capabilities),
+  };
+}
+
+export function createNodeExecutionId(): string {
+  return `nexec_${crypto.randomBytes(6).toString('hex')}`;
+}

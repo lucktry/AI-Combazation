@@ -44,6 +44,13 @@ import {
   takeoverRun,
   ValidationError,
 } from './orchestrator';
+import {
+  isBuiltinPipeline,
+  isBuiltinPipelineId,
+  normalizePipelineConfig,
+  previewPromptTemplate,
+  validatePipelineDefinition,
+} from './pipeline-engine';
 import type {
   AgentConfig,
   AppSettings,
@@ -52,6 +59,7 @@ import type {
   PipelineConfig,
   ProjectRecord,
   ReviewScope,
+  StepRunOverride,
 } from './types';
 
 export interface ServerInstance {
@@ -1149,33 +1157,180 @@ export async function startServer(
         }
       }
 
-      // Pipelines CRUD
+      // Pipelines CRUD & Validation / Preview / Clone
+      if (method === 'GET' && pathname === '/api/pipelines') {
+        return sendJson(res, 200, { pipelines: hub.store.listPipelines() });
+      }
+
+      if (method === 'POST' && pathname === '/api/pipelines/validate') {
+        const body = await readJsonBody<PipelineConfig>(req);
+        const normalized = normalizePipelineConfig({
+          ...body,
+          id: body.id?.trim() || 'draft-preview',
+          name: body.name?.trim() || '未命名草稿',
+        });
+        const check = validatePipelineDefinition(normalized, hub.store.listAgents());
+        return sendJson(res, 200, {
+          valid: check.valid,
+          errors: check.errors,
+          warnings: check.warnings,
+          capabilities: check.capabilities,
+        });
+      }
+
+      if (method === 'POST' && pathname === '/api/pipelines/preview-prompt') {
+        const body = await readJsonBody<{
+          promptTemplate?: string;
+          sampleVars?: Record<string, string>;
+          validStepIds?: string[];
+        }>(req);
+        const preview = previewPromptTemplate(
+          body.promptTemplate || '',
+          body.sampleVars || {},
+          Array.isArray(body.validStepIds) ? body.validStepIds : []
+        );
+        return sendJson(res, 200, preview);
+      }
+
+      const pipelineCloneMatch = pathname.match(/^\/api\/pipelines\/([^/]+)\/clone$/);
+      if (pipelineCloneMatch && method === 'POST') {
+        const sourceId = decodeURIComponent(pipelineCloneMatch[1]);
+        const source = hub.store.getPipeline(sourceId);
+        if (!source) {
+          return sendJson(res, 404, { error: `未找到要复制的工作流模板「${sourceId}」` });
+        }
+        const body = await readJsonBody<{
+          id?: string;
+          name?: string;
+          description?: string;
+        }>(req);
+        const targetId =
+          body.id?.trim() ||
+          `custom-${source.id.replace(/[^a-zA-Z0-9_-]/g, '-').slice(0, 28)}-${crypto.randomBytes(3).toString('hex')}`;
+        if (isBuiltinPipelineId(targetId)) {
+          return sendJson(res, 400, { error: `工作流 ID「${targetId}」为内置保留标识，请换一个 ID` });
+        }
+        if (hub.store.getPipeline(targetId)) {
+          return sendJson(res, 409, { error: `工作流 ID「${targetId}」已存在` });
+        }
+        const now = new Date().toISOString();
+        const cloned = normalizePipelineConfig({
+          ...structuredClone(source),
+          id: targetId,
+          name: body.name?.trim() || `${source.name}（自定义副本）`,
+          description: body.description?.trim() ?? source.description,
+          isBuiltin: false,
+          basedOnPipelineId: source.id,
+          version: 1,
+          revision: 1,
+          createdAt: now,
+          updatedAt: now,
+        });
+        const check = validatePipelineDefinition(cloned, hub.store.listAgents());
+        if (!check.valid) {
+          return sendJson(res, 400, {
+            error: check.errors[0],
+            errors: check.errors,
+            warnings: check.warnings,
+          });
+        }
+        const saved = hub.store.upsertPipeline(cloned);
+        broadcastUi('state:snapshot', buildStateSnapshot(req.headers.host));
+        return sendJson(res, 201, { pipeline: saved });
+      }
+
       if (method === 'POST' && pathname === '/api/pipelines') {
         const body = await readJsonBody<PipelineConfig>(req);
-        if (!body.id || !body.name || !Array.isArray(body.steps)) {
-          return sendJson(res, 400, { error: 'id, name, and steps are required' });
+        const targetId =
+          body.id?.trim() || `custom-wf-${crypto.randomBytes(4).toString('hex')}`;
+        if (!body.name?.trim() || !Array.isArray(body.steps)) {
+          return sendJson(res, 400, { error: '工作流名称与步骤列表不能为空' });
         }
-        const saved = hub.store.upsertPipeline(body);
+        if (isBuiltinPipelineId(targetId)) {
+          return sendJson(res, 400, { error: '不允许覆盖内置受保护模板 ID，请改用复制功能' });
+        }
+        if (hub.store.getPipeline(targetId)) {
+          return sendJson(res, 409, { error: `工作流 ID「${targetId}」已存在` });
+        }
+        const now = new Date().toISOString();
+        const normalized = normalizePipelineConfig({
+          ...body,
+          id: targetId,
+          isBuiltin: false,
+          version: 1,
+          revision: 1,
+          createdAt: now,
+          updatedAt: now,
+        });
+        const check = validatePipelineDefinition(normalized, hub.store.listAgents());
+        if (!check.valid) {
+          return sendJson(res, 400, {
+            error: check.errors[0],
+            errors: check.errors,
+            warnings: check.warnings,
+          });
+        }
+        const saved = hub.store.upsertPipeline(normalized);
         broadcastUi('state:snapshot', buildStateSnapshot(req.headers.host));
-        return sendJson(res, 200, { pipeline: saved });
+        return sendJson(res, 201, { pipeline: saved, warnings: check.warnings });
       }
 
       const pipelineMatch = pathname.match(/^\/api\/pipelines\/([^/]+)$/);
       if (pipelineMatch) {
         const pipelineId = decodeURIComponent(pipelineMatch[1]);
-        if (method === 'PUT') {
-          const body = await readJsonBody<PipelineConfig>(req);
+        if (method === 'GET') {
           const existing = hub.store.getPipeline(pipelineId);
-          if (!existing) return sendJson(res, 404, { error: 'Pipeline not found' });
-          const updated = hub.store.upsertPipeline({
-            ...existing,
-            ...body,
-            id: pipelineId,
-          });
+          if (!existing) return sendJson(res, 404, { error: '未找到指定工作流' });
+          return sendJson(res, 200, { pipeline: existing });
+        }
+        if (method === 'PUT') {
+          const body = await readJsonBody<PipelineConfig & { expectedRevision?: number }>(req);
+          const existing = hub.store.getPipeline(pipelineId);
+          if (!existing) return sendJson(res, 404, { error: '未找到指定工作流' });
+          if (isBuiltinPipeline(existing)) {
+            return sendJson(res, 400, {
+              error: '内置受保护模板不允许直接修改或覆盖，请先“复制为自定义工作流”后再编辑。',
+            });
+          }
+          if (
+            typeof body.expectedRevision === 'number' &&
+            (existing.revision ?? 1) !== body.expectedRevision
+          ) {
+            return sendJson(res, 409, {
+              error: `工作流「${existing.name}」已被其他操作更新（当前修订 r${existing.revision ?? 1}，提交基于 r${body.expectedRevision}），请刷新后重试。`,
+            });
+          }
+          const candidate = normalizePipelineConfig(
+            {
+              ...existing,
+              ...body,
+              id: pipelineId,
+              isBuiltin: false,
+              version: (existing.version ?? 1) + 1,
+              revision: (existing.revision ?? 1) + 1,
+              createdAt: existing.createdAt,
+              updatedAt: new Date().toISOString(),
+            },
+            existing
+          );
+          const check = validatePipelineDefinition(candidate, hub.store.listAgents());
+          if (!check.valid) {
+            return sendJson(res, 400, {
+              error: check.errors[0],
+              errors: check.errors,
+              warnings: check.warnings,
+            });
+          }
+          const updated = hub.store.upsertPipeline(candidate);
           broadcastUi('state:snapshot', buildStateSnapshot(req.headers.host));
-          return sendJson(res, 200, { pipeline: updated });
+          return sendJson(res, 200, { pipeline: updated, warnings: check.warnings });
         }
         if (method === 'DELETE') {
+          const existing = hub.store.getPipeline(pipelineId);
+          if (!existing) return sendJson(res, 404, { error: '未找到指定工作流' });
+          if (isBuiltinPipeline(existing)) {
+            return sendJson(res, 400, { error: '内置受保护模板不允许删除' });
+          }
           const deleted = hub.store.deletePipeline(pipelineId);
           broadcastUi('state:snapshot', buildStateSnapshot(req.headers.host));
           return sendJson(res, deleted ? 200 : 404, { ok: deleted });
@@ -1240,6 +1395,7 @@ export async function startServer(
       if (method === 'POST' && pathname === '/api/runs') {
         const body = await readJsonBody<{
           pipelineId?: string;
+          expectedPipelineVersion?: number;
           input?: string;
           initiatorAgentId?: string;
           projectId?: string;
@@ -1255,6 +1411,7 @@ export async function startServer(
           reviewScope?: ReviewScope;
           reviewTargetFiles?: string[];
           roleAssignments?: Record<string, string>;
+          stepOverrides?: Record<string, StepRunOverride>;
           customTitle?: string;
           sourceRunId?: string;
           autoCreateWorkspace?: boolean;
@@ -1280,6 +1437,7 @@ export async function startServer(
 
         const { run } = startPipelineRun(hub, {
           pipelineId: body.pipelineId,
+          expectedPipelineVersion: body.expectedPipelineVersion,
           input: body.input,
           initiatorAgentId: body.initiatorAgentId || 'human',
           projectId: body.projectId,
@@ -1295,6 +1453,7 @@ export async function startServer(
           reviewScope: body.reviewScope,
           reviewTargetFiles: body.reviewTargetFiles,
           roleAssignments: body.roleAssignments,
+          stepOverrides: body.stepOverrides,
           customTitle: body.customTitle,
           sourceRunId: body.sourceRunId,
           finalFixByAuditor: body.finalFixByAuditor,

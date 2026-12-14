@@ -1,5 +1,6 @@
 import type { Hub } from '../hub';
 import { sendDirectMessage, startPipelineRun } from '../orchestrator';
+import type { StepRunOverride } from '../types';
 
 export interface JsonRpcRequest {
   jsonrpc: '2.0';
@@ -95,7 +96,11 @@ const MCP_TOOLS = [
       properties: {
         pipeline_id: {
           type: 'string',
-          description: 'Pipeline ID (e.g. dev-audit-loop, two-ai-dialogue, direct-relay)',
+          description: 'Pipeline ID (builtin or custom pipeline ID, e.g. dev-audit-loop, custom-...)',
+        },
+        expected_pipeline_version: {
+          type: 'number',
+          description: 'Optional expected workflow template version (returns conflict error if mismatched)',
         },
         input: {
           type: 'string',
@@ -125,6 +130,22 @@ const MCP_TOOLS = [
         max_rounds: {
           type: 'number',
           description: 'Override maximum rework/audit rounds',
+        },
+        role_assignments: {
+          type: 'object',
+          description: 'Optional step-ID or role-to-agent overrides',
+        },
+        step_overrides: {
+          type: 'object',
+          description: 'Optional per-step one-time overrides (agentId, modelOverride, reasoningEffortOverride, timeoutSec)',
+        },
+        final_fix_by_auditor: {
+          type: 'boolean',
+          description: 'Optional override for auditor auto-finalization',
+        },
+        max_final_fix_rounds: {
+          type: 'number',
+          description: 'Optional override for auditor auto-finalization rounds (1-5)',
         },
         wait_for_completion: {
           type: 'boolean',
@@ -370,42 +391,73 @@ async function executeToolCall(
         return toolText('Missing required parameters: pipeline_id, input', true);
       }
 
-      const { run, completion } = startPipelineRun(hub, {
-        pipelineId,
-        input,
-        initiatorAgentId:
-          typeof args.initiator_agent === 'string' && args.initiator_agent.trim()
-            ? args.initiator_agent.trim()
-            : effectiveAgent,
-        workspaceDir:
-          typeof args.workspace_dir === 'string' ? args.workspace_dir : undefined,
-        workspaceFiles: Array.isArray(args.workspace_files)
-          ? args.workspace_files.map(String)
-          : undefined,
-        includeGitDiff: args.include_git_diff === true,
-        testCommand:
-          typeof args.test_command === 'string' ? args.test_command : undefined,
-        maxRoundsOverride:
-          typeof args.max_rounds === 'number' ? args.max_rounds : undefined,
-        timeoutSec:
-          typeof args.timeout_sec === 'number' ? args.timeout_sec : undefined,
-      });
+      try {
+        const { run, completion } = startPipelineRun(hub, {
+          pipelineId,
+          expectedPipelineVersion:
+            typeof args.expected_pipeline_version === 'number'
+              ? args.expected_pipeline_version
+              : undefined,
+          input,
+          initiatorAgentId:
+            typeof args.initiator_agent === 'string' && args.initiator_agent.trim()
+              ? args.initiator_agent.trim()
+              : effectiveAgent,
+          workspaceDir:
+            typeof args.workspace_dir === 'string' ? args.workspace_dir : undefined,
+          workspaceFiles: Array.isArray(args.workspace_files)
+            ? args.workspace_files.map(String)
+            : undefined,
+          includeGitDiff: args.include_git_diff === true,
+          testCommand:
+            typeof args.test_command === 'string' ? args.test_command : undefined,
+          maxRoundsOverride:
+            typeof args.max_rounds === 'number' ? args.max_rounds : undefined,
+          roleAssignments:
+            args.role_assignments && typeof args.role_assignments === 'object'
+              ? (args.role_assignments as Record<string, string>)
+              : undefined,
+          stepOverrides:
+            args.step_overrides && typeof args.step_overrides === 'object'
+              ? (args.step_overrides as Record<string, StepRunOverride>)
+              : undefined,
+          finalFixByAuditor:
+            typeof args.final_fix_by_auditor === 'boolean'
+              ? args.final_fix_by_auditor
+              : undefined,
+          maxFinalFixRoundsOverride:
+            typeof args.max_final_fix_rounds === 'number'
+              ? args.max_final_fix_rounds
+              : undefined,
+          timeoutSec:
+            typeof args.timeout_sec === 'number' ? args.timeout_sec : undefined,
+        });
 
-      if (args.wait_for_completion === false) {
-        return toolText({ runId: run.id, status: run.status });
+        if (args.wait_for_completion === false) {
+          return toolText({
+            runId: run.id,
+            pipelineId: run.pipelineId,
+            pipelineVersion: run.pipelineVersion,
+            status: run.status,
+          });
+        }
+
+        const finished = await completion;
+        return toolText({
+          runId: finished.id,
+          pipelineId: finished.pipelineId,
+          pipelineVersion: finished.pipelineVersion,
+          status: finished.status,
+          round: finished.round,
+          maxRounds: finished.maxRounds,
+          finalOutput: finished.finalOutput,
+          delivery: finished.delivery,
+          error: finished.error,
+          messages: finished.messages.filter((m) => m.metadata?.kind !== 'dispatch'),
+        });
+      } catch (err) {
+        return toolText(err instanceof Error ? err.message : String(err), true);
       }
-
-      const finished = await completion;
-      return toolText({
-        runId: finished.id,
-        status: finished.status,
-        round: finished.round,
-        maxRounds: finished.maxRounds,
-        finalOutput: finished.finalOutput,
-        delivery: finished.delivery,
-        error: finished.error,
-        messages: finished.messages.filter((m) => m.metadata?.kind !== 'dispatch'),
-      });
     }
 
     case 'combazation_read_inbox': {

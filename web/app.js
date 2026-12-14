@@ -134,6 +134,8 @@
     draftTestCmd: 'combazation.draft.testCommand',
     draftReviewScope: 'combazation.draft.reviewScope',
     draftReviewFiles: 'combazation.draft.reviewFiles',
+    selectedPipelineId: 'combazation.selectedPipelineId',
+    selectedPipelineVersion: 'combazation.selectedPipelineVersion',
   };
 
   function readStorage(key, fallback) {
@@ -211,6 +213,7 @@
     modelSearch: '',
     modelFilter: 'all', // 'all' | 'favorite' | 'chat'
     agentForm: null,
+    pipelineEditor: null,
 
     // Home Composer Drafts (auto-saved to localStorage, never clobbered by background WS events)
     draft: {
@@ -219,6 +222,10 @@
       workspacePath: readStorage(LS.activeProjectPath, ''),
       projectName: readStorage(LS.activeProjectName, '自动独立工作区'),
       collabMode: readStorage(LS.lastCollabMode, 'auto_dev_audit'),
+      selectedPipelineId: readStorage(LS.selectedPipelineId, ''),
+      selectedPipelineVersion: Number(readStorage(LS.selectedPipelineVersion, '0')) || null,
+      showCustomOverrides: false,
+      customOverrides: {},
       reviewScope: readStorage('combazation.draft.reviewScope', 'project'),
       reviewFilesText: readStorage('combazation.draft.reviewFiles', ''),
       contextFiles: [],
@@ -695,7 +702,7 @@
         return { label: '等待人工处理', badge: 'badge-warning', dot: 'dot-warning' };
       case 'completed':
         if (run.forceApproved) return { label: '人工强制放行', badge: 'badge-warning', dot: 'dot-warning' };
-        if (run.collabMode === 'code_review' || run.pipelineId === 'code-review-only') {
+        if (getRunCapsClient(run).purpose === 'code_review') {
           return { label: '审查完成', badge: 'badge-purple', dot: 'dot-purple' };
         }
         return { label: '已完成', badge: 'badge-success', dot: 'dot-success' };
@@ -1034,10 +1041,115 @@
     return { capability: 'unsupported', label: '无强制只读沙箱（具备本地写入风险）', canEnforce: false };
   }
 
+  const PURPOSE_LABELS = {
+    code_dev: '代码开发与审计',
+    roundtable: '多 AI 圆桌讨论',
+    code_review: '严格只读审查',
+    single_ai: '单 AI 执行',
+    custom: '自定义编排',
+  };
+
+  function getPipelineCaps(pl) {
+    if (pl && pl.capabilities) return pl.capabilities;
+    const id = pl?.id || '';
+    const purpose =
+      pl?.purpose ||
+      (id === 'dev-audit-loop'
+        ? 'code_dev'
+        : id === 'two-ai-dialogue'
+          ? 'roundtable'
+          : id === 'code-review-only'
+            ? 'code_review'
+            : id === 'direct-relay'
+              ? 'single_ai'
+              : 'custom');
+    const readOnly = purpose === 'code_review' || pl?.readOnly === true;
+    const hasLoop =
+      !readOnly &&
+      Array.isArray(pl?.steps) &&
+      pl.steps.some((s) => s.stepType === 'audit' && Boolean(s.loopTargetStepId));
+    return {
+      purpose,
+      supportsReworkLoop: hasLoop,
+      supportsAutoFinalFix:
+        hasLoop &&
+        (purpose === 'code_dev' ||
+          (purpose === 'custom' &&
+            pl?.defaultAutoFinalFix === true &&
+            pl?.requiresDeliverableFiles !== false)),
+      supportsRoundControl: hasLoop,
+      readOnly,
+      requiresDeliverableFiles:
+        readOnly || purpose === 'roundtable' || purpose === 'single_ai'
+          ? false
+          : purpose === 'code_dev'
+            ? pl?.requiresDeliverableFiles !== false
+            : pl?.requiresDeliverableFiles === true,
+      allowsTestCommand: !readOnly && purpose !== 'roundtable',
+    };
+  }
+
+  function getRunCapsClient(run) {
+    if (run?.pipelineSnapshot?.capabilities) return run.pipelineSnapshot.capabilities;
+    if (run?.collabMode === 'code_review' || run?.pipelineId === 'code-review-only') {
+      return {
+        purpose: 'code_review',
+        supportsReworkLoop: false,
+        supportsAutoFinalFix: false,
+        supportsRoundControl: false,
+        readOnly: true,
+        requiresDeliverableFiles: false,
+        allowsTestCommand: false,
+      };
+    }
+    if (run?.collabMode === 'roundtable' || run?.pipelineId === 'two-ai-dialogue') {
+      return {
+        purpose: 'roundtable',
+        supportsReworkLoop: true,
+        supportsAutoFinalFix: false,
+        supportsRoundControl: true,
+        readOnly: false,
+        requiresDeliverableFiles: false,
+        allowsTestCommand: false,
+      };
+    }
+    if (
+      run?.collabMode === 'single_ai' ||
+      run?.pipelineId === 'direct-relay' ||
+      run?.pipelineId === 'direct-message'
+    ) {
+      return {
+        purpose: 'single_ai',
+        supportsReworkLoop: false,
+        supportsAutoFinalFix: false,
+        supportsRoundControl: false,
+        readOnly: false,
+        requiresDeliverableFiles: false,
+        allowsTestCommand: true,
+      };
+    }
+    return {
+      purpose: 'code_dev',
+      supportsReworkLoop: true,
+      supportsAutoFinalFix: true,
+      supportsRoundControl: true,
+      readOnly: false,
+      requiresDeliverableFiles: true,
+      allowsTestCommand: true,
+    };
+  }
+
   function renderHomeView() {
     const d = state.draft;
     const isPro = state.uiMode === 'pro';
-    const isReview = d.collabMode === 'code_review';
+    const isCustom = d.collabMode === 'custom_workflow';
+    const customPipelines = state.pipelines.filter((p) => !p.isBuiltin);
+    const selectedCustomPipeline = isCustom
+      ? state.pipelines.find((p) => p.id === d.selectedPipelineId) || null
+      : null;
+    const customCaps = selectedCustomPipeline ? getPipelineCaps(selectedCustomPipeline) : null;
+    const isReview =
+      d.collabMode === 'code_review' || Boolean(isCustom && customCaps?.readOnly);
     const saveLocationText =
       d.workspaceMode === 'auto'
         ? isPro && state.serverInfo?.dataDir
@@ -1050,10 +1162,17 @@
       { id: 'code_review', name: '只读代码审查', cls: 'mode-review', desc: '仅检查已有代码并输出分级问题报告，不修改任何项目文件。' },
       { id: 'roundtable', name: '多 AI 圆桌讨论', desc: '多位成员围绕方案交替讨论、互评并汇总结论。' },
       { id: 'single_ai', name: '单 AI 执行', desc: '指定一位成员独立完成当前任务。' },
+      { id: 'custom_workflow', name: '自定义工作流', desc: '按你定制的工作流模板、成员分工、节点模型与轮次规则真实执行。' },
     ];
     const activeModeObj = modes.find((m) => m.id === d.collabMode) || modes[0];
-    const reviewerRo = isReview ? getAgentReadOnlyInfo(d.roles.reviewer) : null;
-    const reviewBlocked = Boolean(isReview && reviewerRo && !reviewerRo.canEnforce);
+    const reviewerRo = d.collabMode === 'code_review' ? getAgentReadOnlyInfo(d.roles.reviewer) : null;
+    const customRoViolations =
+      isCustom && customCaps?.readOnly && selectedCustomPipeline
+        ? (selectedCustomPipeline.steps || []).filter((s) => !getAgentReadOnlyInfo(s.agentId).canEnforce)
+        : [];
+    const reviewBlocked =
+      (d.collabMode === 'code_review' && Boolean(reviewerRo && !reviewerRo.canEnforce)) ||
+      customRoViolations.length > 0;
 
     let roleBarHtml = '';
     if (d.collabMode === 'auto_dev_audit') {
@@ -1255,6 +1374,181 @@
           ? `最多进行 ${safeDevRounds} 轮圆桌互评讨论，达成共识后自动汇总结论。`
           : '';
 
+    const customAuditStep = selectedCustomPipeline?.steps?.find(
+      (s) => s.stepType === 'audit' && typeof s.maxRounds === 'number' && s.maxRounds > 0
+    );
+    const customEffectiveRounds = customCaps?.readOnly
+      ? 1
+      : d.customOverrides?.maxRounds ||
+        customAuditStep?.maxRounds ||
+        selectedCustomPipeline?.defaultMaxRounds ||
+        3;
+    const customEffectiveFinalFix = Boolean(
+      customCaps?.supportsAutoFinalFix &&
+        (typeof d.customOverrides?.finalFixByAuditor === 'boolean'
+          ? d.customOverrides.finalFixByAuditor
+          : selectedCustomPipeline?.defaultAutoFinalFix)
+    );
+    const customEffectiveFinalRounds = customEffectiveFinalFix
+      ? Math.min(
+          5,
+          Math.max(
+            1,
+            Number(
+              d.customOverrides?.finalFixMaxRounds ||
+                selectedCustomPipeline?.defaultMaxFinalFixRounds ||
+                2
+            ) || 2
+          )
+        )
+      : 0;
+    const customOverridesObj = d.customOverrides || {};
+    const hasCustomOverrides = Boolean(
+      customOverridesObj.maxRounds !== undefined ||
+        customOverridesObj.finalFixByAuditor !== undefined ||
+        customOverridesObj.finalFixMaxRounds !== undefined ||
+        (customOverridesObj.testCommand && customOverridesObj.testCommand.trim()) ||
+        customOverridesObj.timeoutMin !== undefined ||
+        (customOverridesObj.stepOverrides && Object.keys(customOverridesObj.stepOverrides).length > 0)
+    );
+    const customPanelHtml = isCustom
+      ? `
+        <div class="custom-wf-panel" id="customWorkflowSummaryCard">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;flex:1;min-width:220px;">
+              <strong style="font-size:13.5px;">选择工作流模板：</strong>
+              <select id="customWorkflowSelect" class="select select-sm" style="max-width:280px;" onchange="window.appUI.selectCustomPipeline(this.value)">
+                ${
+                  customPipelines.length === 0
+                    ? `<option value="">尚未创建自定义工作流</option>`
+                    : customPipelines
+                        .map(
+                          (pl) =>
+                            `<option value="${escapeHtml(pl.id)}" ${d.selectedPipelineId === pl.id ? 'selected' : ''}>${escapeHtml(pl.name)} (v${pl.version || 1})</option>`
+                        )
+                        .join('')
+                }
+                ${
+                  d.selectedPipelineId && !selectedCustomPipeline
+                    ? `<option value="${escapeHtml(d.selectedPipelineId)}" selected>⚠ 已删除或未找到 (${escapeHtml(d.selectedPipelineId)})</option>`
+                    : ''
+                }
+              </select>
+              ${
+                selectedCustomPipeline
+                  ? `<span class="badge badge-primary">v${selectedCustomPipeline.version || 1}</span>
+                     <span class="badge badge-muted">${escapeHtml(PURPOSE_LABELS[customCaps?.purpose || 'custom'] || '自定义')}</span>`
+                  : ''
+              }
+            </div>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;">
+              ${
+                selectedCustomPipeline
+                  ? `<button type="button" class="btn btn-secondary btn-xs" onclick="window.appUI.openPipelineEditorModal(${jsArg(selectedCustomPipeline.id)})">编辑此模板</button>`
+                  : ''
+              }
+              <button type="button" class="btn btn-secondary btn-xs" onclick="window.appUI.navigate('workflows')">管理 / 复制工作流</button>
+            </div>
+          </div>
+
+          ${
+            !selectedCustomPipeline
+              ? `<div class="muted" style="font-size:12.5px;">
+                  ${
+                    d.selectedPipelineId
+                      ? `⚠ 原选定模板「${escapeHtml(d.selectedPipelineId)}」已不存在或已被删除（系统严禁自动回退默认流程）。请改选其他工作流或前往「工作流」新建。`
+                      : '暂无可用的自定义工作流。可点击右上角「管理 / 复制工作流」，基于内置模板一键复制并定制成员与提示词。'
+                  }
+                </div>`
+              : `
+                <div style="font-size:12px;color:var(--text-muted);display:flex;flex-wrap:wrap;gap:12px;">
+                  <span><strong>最大轮次：</strong>${customCaps?.supportsReworkLoop ? `${customEffectiveRounds} 轮` : '单轮（无循环）'}</span>
+                  <span><strong>自动接管收尾：</strong>${customCaps?.supportsAutoFinalFix ? (customEffectiveFinalFix ? `开启（最多 ${customEffectiveFinalRounds} 轮）` : '已关闭') : '不适用'}</span>
+                  <span><strong>只读/测试：</strong>${customCaps?.readOnly ? '严格只读（禁用修改与测试命令）' : customCaps?.allowsTestCommand ? (customOverridesObj.testCommand || selectedCustomPipeline.defaultTestCommand ? `测试命令：${customOverridesObj.testCommand || selectedCustomPipeline.defaultTestCommand}` : '未配置自动测试') : '圆桌讨论（不执行测试命令）'}</span>
+                  <span><strong>保存位置：</strong>${escapeHtml(saveLocationText)}</span>
+                </div>
+
+                <div class="custom-wf-summary-grid">
+                  ${(selectedCustomPipeline.steps || [])
+                    .map((st, idx) => {
+                      const stepOvr = (customOverridesObj.stepOverrides || {})[st.id] || {};
+                      const effAgentId = stepOvr.agentId || st.agentId;
+                      const ag = getAgent(effAgentId);
+                      const effModel = stepOvr.modelOverride || st.modelOverride || ag?.config?.model || ag?.config?.cliModel || '默认模型';
+                      const effEffort = stepOvr.reasoningEffortOverride || st.reasoningEffortOverride || ag?.config?.reasoningEffort || ag?.config?.codexReasoningEffort || ag?.config?.dshReasoningEffort || '';
+                      return `
+                        <div class="custom-wf-step-chip">
+                          <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
+                            <strong>${idx + 1}. ${escapeHtml(st.name)}</strong>
+                            <span class="badge badge-muted" style="font-size:10.5px;">${st.stepType === 'audit' ? '审计' : st.stepType === 'notify' ? '通知' : '执行'}</span>
+                          </div>
+                          <div class="muted">成员：${escapeHtml(ag?.name || effAgentId)}</div>
+                          <div class="subtle mono" style="font-size:11.5px;">模型：${escapeHtml(effModel)}${effEffort ? ` · ${escapeHtml(effEffort)}` : ''}${stepOvr.modelOverride || stepOvr.agentId ? '（本次临时覆盖）' : ''}</div>
+                        </div>
+                      `;
+                    })
+                    .join('')}
+                </div>
+
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+                  <button type="button" class="link-btn" style="font-size:12px;" onclick="window.appUI.toggleCustomOverrides()">
+                    ${d.showCustomOverrides ? '▾ 收起本次临时覆盖（仅本次生效，不修改模板）' : '▸ 展开本次临时覆盖（临时改轮次/模型/测试，不改模板默认值）'}
+                  </button>
+                  ${
+                    hasCustomOverrides
+                      ? `<button type="button" class="link-btn" style="font-size:12px;" onclick="window.appUI.clearCustomOverrides()">恢复模板全部默认</button>`
+                      : ''
+                  }
+                </div>
+
+                ${
+                  d.showCustomOverrides
+                    ? `
+                  <div class="advanced-grid" style="background:var(--surface);padding:10px;border-radius:var(--radius-md);border:1px solid var(--border);">
+                    ${
+                      customCaps?.supportsReworkLoop
+                        ? `
+                      <div class="field-group">
+                        <label class="field-label">临时最大轮次（1–10，留空=按模板）</label>
+                        <input type="number" class="input input-sm" min="1" max="10" placeholder="${customAuditStep?.maxRounds || selectedCustomPipeline.defaultMaxRounds || 3}" value="${customOverridesObj.maxRounds ?? ''}" onchange="window.appUI.setCustomOverride('maxRounds', this.value ? Math.min(10, Math.max(1, Math.round(Number(this.value)))) : undefined)" />
+                      </div>
+                    `
+                        : ''
+                    }
+                    ${
+                      customCaps?.allowsTestCommand
+                        ? `
+                      <div class="field-group">
+                        <label class="field-label">临时测试命令（留空=按模板）</label>
+                        <input type="text" class="input input-sm mono" placeholder="${escapeHtml(selectedCustomPipeline.defaultTestCommand || '例如：node --test')}" value="${escapeHtml(customOverridesObj.testCommand ?? '')}" oninput="window.appUI.setCustomOverride('testCommand', this.value)" />
+                      </div>
+                    `
+                        : ''
+                    }
+                    <div class="field-group">
+                      <label class="field-label">临时单步超时（分钟，留空=按模板）</label>
+                      <input type="number" class="input input-sm" min="1" max="60" placeholder="${Math.round((selectedCustomPipeline.defaultTimeoutSec || state.settings.defaultTimeoutSec || 900) / 60)}" value="${customOverridesObj.timeoutMin ?? ''}" oninput="window.appUI.setCustomOverride('timeoutMin', this.value ? Math.max(1, Math.round(Number(this.value))) : undefined)" />
+                    </div>
+                    ${(selectedCustomPipeline.steps || [])
+                      .map(
+                        (st) => `
+                      <div class="field-group">
+                        <label class="field-label">节点「${escapeHtml(st.name)}」临时模型（留空=模板/成员默认）</label>
+                        <input type="text" class="input input-sm mono" placeholder="${escapeHtml(st.modelOverride || '沿用默认模型')}" value="${escapeHtml((customOverridesObj.stepOverrides?.[st.id]?.modelOverride) || '')}" oninput="window.appUI.setCustomStepOverride(${jsArg(st.id)}, 'modelOverride', this.value)" />
+                      </div>
+                    `
+                      )
+                      .join('')}
+                  </div>
+                `
+                    : ''
+                }
+              `
+          }
+        </div>
+      `
+      : '';
+
     return `
       <div class="home-wrap">
         <div class="home-hero">
@@ -1430,6 +1724,8 @@
             </div>
           </div>
 
+          ${customPanelHtml}
+
           <!-- Dynamic Read-Only Code Review Scope & Honest Capability Check -->
           ${
             isReview
@@ -1477,33 +1773,37 @@
               <button class="btn btn-secondary btn-sm" onclick="window.appUI.toggleFilesInput()">
                 ${icon('paperclip', 'svg-icon-sm')}<span>添加文件</span>
               </button>
-              ${roleBarHtml}
-              ${roundChipsHtml}
-              <button class="btn btn-secondary btn-sm" onclick="window.appUI.toggleAdvanced()">
-                ${icon('sliders', 'svg-icon-sm')}<span>更多设置</span>
-              </button>
+              ${isCustom ? '' : roleBarHtml}
+              ${isCustom ? '' : roundChipsHtml}
+              ${
+                isCustom
+                  ? ''
+                  : `<button class="btn btn-secondary btn-sm" onclick="window.appUI.toggleAdvanced()">
+                      ${icon('sliders', 'svg-icon-sm')}<span>更多设置</span>
+                    </button>`
+              }
             </div>
 
             <button
               id="startTaskBtn"
               class="btn btn-primary"
-              ${reviewBlocked ? 'disabled title="请先选择支持只读保护的审查成员"' : ''}
+              ${reviewBlocked || (isCustom && !selectedCustomPipeline) ? 'disabled title="请先确保所选工作流有效且满足权限要求"' : ''}
               onclick="window.appUI.launchTask()"
             >
               ${icon('play', 'svg-icon-sm')}
-              <span>${isReview ? '开始只读审查' : '开始任务'}</span>
+              <span>${isReview ? '开始只读审查' : isCustom ? '按工作流开始' : '开始任务'}</span>
             </button>
           </div>
 
           ${
-            roundSummaryLine
+            !isCustom && roundSummaryLine
               ? `<div class="round-summary-banner" id="roundSummaryBanner">${escapeHtml(roundSummaryLine)}</div>`
               : ''
           }
 
           <!-- Collapsible Advanced Parameters (Hides Dev Rework Controls on Read-Only / Single-AI!) -->
           ${
-            d.showAdvanced
+            !isCustom && d.showAdvanced
               ? `
             <div class="advanced-grid">
               <div class="field-group">
@@ -1591,12 +1891,84 @@
   // 9. Page 2: 独立任务详情 & AI 群聊协作页
   // ------------------------------------------------------------------------
   function buildDynamicStages(run) {
-    const mode = run.collabMode || (run.pipelineId === 'code-review-only' ? 'code_review' : 'auto_dev_audit');
+    const caps = getRunCapsClient(run);
+    const mode = run.collabMode || (caps.purpose === 'code_review' ? 'code_review' : caps.purpose === 'roundtable' ? 'roundtable' : caps.purpose === 'single_ai' ? 'single_ai' : 'auto_dev_audit');
     const st = run.status;
     const step = run.currentStepId;
     const hasTests = Boolean(run.testCommand || run.roundSnapshots?.some((s) => s.testCommand));
 
-    if (mode === 'code_review') {
+    if (mode === 'custom_workflow' && Array.isArray(run.pipelineSnapshot?.steps) && run.pipelineSnapshot.steps.length > 0) {
+      const snapSteps = run.pipelineSnapshot.steps;
+      const curIdx = snapSteps.findIndex((s) => s.id === step);
+      const hasFinalization =
+        step === 'auditor-fix' ||
+        step === 'final-audit' ||
+        (run.finalFixRound || 0) > 0 ||
+        (run.finalizationHistory && run.finalizationHistory.length > 0);
+      const fixRoundLabel = run.finalFixRound
+        ? `审计官接管修复（${run.finalFixRound}/${run.finalFixMaxRounds || 2}）`
+        : '审计官接管修复';
+      const stages = [
+        { id: 'init', label: '需求接收', status: 'done' },
+        ...snapSteps.map((sp, i) => {
+          let sStatus = 'pending';
+          if (st === 'completed') {
+            sStatus = 'done';
+          } else if (hasFinalization) {
+            sStatus = 'done';
+          } else if (curIdx >= 0) {
+            if (i < curIdx) sStatus = 'done';
+            else if (i === curIdx) {
+              sStatus =
+                st === 'failed' || st === 'review_failed' || st === 'aborted'
+                  ? 'failed'
+                  : st === 'paused'
+                    ? 'paused'
+                    : 'active';
+            }
+          } else if (i === 0) {
+            sStatus = st === 'failed' ? 'failed' : 'active';
+          }
+          return { id: sp.id, label: sp.name || sp.id, status: sStatus };
+        }),
+        ...(hasFinalization
+          ? [
+              {
+                id: 'auditor-fix',
+                label: fixRoundLabel,
+                status:
+                  st === 'completed' || step === 'final-audit'
+                    ? 'done'
+                    : step === 'auditor-fix'
+                      ? st === 'failed' || st === 'aborted'
+                        ? 'failed'
+                        : st === 'paused'
+                          ? 'paused'
+                          : 'active'
+                      : 'done',
+              },
+              {
+                id: 'final-audit',
+                label: '独立最终复审',
+                status:
+                  st === 'completed'
+                    ? 'done'
+                    : step === 'final-audit'
+                      ? st === 'failed' || st === 'review_failed' || st === 'aborted'
+                        ? 'failed'
+                        : st === 'paused'
+                          ? 'paused'
+                          : 'active'
+                      : 'pending',
+              },
+            ]
+          : []),
+        { id: 'done', label: caps.readOnly ? '输出审查报告' : '成果交付', status: st === 'completed' ? 'done' : 'pending' },
+      ];
+      return stages;
+    }
+
+    if (mode === 'code_review' || caps.readOnly) {
       const stages = [
         { id: 'init', label: '需求接收', status: 'done' },
         { id: 'collect', label: '只读范围采集', status: 'done' },
@@ -1838,7 +2210,12 @@
               <div class="run-title-row">
                 <h2 class="run-title">${escapeHtml(run.title || run.pipelineName)}</h2>
                 <span class="badge ${meta.badge}"><span class="dot ${meta.dot}"></span>${escapeHtml(meta.label)}</span>
-                ${run.collabMode === 'code_review' ? `<span class="badge badge-purple">${icon('shield', 'svg-icon-sm')}只读模式</span>` : ''}
+                ${
+                  run.pipelineSnapshot
+                    ? `<span class="badge badge-muted" title="任务启动时已冻结工作流配置快照，后续修改或删除模板不影响此任务">模板：${escapeHtml(run.pipelineName)} v${run.pipelineVersion || run.pipelineSnapshot.pipelineVersion || 1}</span>`
+                    : `<span class="badge badge-muted" title="此任务创建于 P2.0 快照冻结机制之前">历史兼容模式</span>`
+                }
+                ${getRunCapsClient(run).readOnly ? `<span class="badge badge-purple">${icon('shield', 'svg-icon-sm')}只读模式</span>` : ''}
                 ${run.round > 1 ? `<span class="badge badge-muted">已返工 ${run.round - 1} 次</span>` : ''}
                 <button class="icon-btn" title="重命名任务" onclick="window.appUI.openRenameRunModal(${jsArg(run.id)})">${icon('edit', 'svg-icon-sm')}</button>
               </div>
@@ -1918,110 +2295,112 @@
           }
 
           ${
-            run.pipelineId === 'dev-audit-loop' &&
-            run.collabMode !== 'code_review' &&
-            run.collabMode !== 'single_ai'
-              ? (() => {
-                  const isFinalPhase =
-                    run.currentStepId === 'auditor-fix' || run.currentStepId === 'final-audit';
-                  const finalRoundsDone = Array.isArray(run.finalizationHistory) ? run.finalizationHistory.length : 0;
-                  const finalMax = run.finalFixMaxRounds || 0;
-                  const batchCount = run.finalFixBatchCount || (finalRoundsDone > 0 ? 1 : 0);
-                  const batchExecuted = run.finalFixBatchExecuted ?? (batchCount === 1 ? finalRoundsDone : 0);
-                  const activeFixDisplay = isFinalPhase
-                    ? Math.max(run.finalFixRound || 1, run.status === 'running' ? batchExecuted + 1 : batchExecuted)
-                    : finalRoundsDone;
-                  const endStatusLabel =
-                    run.status === 'completed'
-                      ? '已完成'
-                      : run.status === 'aborted'
-                        ? '已中止'
-                        : '等待人工处理';
-                  const finalStatusText =
-                    run.status === 'running' && isFinalPhase
+            (() => {
+              const runCaps = getRunCapsClient(run);
+              if (!runCaps.supportsRoundControl) return '';
+              const isFinalPhase =
+                run.currentStepId === 'auditor-fix' || run.currentStepId === 'final-audit';
+              const finalRoundsDone = Array.isArray(run.finalizationHistory) ? run.finalizationHistory.length : 0;
+              const finalMax = run.finalFixMaxRounds || 0;
+              const batchCount = run.finalFixBatchCount || (finalRoundsDone > 0 ? 1 : 0);
+              const batchExecuted = run.finalFixBatchExecuted ?? (batchCount === 1 ? finalRoundsDone : 0);
+              const activeFixDisplay = isFinalPhase
+                ? Math.max(run.finalFixRound || 1, run.status === 'running' ? batchExecuted + 1 : batchExecuted)
+                : finalRoundsDone;
+              const endStatusLabel =
+                run.status === 'completed'
+                  ? '已完成'
+                  : run.status === 'aborted'
+                    ? '已中止'
+                    : '等待人工处理';
+              const finalStatusText =
+                run.status === 'running' && isFinalPhase
+                  ? batchCount > 1
+                    ? `本次接管 ${activeFixDisplay}/${finalMax} 轮（累计 ${finalRoundsDone} 轮，进行中）`
+                    : `第 ${activeFixDisplay} / ${finalMax} 轮（进行中）`
+                  : run.status === 'paused' && isFinalPhase
+                    ? `已暂停（本次收尾 ${activeFixDisplay}/${finalMax} 轮）`
+                    : !isActive && finalRoundsDone > 0
                       ? batchCount > 1
-                        ? `本次接管 ${activeFixDisplay}/${finalMax} 轮（累计 ${finalRoundsDone} 轮，进行中）`
-                        : `第 ${activeFixDisplay} / ${finalMax} 轮（进行中）`
-                      : run.status === 'paused' && isFinalPhase
-                        ? `已暂停（本次收尾 ${activeFixDisplay}/${finalMax} 轮）`
-                        : !isActive && finalRoundsDone > 0
-                          ? batchCount > 1
-                            ? `本次接管 ${batchExecuted}/${finalMax} 轮，累计修复 ${finalRoundsDone} 轮，${endStatusLabel}`
-                            : run.finalFixBatchCount === 1
-                              ? `自动收尾 ${batchExecuted}/${finalMax} 轮，${endStatusLabel}`
-                              : `累计修复 ${finalRoundsDone} 轮，${endStatusLabel}`
-                          : !run.finalFixByAuditor || finalMax <= 0
-                            ? '未开启'
-                            : finalRoundsDone > 0
-                              ? `累计已修复 ${finalRoundsDone} 轮`
-                              : `尚未开始，最多 ${finalMax} 轮`;
-                  const nextStageText =
-                    run.status === 'completed'
-                      ? '已完成交付'
-                      : run.status === 'aborted'
-                        ? '已中止'
-                        : run.status === 'review_failed'
-                          ? '等待人工处理或接管'
-                          : run.status === 'paused'
-                            ? '等待人工点击继续后恢复'
-                            : run.skipToManualReview
-                              ? '本轮完成后跳过后续自动循环，进入人工验收'
-                              : run.stopAfterCurrentRound
-                                ? isFinalPhase
-                                  ? '本轮收尾复审完成后停止自动收尾'
-                                  : '本轮审计完成后停止自动循环'
-                                : run.triggerAuditorFixRequested
-                                  ? '本轮审计未通过后转由审计官接管收尾'
-                                  : isFinalPhase
-                                    ? run.currentStepId === 'auditor-fix'
-                                      ? '独立只读最终复审'
-                                      : '根据复审结果交付或下一轮收尾'
-                                    : run.currentStepId === 'implement'
-                                      ? '自动测试与代码审计'
-                                      : run.currentStepId === 'audit'
-                                        ? '根据结论交付或下一轮返工'
-                                        : '继续执行';
-                  const activeStage = stages.find((s) => s.status === 'active') || stages.find((s) => s.status === 'paused');
-                  const currentStatusHint =
-                    run.status === 'review_failed'
-                      ? '等待人工处理'
-                      : stageStateLabel[activeStage?.status] || meta.label;
-                  return `
-                    <div class="run-round-control-bar">
-                      <div style="display:flex;flex-wrap:wrap;gap:12px;align-items:center;font-size:12.5px;">
-                        <span><strong>常规开发：</strong>第 ${run.round || 1} / ${run.maxRounds || 1} 轮</span>
-                        <span><strong>自动收尾：</strong>${escapeHtml(finalStatusText)}</span>
-                        <span><strong>当前执行：</strong>${escapeHtml(currentAgent?.name || currentAgentId)}（${escapeHtml(currentStatusHint)}）</span>
-                        <span><strong>下一阶段：</strong>${escapeHtml(nextStageText)}</span>
-                        ${run.stopAfterCurrentRound ? `<span class="badge badge-warning">已设定本轮后停止</span>` : ''}
-                        ${run.skipToManualReview ? `<span class="badge badge-warning">待进入人工验收</span>` : ''}
-                        ${run.triggerAuditorFixRequested ? `<span class="badge badge-primary">已设定本轮后审计官接管</span>` : ''}
-                      </div>
+                        ? `本次接管 ${batchExecuted}/${finalMax} 轮，累计修复 ${finalRoundsDone} 轮，${endStatusLabel}`
+                        : run.finalFixBatchCount === 1
+                          ? `自动收尾 ${batchExecuted}/${finalMax} 轮，${endStatusLabel}`
+                          : `累计修复 ${finalRoundsDone} 轮，${endStatusLabel}`
+                      : !run.finalFixByAuditor || finalMax <= 0
+                        ? '未开启'
+                        : finalRoundsDone > 0
+                          ? `累计已修复 ${finalRoundsDone} 轮`
+                          : `尚未开始，最多 ${finalMax} 轮`;
+              const nextStageText =
+                run.status === 'completed'
+                  ? '已完成交付'
+                  : run.status === 'aborted'
+                    ? '已中止'
+                    : run.status === 'review_failed'
+                      ? '等待人工处理或接管'
+                      : run.status === 'paused'
+                        ? '等待人工点击继续后恢复'
+                        : run.skipToManualReview
+                          ? '本轮完成后跳过后续自动循环，进入人工验收'
+                          : run.stopAfterCurrentRound
+                            ? isFinalPhase
+                              ? '本轮收尾复审完成后停止自动收尾'
+                              : '本轮审计完成后停止自动循环'
+                            : run.triggerAuditorFixRequested
+                              ? '本轮审计未通过后转由审计官接管收尾'
+                              : isFinalPhase
+                                ? run.currentStepId === 'auditor-fix'
+                                  ? '独立只读最终复审'
+                                  : '根据复审结果交付或下一轮收尾'
+                                : run.currentStepId === 'implement' || run.currentStepId === 'turn-a'
+                                  ? '下一环节检查/互评'
+                                  : run.currentStepId === 'audit' || run.currentStepId === 'turn-b'
+                                    ? '根据结论交付或下一轮返工'
+                                    : '继续执行';
+              const activeStage = stages.find((s) => s.status === 'active') || stages.find((s) => s.status === 'paused');
+              const currentStatusHint =
+                run.status === 'review_failed'
+                  ? '等待人工处理'
+                  : stageStateLabel[activeStage?.status] || meta.label;
+              return `
+                <div class="run-round-control-bar">
+                  <div style="display:flex;flex-wrap:wrap;gap:12px;align-items:center;font-size:12.5px;">
+                    <span><strong>${runCaps.purpose === 'roundtable' ? '圆桌轮次' : '常规开发'}：</strong>第 ${run.round || 1} / ${run.maxRounds || 1} 轮</span>
+                    ${runCaps.supportsAutoFinalFix ? `<span><strong>自动收尾：</strong>${escapeHtml(finalStatusText)}</span>` : ''}
+                    <span><strong>当前执行：</strong>${escapeHtml(currentAgent?.name || currentAgentId)}（${escapeHtml(currentStatusHint)}）</span>
+                    <span><strong>下一阶段：</strong>${escapeHtml(nextStageText)}</span>
+                    ${run.stopAfterCurrentRound ? `<span class="badge badge-warning">已设定本轮后停止</span>` : ''}
+                    ${run.skipToManualReview ? `<span class="badge badge-warning">待进入人工验收</span>` : ''}
+                    ${run.triggerAuditorFixRequested ? `<span class="badge badge-primary">已设定本轮后审计官接管</span>` : ''}
+                  </div>
+                  ${
+                    isActive || run.status === 'review_failed'
+                      ? `
+                    <div style="display:flex;flex-wrap:wrap;gap:6px;">
+                      <button type="button" class="btn btn-secondary btn-xs" ${isFinalPhase || (run.maxRounds || 1) >= 10 ? 'disabled' : ''} title="${isFinalPhase ? '当前已进入审计官收尾阶段，请使用“调整轮次”修改收尾上限' : '追加 1 轮返工上限'}" onclick="window.appUI.roundControlAction(${jsArg(run.id)}, 'add_round')">+ 追加一轮</button>
+                      <button type="button" class="btn btn-secondary btn-xs" onclick="window.appUI.openSetRoundsModal(${jsArg(run.id)})">调整轮次</button>
                       ${
-                        isActive || run.status === 'review_failed'
+                        isActive
                           ? `
-                        <div style="display:flex;flex-wrap:wrap;gap:6px;">
-                          <button type="button" class="btn btn-secondary btn-xs" ${isFinalPhase || (run.maxRounds || 1) >= 10 ? 'disabled' : ''} title="${isFinalPhase ? '当前已进入审计官收尾阶段，请使用“调整轮次”修改收尾上限' : '追加 1 轮开发返工上限'}" onclick="window.appUI.roundControlAction(${jsArg(run.id)}, 'add_round')">+ 追加一轮</button>
-                          <button type="button" class="btn btn-secondary btn-xs" onclick="window.appUI.openSetRoundsModal(${jsArg(run.id)})">调整轮次</button>
-                          ${
-                            isActive
-                              ? `
-                            <button type="button" class="btn btn-secondary btn-xs" ${run.stopAfterCurrentRound ? 'disabled' : ''} onclick="window.appUI.roundControlAction(${jsArg(run.id)}, 'stop_after_round')">${run.stopAfterCurrentRound ? '✓ 已设定本轮后停止' : '本轮后停止'}</button>
-                            <button type="button" class="btn btn-secondary btn-xs" ${run.skipToManualReview ? 'disabled' : ''} onclick="window.appUI.roundControlAction(${jsArg(run.id)}, 'skip_to_manual')">${run.skipToManualReview ? '✓ 已设定进入人工验收' : '跳过返工进入人工验收'}</button>
-                            <button type="button" class="btn btn-primary btn-xs" ${isFinalPhase || run.triggerAuditorFixRequested ? 'disabled' : ''} title="${isFinalPhase ? '当前已处于审计官收尾阶段' : '当前步骤与本轮审计未通过后自动转入审计官接管收尾'}" onclick="window.appUI.roundControlAction(${jsArg(run.id)}, 'trigger_auditor_fix')">${run.triggerAuditorFixRequested ? '✓ 已设定本轮后接管' : '本轮后审计官接管'}</button>
-                          `
-                              : `
-                            <button type="button" class="btn btn-primary btn-xs" onclick="window.appUI.roundControlAction(${jsArg(run.id)}, 'trigger_auditor_fix')">审计官接管修复</button>
-                          `
-                          }
-                        </div>
+                        <button type="button" class="btn btn-secondary btn-xs" ${run.stopAfterCurrentRound ? 'disabled' : ''} onclick="window.appUI.roundControlAction(${jsArg(run.id)}, 'stop_after_round')">${run.stopAfterCurrentRound ? '✓ 已设定本轮后停止' : '本轮后停止'}</button>
+                        <button type="button" class="btn btn-secondary btn-xs" ${run.skipToManualReview ? 'disabled' : ''} onclick="window.appUI.roundControlAction(${jsArg(run.id)}, 'skip_to_manual')">${run.skipToManualReview ? '✓ 已设定进入人工验收' : '跳过返工进入人工验收'}</button>
+                        ${
+                          runCaps.supportsAutoFinalFix
+                            ? `<button type="button" class="btn btn-primary btn-xs" ${isFinalPhase || run.triggerAuditorFixRequested ? 'disabled' : ''} title="${isFinalPhase ? '当前已处于审计官收尾阶段' : '当前步骤与本轮审计未通过后自动转入审计官接管收尾'}" onclick="window.appUI.roundControlAction(${jsArg(run.id)}, 'trigger_auditor_fix')">${run.triggerAuditorFixRequested ? '✓ 已设定本轮后接管' : '本轮后审计官接管'}</button>`
+                            : ''
+                        }
                       `
-                          : ''
+                          : runCaps.supportsAutoFinalFix
+                            ? `<button type="button" class="btn btn-primary btn-xs" onclick="window.appUI.roundControlAction(${jsArg(run.id)}, 'trigger_auditor_fix')">审计官接管修复</button>`
+                            : ''
                       }
                     </div>
-                  `;
-                })()
-              : ''
+                  `
+                      : ''
+                  }
+                </div>
+              `;
+            })()
           }
 
           ${
@@ -2113,13 +2492,18 @@
                         ? '已达 10 轮上限'
                         : '追加 1 轮并继续';
                   const isBusy = state.takeoverBusyRunId === run.id;
+                  const canAutoFinalFix = getRunCapsClient(run).supportsAutoFinalFix;
                   primaryActionHtml = `
                     <div class="recovery-actions" style="align-items:center;">
-                      <button class="btn btn-primary btn-sm" ${isBusy ? 'disabled' : ''} onclick="window.appUI.takeoverAuditorFix(${jsArg(run.id)})">${icon('wrench', 'svg-icon-sm')}<span>审计官接管修复（${escapeHtml(auditorName)}）</span></button>
+                      ${
+                        canAutoFinalFix
+                          ? `<button class="btn btn-primary btn-sm" ${isBusy ? 'disabled' : ''} onclick="window.appUI.takeoverAuditorFix(${jsArg(run.id)})">${icon('wrench', 'svg-icon-sm')}<span>审计官接管修复（${escapeHtml(auditorName)}）</span></button>`
+                          : ''
+                      }
                       ${
                         atMaxCap
-                          ? `<button class="btn btn-secondary btn-sm" onclick="window.appUI.continueFromRun(${jsArg(run.id)}, 'modify')">${icon('plus', 'svg-icon-sm')}<span>基于当前成果发起新任务</span></button>`
-                          : `<button class="btn btn-secondary btn-sm" ${isBusy ? 'disabled' : ''} onclick="window.appUI.takeoverExtraRound(${jsArg(run.id)})">${icon('refresh', 'svg-icon-sm')}<span>${continueBtnLabel}</span></button>`
+                          ? `<button class="btn ${canAutoFinalFix ? 'btn-secondary' : 'btn-primary'} btn-sm" onclick="window.appUI.continueFromRun(${jsArg(run.id)}, 'modify')">${icon('plus', 'svg-icon-sm')}<span>基于当前成果发起新任务</span></button>`
+                          : `<button class="btn ${canAutoFinalFix ? 'btn-secondary' : 'btn-primary'} btn-sm" ${isBusy ? 'disabled' : ''} onclick="window.appUI.takeoverExtraRound(${jsArg(run.id)})">${icon('refresh', 'svg-icon-sm')}<span>${continueBtnLabel}</span></button>`
                       }
                       <details class="more-dropdown">
                         <summary class="btn btn-secondary btn-sm">更多操作 ▾</summary>
@@ -2781,7 +3165,8 @@
       void fetchRunWorkspace(run.id, false);
     }
     const wsInfo = state.workspaceCache.get(run.id);
-    const isCodeReview = run.collabMode === 'code_review' || run.pipelineId === 'code-review-only';
+    const deliveryCaps = getRunCapsClient(run);
+    const isCodeReview = deliveryCaps.purpose === 'code_review' || run.collabMode === 'code_review';
     const createdMs = Date.parse(run.createdAt || '');
     const updatedMs = Date.parse(run.updatedAt || run.createdAt || '');
     const totalDuration = formatDuration(Math.max(0, updatedMs - createdMs));
@@ -3442,58 +3827,104 @@
     `;
   }
 
-  function renderWorkflowsView() {
+  function renderPipelineCard(pl, isCustomCard) {
     const isPro = state.uiMode === 'pro';
+    const caps = getPipelineCaps(pl);
+    const purposeLabel = PURPOSE_LABELS[caps.purpose] || '自定义编排';
+    return `
+      <div class="card">
+        <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:12px;flex-wrap:wrap;">
+          <div style="min-width:0;flex:1;">
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+              <strong style="font-size:15.5px;">${escapeHtml(pl.name)}</strong>
+              <span class="badge badge-primary">v${pl.version || 1}</span>
+              <span class="badge badge-muted">${escapeHtml(purposeLabel)}</span>
+              ${pl.isBuiltin ? `<span class="badge badge-muted">内置受保护</span>` : `<span class="badge badge-success">自定义</span>`}
+              ${caps.supportsReworkLoop ? `<span class="badge badge-muted">循环上限 ${pl.defaultMaxRounds || 3} 轮</span>` : `<span class="badge badge-muted">单轮直出</span>`}
+              ${caps.supportsAutoFinalFix && pl.defaultAutoFinalFix ? `<span class="badge badge-muted">支持自动收尾</span>` : ''}
+              ${caps.readOnly ? `<span class="badge badge-purple">严格只读</span>` : ''}
+              ${isPro ? `<span class="mono badge badge-muted">${escapeHtml(pl.id)}</span>` : ''}
+            </div>
+            <p class="muted" style="margin:6px 0 0;font-size:13.5px;">${escapeHtml(pl.description || '暂无说明')}</p>
+          </div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;">
+            <button class="btn btn-primary btn-xs" onclick="window.appUI.usePipelineInHome(${jsArg(pl.id)})">在工作台使用</button>
+            <button class="btn btn-secondary btn-xs" onclick="window.appUI.clonePipeline(${jsArg(pl.id)})">${pl.isBuiltin ? '复制并定制' : '复制副本'}</button>
+            ${
+              isCustomCard && !pl.isBuiltin
+                ? `
+              <button class="btn btn-secondary btn-xs" onclick="window.appUI.openPipelineEditorModal(${jsArg(pl.id)})">编辑</button>
+              <button class="btn btn-ghost btn-xs" style="color:var(--error);" onclick="window.appUI.deleteCustomPipeline(${jsArg(pl.id)})">删除</button>
+            `
+                : ''
+            }
+          </div>
+        </div>
+        <div class="stage-stepper" style="margin-top:12px;">
+          ${(pl.steps || [])
+            .map((s, i) => {
+              const ag = getAgent(s.agentId);
+              const modelTag = s.modelOverride ? ` · ${s.modelOverride}` : '';
+              return `
+                <span class="stage-node">
+                  <span>${i + 1}. ${escapeHtml(s.name)}</span>
+                  <span class="subtle">(${escapeHtml(ag?.name || s.agentId)}${escapeHtml(modelTag)})</span>
+                </span>
+                ${i < pl.steps.length - 1 ? `<span class="stage-arrow">${icon('chevronRight', 'svg-icon-sm')}</span>` : ''}
+              `;
+            })
+            .join('')}
+        </div>
+      </div>
+    `;
+  }
+
+  function renderWorkflowsView() {
+    const customList = state.pipelines.filter((p) => !p.isBuiltin);
+    const builtinList = state.pipelines.filter((p) => p.isBuiltin);
     return `
       <div class="page-container">
         <div class="section-header">
           <div>
-            <h2 class="page-h2">工作流模板</h2>
-            <p class="page-desc">查看并一键复用多 AI 协作模板。</p>
+            <h2 class="page-h2">工作流管理</h2>
+            <p class="page-desc">复制内置模板或创建自定义工作流，自由指定 AI 成员、节点模型、双花括号提示词与返工轮次，并可在工作台直接运行。</p>
           </div>
+          <button id="createWorkflowBtn" class="btn btn-primary btn-sm" onclick="window.appUI.openPipelineEditorModal()">
+            ${icon('plus', 'svg-icon-sm')}<span>新建自定义工作流</span>
+          </button>
         </div>
 
         <div class="card-subtle" style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;">
           <div>
-            <strong>可视化节点工作流编辑器（规划中）</strong>
-            <div class="muted" style="font-size:13px;">后续版本将支持拖拽编排节点、条件分支与并行执行；当前可直接使用下方内置协作模板。</div>
+            <strong>P2.0 自定义工作流引擎已启用 · P2.1 拖拽画布即将推出</strong>
+            <div class="muted" style="font-size:13px;">当前可定制任意多步顺序/循环工作流并真实调度执行；节点拖拽连线画布（P2.1）将在下一阶段开放。</div>
           </div>
-          <span class="badge badge-muted">即将推出</span>
+          <span class="badge badge-success">P2.0 已就绪</span>
         </div>
 
-        <div class="list-table">
-          ${state.pipelines
-            .map(
-              (pl) => `
-            <div class="card">
-              <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:12px;flex-wrap:wrap;">
-                <div>
-                  <div style="display:flex;align-items:center;gap:8px;">
-                    <strong style="font-size:15.5px;">${escapeHtml(pl.name)}</strong>
-                    ${isPro ? `<span class="mono badge badge-muted">${escapeHtml(pl.id)}</span>` : ''}
-                  </div>
-                  <p class="muted" style="margin:6px 0 0;font-size:13.5px;">${escapeHtml(pl.description || '')}</p>
-                </div>
-                <button class="btn btn-primary btn-sm" onclick="window.appUI.usePipelineInHome(${jsArg(pl.id)})">在工作台使用</button>
-              </div>
-              <div class="stage-stepper" style="margin-top:12px;">
-                ${(pl.steps || [])
-                  .map((s, i) => {
-                    const ag = getAgent(s.agentId);
-                    return `
-                      <span class="stage-node">
-                        <span>${i + 1}. ${escapeHtml(s.name)}</span>
-                        <span class="subtle">(${escapeHtml(ag?.name || s.agentId)})</span>
-                      </span>
-                      ${i < pl.steps.length - 1 ? `<span class="stage-arrow">${icon('chevronRight', 'svg-icon-sm')}</span>` : ''}
-                    `;
-                  })
-                  .join('')}
-              </div>
+        <div class="wf-section-title">
+          <span>自定义工作流（${customList.length}）</span>
+        </div>
+
+        ${
+          customList.length === 0
+            ? `
+          <div class="card" style="text-align:center;padding:28px 20px;">
+            <p class="muted" style="margin:0 0 12px;">还没有自定义工作流。建议直接复制内置「开发 → 审计自动返工闭环」，然后更换 AI 成员、模型或提示词。</p>
+            <div style="display:flex;gap:8px;justify-content:center;flex-wrap:wrap;">
+              <button class="btn btn-primary btn-sm" onclick="window.appUI.clonePipeline('dev-audit-loop')">复制“开发 → 审计闭环”</button>
+              <button class="btn btn-secondary btn-sm" onclick="window.appUI.openPipelineEditorModal()">从空白新建</button>
             </div>
-          `
-            )
-            .join('')}
+          </div>
+        `
+            : `<div class="list-table">${customList.map((pl) => renderPipelineCard(pl, true)).join('')}</div>`
+        }
+
+        <div class="wf-section-title" style="margin-top:8px;">
+          <span>内置受保护模板（${builtinList.length}）</span>
+        </div>
+        <div class="list-table">
+          ${builtinList.map((pl) => renderPipelineCard(pl, false)).join('')}
         </div>
       </div>
     `;
@@ -3823,6 +4254,8 @@
   }
 
   function closeModal() {
+    state.agentForm = null;
+    state.pipelineEditor = null;
     const root = document.getElementById('modalRoot');
     if (root) {
       root.classList.add('hidden');
@@ -4530,6 +4963,71 @@
     setCollabMode(mode) {
       state.draft.collabMode = mode;
       writeStorage(LS.lastCollabMode, mode);
+      if (mode !== 'custom_workflow') {
+        state.draft.selectedPipelineId = '';
+        state.draft.selectedPipelineVersion = null;
+        state.draft.customOverrides = {};
+        state.draft.showCustomOverrides = false;
+        writeStorage(LS.selectedPipelineId, '');
+        writeStorage(LS.selectedPipelineVersion, '');
+      } else if (!state.draft.selectedPipelineId) {
+        const firstCustom = state.pipelines.find((p) => !p.isBuiltin);
+        if (firstCustom) {
+          state.draft.selectedPipelineId = firstCustom.id;
+          state.draft.selectedPipelineVersion = firstCustom.version || 1;
+          writeStorage(LS.selectedPipelineId, firstCustom.id);
+          writeStorage(LS.selectedPipelineVersion, firstCustom.version || 1);
+        }
+      }
+      renderCurrentPage();
+    },
+
+    selectCustomPipeline(pipelineId) {
+      const pl = state.pipelines.find((p) => p.id === pipelineId);
+      state.draft.selectedPipelineId = pipelineId || '';
+      state.draft.selectedPipelineVersion = pl ? (pl.version || 1) : null;
+      state.draft.customOverrides = {};
+      writeStorage(LS.selectedPipelineId, state.draft.selectedPipelineId);
+      writeStorage(LS.selectedPipelineVersion, state.draft.selectedPipelineVersion || '');
+      renderCurrentPage();
+    },
+
+    toggleCustomOverrides() {
+      state.draft.showCustomOverrides = !state.draft.showCustomOverrides;
+      renderCurrentPage();
+    },
+
+    setCustomOverride(key, val) {
+      if (!state.draft.customOverrides) state.draft.customOverrides = {};
+      if (val === undefined || val === null || val === '') {
+        delete state.draft.customOverrides[key];
+      } else {
+        state.draft.customOverrides[key] = val;
+      }
+      if (key === 'maxRounds' || key === 'finalFixByAuditor' || key === 'finalFixMaxRounds') {
+        renderCurrentPage();
+      }
+    },
+
+    setCustomStepOverride(stepId, key, val) {
+      if (!state.draft.customOverrides) state.draft.customOverrides = {};
+      if (!state.draft.customOverrides.stepOverrides) state.draft.customOverrides.stepOverrides = {};
+      if (!state.draft.customOverrides.stepOverrides[stepId]) {
+        state.draft.customOverrides.stepOverrides[stepId] = {};
+      }
+      const trimmed = typeof val === 'string' ? val.trim() : val;
+      if (!trimmed) {
+        delete state.draft.customOverrides.stepOverrides[stepId][key];
+        if (Object.keys(state.draft.customOverrides.stepOverrides[stepId]).length === 0) {
+          delete state.draft.customOverrides.stepOverrides[stepId];
+        }
+      } else {
+        state.draft.customOverrides.stepOverrides[stepId][key] = trimmed;
+      }
+    },
+
+    clearCustomOverrides() {
+      state.draft.customOverrides = {};
       renderCurrentPage();
     },
 
@@ -4880,15 +5378,37 @@
         return;
       }
 
+      const isCustom = d.collabMode === 'custom_workflow';
       const modeToPipeline = {
         auto_dev_audit: 'dev-audit-loop',
         code_review: 'code-review-only',
         roundtable: 'two-ai-dialogue',
         single_ai: 'direct-relay',
       };
-      const pipelineId = modeToPipeline[d.collabMode] || 'dev-audit-loop';
 
-      if (d.collabMode === 'code_review' && d.workspaceMode === 'auto' && !d.workspacePath) {
+      let pipelineId = '';
+      let expectedPipelineVersion;
+      let isReadOnlyRun = d.collabMode === 'code_review';
+
+      if (isCustom) {
+        const selectedPl = state.pipelines.find((p) => p.id === d.selectedPipelineId);
+        if (!selectedPl) {
+          showToast(
+            d.selectedPipelineId
+              ? `所选工作流「${d.selectedPipelineId}」不存在或已被删除，系统不会回退默认工作流`
+              : '请先在工作台选择一个自定义工作流，或前往「工作流」页复制创建',
+            'error'
+          );
+          return;
+        }
+        pipelineId = selectedPl.id;
+        expectedPipelineVersion = selectedPl.version || 1;
+        isReadOnlyRun = Boolean(getPipelineCaps(selectedPl).readOnly);
+      } else {
+        pipelineId = modeToPipeline[d.collabMode] || 'dev-audit-loop';
+      }
+
+      if (isReadOnlyRun && d.workspaceMode === 'auto' && !d.workspacePath) {
         showToast('只读代码审查需要先选择一个已有项目目录', 'error');
         void openFolderPickerModal('select', '');
         return;
@@ -4906,9 +5426,45 @@
       const btn = document.getElementById('startTaskBtn');
       if (btn) btn.disabled = true;
       try {
-        const res = await api('/api/runs', {
-          method: 'POST',
-          body: JSON.stringify({
+        let payload;
+        if (isCustom) {
+          const ovr = d.customOverrides || {};
+          payload = {
+            pipelineId,
+            expectedPipelineVersion,
+            collabMode: 'custom_workflow',
+            input: prompt,
+            projectId: matchedProj?.id || undefined,
+            attachProjectContext: Boolean(state.attachProjectContext),
+            workspaceDir: d.workspaceMode === 'auto' ? undefined : d.workspacePath || undefined,
+            autoCreateWorkspace: d.workspaceMode === 'auto',
+            workspaceFiles: d.contextFiles.length > 0 ? d.contextFiles : undefined,
+            reviewScope: isReadOnlyRun ? d.reviewScope : undefined,
+            reviewTargetFiles: isReadOnlyRun && d.reviewScope === 'files' ? reviewFiles : undefined,
+            includeGitDiff: d.includeGitDiff,
+            testCommand:
+              typeof ovr.testCommand === 'string' && ovr.testCommand.trim()
+                ? ovr.testCommand.trim()
+                : undefined,
+            maxRoundsOverride:
+              typeof ovr.maxRounds === 'number' && ovr.maxRounds > 0 ? ovr.maxRounds : undefined,
+            timeoutSec:
+              typeof ovr.timeoutMin === 'number' && ovr.timeoutMin > 0
+                ? Math.max(60, ovr.timeoutMin * 60)
+                : undefined,
+            stepOverrides:
+              ovr.stepOverrides && Object.keys(ovr.stepOverrides).length > 0
+                ? ovr.stepOverrides
+                : undefined,
+            finalFixByAuditor:
+              typeof ovr.finalFixByAuditor === 'boolean' ? ovr.finalFixByAuditor : undefined,
+            maxFinalFixRoundsOverride:
+              typeof ovr.finalFixMaxRounds === 'number' && ovr.finalFixMaxRounds > 0
+                ? ovr.finalFixMaxRounds
+                : undefined,
+          };
+        } else {
+          payload = {
             pipelineId,
             collabMode: d.collabMode,
             input: prompt,
@@ -4918,7 +5474,8 @@
             autoCreateWorkspace: d.workspaceMode === 'auto',
             workspaceFiles: d.contextFiles.length > 0 ? d.contextFiles : undefined,
             reviewScope: d.collabMode === 'code_review' ? d.reviewScope : undefined,
-            reviewTargetFiles: d.collabMode === 'code_review' && d.reviewScope === 'files' ? reviewFiles : undefined,
+            reviewTargetFiles:
+              d.collabMode === 'code_review' && d.reviewScope === 'files' ? reviewFiles : undefined,
             includeGitDiff: d.includeGitDiff,
             testCommand: d.testCommand.trim() || undefined,
             maxRoundsOverride: d.collabMode === 'code_review' ? 1 : d.maxRounds,
@@ -4934,30 +5491,43 @@
               d.collabMode === 'auto_dev_audit' && d.finalFixByAuditor && d.finalReviewerId
                 ? d.finalReviewerId
                 : undefined,
-          }),
+          };
+        }
+
+        const res = await api('/api/runs', {
+          method: 'POST',
+          body: JSON.stringify(payload),
         });
 
-        // Save user's last preferences cleanly
+        // Save user's last preferences cleanly (never leak custom template settings into built-in globals)
         const recentDirs = [...(state.settings.recentWorkspaceDirs || [])];
         if (d.workspaceMode === 'selected' && d.workspacePath) {
           const cleanIdx = recentDirs.findIndex((x) => x.toLowerCase() === d.workspacePath.toLowerCase());
           if (cleanIdx >= 0) recentDirs.splice(cleanIdx, 1);
           recentDirs.unshift(d.workspacePath);
         }
+        const settingsPatch = isCustom
+          ? {
+              lastCollabMode: d.collabMode,
+              recentWorkspaceDirs: recentDirs.slice(0, 12),
+            }
+          : {
+              lastCollabMode: d.collabMode,
+              lastRoleAssignments: d.roles,
+              defaultMaxRounds: Number(d.maxRounds) || 3,
+              autoFinalFixByAuditor: Boolean(d.finalFixByAuditor),
+              defaultMaxFinalFixRounds: Number(d.finalFixMaxRounds) || 2,
+              defaultFinalReviewerId: d.finalReviewerId || '',
+              recentWorkspaceDirs: recentDirs.slice(0, 12),
+            };
         void api('/api/settings', {
           method: 'PUT',
-          body: JSON.stringify({
-            lastCollabMode: d.collabMode,
-            lastRoleAssignments: d.roles,
-            defaultMaxRounds: Number(d.maxRounds) || 3,
-            autoFinalFixByAuditor: Boolean(d.finalFixByAuditor),
-            defaultMaxFinalFixRounds: Number(d.finalFixMaxRounds) || 2,
-            defaultFinalReviewerId: d.finalReviewerId || '',
-            recentWorkspaceDirs: recentDirs.slice(0, 12),
-          }),
+          body: JSON.stringify(settingsPatch),
         }).catch(() => {});
 
         state.draft.prompt = '';
+        state.draft.customOverrides = {};
+        state.draft.showCustomOverrides = false;
         writeStorage(LS.draftPrompt, '');
         await refreshStateSilent();
         showToast('任务已启动，正在进入实时协作视图', 'success');
@@ -5372,7 +5942,9 @@
           showToast('已将补充要求注入当前任务上下文', 'success');
           await refreshStateSilent();
         } else if (run.status === 'review_failed') {
-          const wantAuditorFix = /审计.*(改|修|来|处理|收尾)|亲自|由.*(codex|astra|审计)/i.test(text);
+          const wantAuditorFix =
+            getRunCapsClient(run).supportsAutoFinalFix &&
+            /审计.*(改|修|来|处理|收尾)|亲自|由.*(codex|astra|审计)/i.test(text);
           await api(`/api/runs/${encodeURIComponent(runId)}/takeover`, {
             method: 'POST',
             body: JSON.stringify({
@@ -5391,17 +5963,21 @@
           await refreshStateSilent();
         } else {
           // Completed/failed: start a follow-up modification run keeping workspace
+          const followCaps = getRunCapsClient(run);
           const res = await api('/api/runs', {
             method: 'POST',
             body: JSON.stringify({
-              pipelineId: run.pipelineId === 'code-review-only' ? 'dev-audit-loop' : run.pipelineId,
+              pipelineId: followCaps.readOnly ? 'dev-audit-loop' : run.pipelineId,
               input: `${text}\n\n（延续自历史任务：${run.title || run.id}）`,
               projectId: run.projectId,
               workspaceDir: run.workspaceDir,
               testCommand: run.testCommand,
               roleAssignments: run.roleAssignments,
               sourceRunId: run.id,
-              finalFixByAuditor: Boolean(state.draft.finalFixByAuditor),
+              finalFixByAuditor:
+                run.collabMode === 'custom_workflow'
+                  ? undefined
+                  : Boolean(state.draft.finalFixByAuditor),
             }),
           });
           state.draft.chatInput = '';
@@ -6577,14 +7153,559 @@
     },
 
     usePipelineInHome(pipelineId) {
+      const pl = state.pipelines.find((p) => p.id === pipelineId);
       const map = {
         'dev-audit-loop': 'auto_dev_audit',
         'code-review-only': 'code_review',
         'two-ai-dialogue': 'roundtable',
         'direct-relay': 'single_ai',
       };
-      state.draft.collabMode = map[pipelineId] || 'auto_dev_audit';
+      if (pl && !pl.isBuiltin) {
+        state.draft.collabMode = 'custom_workflow';
+        state.draft.selectedPipelineId = pl.id;
+        state.draft.selectedPipelineVersion = pl.version || 1;
+        state.draft.customOverrides = {};
+        state.draft.showCustomOverrides = false;
+        writeStorage(LS.lastCollabMode, 'custom_workflow');
+        writeStorage(LS.selectedPipelineId, pl.id);
+        writeStorage(LS.selectedPipelineVersion, pl.version || 1);
+      } else {
+        const mapped = map[pipelineId] || 'auto_dev_audit';
+        state.draft.collabMode = mapped;
+        state.draft.selectedPipelineId = '';
+        state.draft.selectedPipelineVersion = null;
+        state.draft.customOverrides = {};
+        state.draft.showCustomOverrides = false;
+        writeStorage(LS.lastCollabMode, mapped);
+        writeStorage(LS.selectedPipelineId, '');
+        writeStorage(LS.selectedPipelineVersion, '');
+      }
       navigate('home');
+    },
+
+    async clonePipeline(sourceId) {
+      try {
+        const res = await api(`/api/pipelines/${encodeURIComponent(sourceId)}/clone`, {
+          method: 'POST',
+          body: '{}',
+        });
+        await refreshStateSilent();
+        showToast(`已复制为自定义工作流「${res.pipeline.name}」`, 'success');
+        this.openPipelineEditorModal(res.pipeline.id);
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+    },
+
+    deleteCustomPipeline(pipelineId) {
+      const pl = state.pipelines.find((p) => p.id === pipelineId);
+      if (!pl || pl.isBuiltin) {
+        showToast('内置受保护模板不允许删除', 'error');
+        return;
+      }
+      openModal(
+        '删除自定义工作流',
+        `<p>确定要永久删除工作流「<strong>${escapeHtml(pl.name)}</strong>」（v${pl.version || 1}）吗？</p>
+         <p class="muted" style="font-size:13px;">已启动或历史任务的冻结快照不会受影响，仍可继续查看与导出；但无法再用此模板发起新任务。</p>`,
+        `
+          <button class="btn btn-secondary btn-sm" onclick="window.appUI.closeModal()">取消</button>
+          <button class="btn btn-danger btn-sm" onclick="window.appUI.confirmDeletePipeline(${jsArg(pipelineId)})">确认删除</button>
+        `
+      );
+    },
+
+    async confirmDeletePipeline(pipelineId) {
+      try {
+        await api(`/api/pipelines/${encodeURIComponent(pipelineId)}`, { method: 'DELETE' });
+        if (state.draft.selectedPipelineId === pipelineId) {
+          state.draft.selectedPipelineId = '';
+          state.draft.selectedPipelineVersion = null;
+          writeStorage(LS.selectedPipelineId, '');
+          writeStorage(LS.selectedPipelineVersion, '');
+        }
+        closeModal();
+        await refreshStateSilent();
+        showToast('已删除自定义工作流', 'success');
+        renderCurrentPage();
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+    },
+
+    openPipelineEditorModal(pipelineId = null) {
+      const existing = pipelineId ? state.pipelines.find((p) => p.id === pipelineId) : null;
+      if (existing && existing.isBuiltin) {
+        void this.clonePipeline(existing.id);
+        return;
+      }
+      const firstAgentId = state.agents[0]?.id || 'deepseek-fish';
+      const secondAgentId = state.agents[1]?.id || firstAgentId;
+      state.pipelineEditor = existing
+        ? {
+            isEdit: true,
+            id: existing.id,
+            expectedRevision: existing.revision || 1,
+            name: existing.name || '',
+            description: existing.description || '',
+            purpose: existing.purpose || 'custom',
+            requiresDeliverableFiles: Boolean(existing.requiresDeliverableFiles),
+            readOnly: Boolean(existing.readOnly),
+            defaultMaxRounds: existing.defaultMaxRounds || 3,
+            defaultAutoFinalFix: Boolean(existing.defaultAutoFinalFix),
+            defaultMaxFinalFixRounds: existing.defaultMaxFinalFixRounds ?? 2,
+            defaultTimeoutSec: existing.defaultTimeoutSec || 900,
+            defaultTestCommand: existing.defaultTestCommand || '',
+            steps: (existing.steps || []).map((s) => ({ ...s })),
+            error: '',
+            saving: false,
+          }
+        : {
+            isEdit: false,
+            id: `custom-wf-${Date.now().toString(36)}`,
+            expectedRevision: null,
+            name: '我的自定义工作流',
+            description: '自定义多 AI 协作流程',
+            purpose: 'code_dev',
+            requiresDeliverableFiles: true,
+            readOnly: false,
+            defaultMaxRounds: 3,
+            defaultAutoFinalFix: true,
+            defaultMaxFinalFixRounds: 2,
+            defaultTimeoutSec: 900,
+            defaultTestCommand: '',
+            steps: [
+              {
+                id: 'step-1',
+                name: 'AI 执行',
+                agentId: firstAgentId,
+                stepType: 'work',
+                promptTemplate: '【任务需求（第 {{round}}/{{max_rounds}} 轮）】\n{{input}}\n\n{{#if last_audit}}## 返工意见\n{{last_audit}}\n{{/if}}',
+              },
+              {
+                id: 'step-2',
+                name: '代码审计',
+                agentId: secondAgentId,
+                stepType: 'audit',
+                loopTargetStepId: 'step-1',
+                maxRounds: 3,
+                auditFormatRetryLimit: 2,
+                promptTemplate: '【审计任务（第 {{round}}/{{max_rounds}} 轮）】\n需求：{{input}}\n方案/改动说明：\n{{prev_output}}\n\n{{#if test_results}}## 测试结果\n{{test_results}}\n{{/if}}\n第一行必须输出 [VERDICT: APPROVE] 或 [VERDICT: REJECT]。',
+              },
+            ],
+            error: '',
+            saving: false,
+          };
+      this.renderPipelineEditorModal();
+    },
+
+    setPipelineEditorField(key, val, rerender = false) {
+      const ed = state.pipelineEditor;
+      if (!ed) return;
+      ed[key] = val;
+      if (key === 'purpose') {
+        if (val === 'code_review') {
+          ed.readOnly = true;
+          ed.requiresDeliverableFiles = false;
+          ed.defaultAutoFinalFix = false;
+          ed.defaultTestCommand = '';
+          ed.defaultMaxRounds = 1;
+        } else if (val === 'roundtable') {
+          ed.readOnly = false;
+          ed.requiresDeliverableFiles = false;
+          ed.defaultAutoFinalFix = false;
+          ed.defaultTestCommand = '';
+        } else if (val === 'single_ai') {
+          ed.readOnly = false;
+          ed.requiresDeliverableFiles = false;
+          ed.defaultAutoFinalFix = false;
+          ed.defaultMaxRounds = 1;
+        } else if (val === 'code_dev') {
+          ed.readOnly = false;
+          ed.requiresDeliverableFiles = true;
+        }
+        rerender = true;
+      }
+      if (key === 'readOnly' && val) {
+        ed.requiresDeliverableFiles = false;
+        ed.defaultAutoFinalFix = false;
+        ed.defaultTestCommand = '';
+        rerender = true;
+      }
+      if (rerender) this.renderPipelineEditorModal();
+    },
+
+    setPipelineStepField(idx, key, val, rerender = false) {
+      const ed = state.pipelineEditor;
+      if (!ed || !ed.steps[idx]) return;
+      ed.steps[idx][key] = val;
+      if (key === 'stepType' && val === 'audit') {
+        if (!ed.steps[idx].maxRounds) ed.steps[idx].maxRounds = ed.defaultMaxRounds || 3;
+        if (ed.steps[idx].auditFormatRetryLimit === undefined) ed.steps[idx].auditFormatRetryLimit = 2;
+      }
+      if (rerender) this.renderPipelineEditorModal();
+    },
+
+    addPipelineEditorStep() {
+      const ed = state.pipelineEditor;
+      if (!ed) return;
+      const nextNum = ed.steps.length + 1;
+      let sid = `step-${nextNum}`;
+      while (ed.steps.some((s) => s.id === sid)) {
+        sid = `step-${nextNum}-${Math.random().toString(36).slice(2, 5)}`;
+      }
+      ed.steps.push({
+        id: sid,
+        name: `步骤 ${nextNum}`,
+        agentId: state.agents[0]?.id || 'deepseek-fish',
+        stepType: 'work',
+        promptTemplate: '【任务】\n{{input}}\n\n【上一步输出】\n{{prev_output}}',
+      });
+      this.renderPipelineEditorModal();
+    },
+
+    movePipelineEditorStep(idx, dir) {
+      const ed = state.pipelineEditor;
+      if (!ed) return;
+      const target = idx + dir;
+      if (target < 0 || target >= ed.steps.length) return;
+      const [item] = ed.steps.splice(idx, 1);
+      ed.steps.splice(target, 0, item);
+      this.renderPipelineEditorModal();
+    },
+
+    removePipelineEditorStep(idx) {
+      const ed = state.pipelineEditor;
+      if (!ed || ed.steps.length <= 1) {
+        showToast('工作流至少需要保留 1 个步骤', 'info');
+        return;
+      }
+      const removedId = ed.steps[idx].id;
+      ed.steps.splice(idx, 1);
+      for (const s of ed.steps) {
+        if (s.loopTargetStepId === removedId) s.loopTargetStepId = '';
+      }
+      this.renderPipelineEditorModal();
+    },
+
+    insertPromptVariable(idx, token) {
+      const ed = state.pipelineEditor;
+      if (!ed || !ed.steps[idx]) return;
+      const ta = document.getElementById(`wfStepPrompt_${idx}`);
+      if (!ta) {
+        ed.steps[idx].promptTemplate = `${ed.steps[idx].promptTemplate || ''}${token}`;
+        return;
+      }
+      const start = ta.selectionStart ?? ta.value.length;
+      const end = ta.selectionEnd ?? ta.value.length;
+      const next = `${ta.value.slice(0, start)}${token}${ta.value.slice(end)}`;
+      ta.value = next;
+      ed.steps[idx].promptTemplate = next;
+      ta.focus();
+      ta.setSelectionRange(start + token.length, start + token.length);
+    },
+
+    async previewPipelineStepPrompt(idx) {
+      const ed = state.pipelineEditor;
+      if (!ed || !ed.steps[idx]) return;
+      const box = document.getElementById(`wfPreviewArea_${idx}`);
+      if (!box) return;
+      box.innerHTML = '<span class="muted">正在生成预览...</span>';
+      box.classList.remove('hidden');
+      try {
+        const validStepIds = ed.steps.map((s) => (s.id || '').trim()).filter(Boolean);
+        const res = await api('/api/pipelines/preview-prompt', {
+          method: 'POST',
+          body: JSON.stringify({
+            promptTemplate: ed.steps[idx].promptTemplate || '',
+            validStepIds,
+          }),
+        });
+        const warnHtml = [
+          ...(res.unknownVariables?.length
+            ? [`<div class="badge badge-error" style="margin-bottom:6px;">未知变量：${res.unknownVariables.map((v) => escapeHtml(`{{${v}}}`)).join('、')}</div>`]
+            : []),
+          ...(res.warnings || []).map(
+            (w) => `<div class="badge badge-warning" style="margin-bottom:6px;">${escapeHtml(w)}</div>`
+          ),
+        ].join('');
+        box.innerHTML = `
+          ${warnHtml}
+          <div style="font-size:11.5px;color:var(--text-muted);margin-bottom:4px;"><strong>提示词渲染预览（使用示例变量）：</strong></div>
+          <div class="wf-prompt-preview-box">${escapeHtml(res.rendered || '（空输出）')}</div>
+        `;
+      } catch (err) {
+        box.innerHTML = `<span style="color:var(--error);">${escapeHtml(err.message)}</span>`;
+      }
+    },
+
+    renderPipelineEditorModal() {
+      const ed = state.pipelineEditor;
+      if (!ed) return;
+      const isReadOnly = ed.purpose === 'code_review' || ed.readOnly;
+      const isRoundtable = ed.purpose === 'roundtable';
+      const isSingle = ed.purpose === 'single_ai';
+      const varTokens = [
+        '{{input}}',
+        '{{prev_output}}',
+        '{{last_audit}}',
+        '{{changed_files}}',
+        '{{git_diff}}',
+        '{{test_results}}',
+        '{{context}}',
+        '{{round}}',
+        '{{max_rounds}}',
+      ];
+
+      const bodyHtml = `
+        <div style="display:flex;flex-direction:column;gap:12px;">
+          <div id="wfEditorError" class="${ed.error ? '' : 'hidden'}" style="padding:8px 10px;border-radius:var(--radius-md);background:var(--error-soft);border:1px solid rgba(239,68,68,0.45);color:var(--error);font-size:12.5px;">
+            ${escapeHtml(ed.error || '')}
+          </div>
+
+          <div class="advanced-grid">
+            <div class="field-group">
+              <label class="field-label">工作流名称 *</label>
+              <input id="wfNameInput" type="text" class="input input-sm" value="${escapeHtml(ed.name)}" oninput="window.appUI.setPipelineEditorField('name', this.value)" />
+            </div>
+            <div class="field-group">
+              <label class="field-label">工作流用途 *</label>
+              <select id="wfPurposeSelect" class="select select-sm" onchange="window.appUI.setPipelineEditorField('purpose', this.value, true)">
+                <option value="code_dev" ${ed.purpose === 'code_dev' ? 'selected' : ''}>代码开发与审计（支持返工、测试与可选收尾）</option>
+                <option value="roundtable" ${ed.purpose === 'roundtable' ? 'selected' : ''}>多 AI 圆桌讨论（不要求代码文件，禁止写代码收尾）</option>
+                <option value="code_review" ${ed.purpose === 'code_review' ? 'selected' : ''}>严格只读审查（禁止修改文件与执行测试）</option>
+                <option value="single_ai" ${ed.purpose === 'single_ai' ? 'selected' : ''}>单 AI 执行</option>
+                <option value="custom" ${ed.purpose === 'custom' ? 'selected' : ''}>自定义多步编排</option>
+              </select>
+            </div>
+            <div class="field-group" style="grid-column:1 / -1;">
+              <label class="field-label">工作流说明</label>
+              <input type="text" class="input input-sm" value="${escapeHtml(ed.description)}" oninput="window.appUI.setPipelineEditorField('description', this.value)" />
+            </div>
+            <div class="field-group">
+              <label class="field-label">默认最大轮次（1–10）</label>
+              <input id="wfMaxRoundsInput" type="number" class="input input-sm" min="1" max="10" ${isReadOnly || isSingle ? 'disabled' : ''} value="${ed.defaultMaxRounds}" oninput="window.appUI.setPipelineEditorField('defaultMaxRounds', Number(this.value) || 3)" />
+            </div>
+            <div class="field-group">
+              <label class="field-label">默认单步超时（秒，10–3600）</label>
+              <input type="number" class="input input-sm" min="10" max="3600" value="${ed.defaultTimeoutSec}" oninput="window.appUI.setPipelineEditorField('defaultTimeoutSec', Number(this.value) || 900)" />
+            </div>
+            <div class="field-group" style="grid-column:1 / -1;">
+              <label class="field-label">默认自动化测试命令（可选${isReadOnly || isRoundtable ? ' · 当前用途已禁用' : ''}）</label>
+              <input type="text" class="input input-sm mono" ${isReadOnly || isRoundtable ? 'disabled' : ''} value="${escapeHtml(ed.defaultTestCommand)}" placeholder="例如：node --test" oninput="window.appUI.setPipelineEditorField('defaultTestCommand', this.value)" />
+            </div>
+            <div style="grid-column:1 / -1;display:flex;flex-wrap:wrap;gap:14px;font-size:12.5px;">
+              <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;">
+                <input type="checkbox" ${ed.readOnly ? 'checked' : ''} ${ed.purpose === 'code_review' ? 'disabled' : ''} onchange="window.appUI.setPipelineEditorField('readOnly', this.checked, true)" />
+                <span>全程只读保护</span>
+              </label>
+              <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;">
+                <input type="checkbox" ${ed.requiresDeliverableFiles ? 'checked' : ''} ${isReadOnly || isRoundtable ? 'disabled' : ''} onchange="window.appUI.setPipelineEditorField('requiresDeliverableFiles', this.checked)" />
+                <span>要求产出代码文件变更才放行</span>
+              </label>
+              <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;">
+                <input id="wfAutoFinalFixCheck" type="checkbox" ${ed.defaultAutoFinalFix ? 'checked' : ''} ${isReadOnly || isRoundtable || isSingle ? 'disabled' : ''} onchange="window.appUI.setPipelineEditorField('defaultAutoFinalFix', this.checked, true)" />
+                <span>开启审计官自动接管收尾</span>
+              </label>
+              ${
+                ed.defaultAutoFinalFix && !isReadOnly && !isRoundtable && !isSingle
+                  ? `<label style="display:inline-flex;align-items:center;gap:6px;">
+                      <span>收尾上限（1–5）：</span>
+                      <input type="number" class="input input-sm" style="width:64px;" min="1" max="5" value="${ed.defaultMaxFinalFixRounds}" oninput="window.appUI.setPipelineEditorField('defaultMaxFinalFixRounds', Math.min(5, Math.max(1, Number(this.value) || 2)))" />
+                    </label>`
+                  : ''
+              }
+            </div>
+          </div>
+
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+            <strong style="font-size:13.5px;">执行步骤编排（${ed.steps.length} 步）</strong>
+            <button type="button" class="btn btn-secondary btn-xs" onclick="window.appUI.addPipelineEditorStep()">+ 添加步骤</button>
+          </div>
+
+          <div style="display:flex;flex-direction:column;gap:10px;">
+            ${ed.steps
+              .map((st, idx) => {
+                const prevStepOpts = ed.steps
+                  .slice(0, idx + 1)
+                  .map(
+                    (ps) =>
+                      `<option value="${escapeHtml(ps.id)}" ${st.loopTargetStepId === ps.id ? 'selected' : ''}>退回：${escapeHtml(ps.name || ps.id)} (${escapeHtml(ps.id)})</option>`
+                  )
+                  .join('');
+                return `
+                  <div class="wf-step-editor-card">
+                    <div class="wf-step-editor-head">
+                      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;flex:1;">
+                        <span class="badge badge-primary">#${idx + 1}</span>
+                        <input type="text" class="input input-sm mono" style="width:120px;" value="${escapeHtml(st.id)}" title="步骤 ID" oninput="window.appUI.setPipelineStepField(${idx}, 'id', this.value)" />
+                        <input id="wfStepName_${idx}" type="text" class="input input-sm" style="flex:1;min-width:140px;" value="${escapeHtml(st.name)}" placeholder="步骤名称" oninput="window.appUI.setPipelineStepField(${idx}, 'name', this.value)" />
+                        <select class="select select-sm" style="width:120px;" onchange="window.appUI.setPipelineStepField(${idx}, 'stepType', this.value, true)">
+                          <option value="work" ${st.stepType === 'work' ? 'selected' : ''}>AI 执行</option>
+                          <option value="audit" ${st.stepType === 'audit' ? 'selected' : ''}>代码审计</option>
+                          <option value="notify" ${st.stepType === 'notify' ? 'selected' : ''}>汇总通知</option>
+                        </select>
+                      </div>
+                      <div style="display:flex;gap:4px;">
+                        <button type="button" class="btn btn-ghost btn-xs" ${idx === 0 ? 'disabled' : ''} onclick="window.appUI.movePipelineEditorStep(${idx}, -1)" title="上移">↑</button>
+                        <button type="button" class="btn btn-ghost btn-xs" ${idx === ed.steps.length - 1 ? 'disabled' : ''} onclick="window.appUI.movePipelineEditorStep(${idx}, 1)" title="下移">↓</button>
+                        <button type="button" class="btn btn-ghost btn-xs" style="color:var(--error);" onclick="window.appUI.removePipelineEditorStep(${idx})">移除</button>
+                      </div>
+                    </div>
+
+                    <div class="advanced-grid">
+                      <div class="field-group">
+                        <label class="field-label">指派 AI 成员</label>
+                        <select id="wfStepAgent_${idx}" class="select select-sm" onchange="window.appUI.setPipelineStepField(${idx}, 'agentId', this.value)">
+                          ${state.agents
+                            .map((a) => {
+                              const ro = getAgentReadOnlyInfo(a.id);
+                              const warn = isReadOnly && !ro.canEnforce ? '（不支持只读）' : '';
+                              return `<option value="${escapeHtml(a.id)}" ${st.agentId === a.id ? 'selected' : ''}>${escapeHtml(a.name)}${warn}</option>`;
+                            })
+                            .join('')}
+                        </select>
+                      </div>
+                      <div class="field-group">
+                        <label class="field-label">节点模型覆盖（留空=成员默认）</label>
+                        <input id="wfStepModel_${idx}" type="text" class="input input-sm mono" value="${escapeHtml(st.modelOverride || '')}" placeholder="例如：gpt-6.2-sol 或 deepseek-v4-pro" oninput="window.appUI.setPipelineStepField(${idx}, 'modelOverride', this.value)" />
+                      </div>
+                      <div class="field-group">
+                        <label class="field-label">推理等级覆盖（可选）</label>
+                        <select class="select select-sm" onchange="window.appUI.setPipelineStepField(${idx}, 'reasoningEffortOverride', this.value)">
+                          <option value="" ${!st.reasoningEffortOverride ? 'selected' : ''}>沿用成员默认</option>
+                          ${['low', 'medium', 'high', 'xhigh', 'max']
+                            .map((lvl) => `<option value="${lvl}" ${st.reasoningEffortOverride === lvl ? 'selected' : ''}>${lvl}</option>`)
+                            .join('')}
+                        </select>
+                      </div>
+                      <div class="field-group">
+                        <label class="field-label">单步超时（秒，留空=工作流默认）</label>
+                        <input type="number" class="input input-sm" min="10" max="3600" value="${st.timeoutSec ?? ''}" placeholder="留空按工作流" oninput="window.appUI.setPipelineStepField(${idx}, 'timeoutSec', this.value ? Number(this.value) : undefined)" />
+                      </div>
+                      ${
+                        st.stepType === 'audit'
+                          ? `
+                        <div class="field-group">
+                          <label class="field-label">未通过返工目标</label>
+                          <select class="select select-sm" onchange="window.appUI.setPipelineStepField(${idx}, 'loopTargetStepId', this.value)">
+                            <option value="" ${!st.loopTargetStepId ? 'selected' : ''}>不返工循环（单轮审计）</option>
+                            ${prevStepOpts}
+                          </select>
+                        </div>
+                        <div class="field-group">
+                          <label class="field-label">循环轮次上限（1–10）</label>
+                          <input type="number" class="input input-sm" min="1" max="10" value="${st.maxRounds ?? ed.defaultMaxRounds ?? 3}" oninput="window.appUI.setPipelineStepField(${idx}, 'maxRounds', Number(this.value) || 3)" />
+                        </div>
+                      `
+                          : ''
+                      }
+                    </div>
+
+                    <div class="field-group">
+                      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+                        <label class="field-label">提示词模板（双花括号变量语法）</label>
+                        <button type="button" class="btn btn-secondary btn-xs" id="wfPreviewBtn_${idx}" onclick="window.appUI.previewPipelineStepPrompt(${idx})">${icon('eye', 'svg-icon-sm')}<span>预览提示词</span></button>
+                      </div>
+                      <div class="wf-var-chips">
+                        <span class="subtle" style="font-size:11px;">点击插入变量：</span>
+                        ${varTokens
+                          .map(
+                            (tok) =>
+                              `<button type="button" class="wf-var-chip" onclick="window.appUI.insertPromptVariable(${idx}, ${jsArg(tok)})">${escapeHtml(tok)}</button>`
+                          )
+                          .join('')}
+                      </div>
+                      <textarea id="wfStepPrompt_${idx}" class="input" rows="4" oninput="window.appUI.setPipelineStepField(${idx}, 'promptTemplate', this.value)">${escapeHtml(st.promptTemplate || '')}</textarea>
+                      <div id="wfPreviewArea_${idx}" class="hidden"></div>
+                    </div>
+                  </div>
+                `;
+              })
+              .join('')}
+          </div>
+        </div>
+      `;
+
+      openModal(
+        ed.isEdit ? `编辑自定义工作流：${ed.name}` : '新建自定义工作流',
+        bodyHtml,
+        `
+          <button type="button" class="btn btn-secondary btn-sm" onclick="window.appUI.closeModal()">取消</button>
+          <button type="button" id="wfSaveBtn" class="btn btn-primary btn-sm" onclick="window.appUI.savePipelineEditor()">保存工作流</button>
+        `
+      );
+    },
+
+    async savePipelineEditor() {
+      const ed = state.pipelineEditor;
+      if (!ed || ed.saving) return;
+      const errBox = document.getElementById('wfEditorError');
+      const saveBtn = document.getElementById('wfSaveBtn');
+      const showEditorErr = (msg) => {
+        ed.error = msg;
+        if (errBox) {
+          errBox.textContent = msg;
+          errBox.classList.remove('hidden');
+          errBox.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+        }
+        showToast(msg, 'error');
+      };
+
+      const payload = {
+        id: ed.id,
+        name: (ed.name || '').trim(),
+        description: (ed.description || '').trim(),
+        purpose: ed.purpose,
+        requiresDeliverableFiles: Boolean(ed.requiresDeliverableFiles),
+        readOnly: Boolean(ed.readOnly),
+        defaultMaxRounds: Number(ed.defaultMaxRounds) || 3,
+        defaultAutoFinalFix: Boolean(ed.defaultAutoFinalFix),
+        defaultMaxFinalFixRounds: ed.defaultAutoFinalFix
+          ? Math.min(5, Math.max(1, Number(ed.defaultMaxFinalFixRounds) || 2))
+          : 0,
+        defaultTimeoutSec: Number(ed.defaultTimeoutSec) || 900,
+        defaultTestCommand: (ed.defaultTestCommand || '').trim() || undefined,
+        expectedRevision: ed.isEdit ? ed.expectedRevision : undefined,
+        steps: ed.steps.map((s) => ({
+          ...s,
+          id: (s.id || '').trim(),
+          name: (s.name || '').trim(),
+          modelOverride: (s.modelOverride || '').trim() || undefined,
+          reasoningEffortOverride: (s.reasoningEffortOverride || '').trim() || undefined,
+          loopTargetStepId: (s.loopTargetStepId || '').trim() || undefined,
+          maxRounds: s.stepType === 'audit' && s.loopTargetStepId ? Number(s.maxRounds) || ed.defaultMaxRounds || 3 : undefined,
+          timeoutSec: s.timeoutSec ? Number(s.timeoutSec) : undefined,
+        })),
+      };
+
+      ed.saving = true;
+      if (saveBtn) saveBtn.disabled = true;
+      try {
+        const res = ed.isEdit
+          ? await api(`/api/pipelines/${encodeURIComponent(ed.id)}`, {
+              method: 'PUT',
+              body: JSON.stringify(payload),
+            })
+          : await api('/api/pipelines', {
+              method: 'POST',
+              body: JSON.stringify(payload),
+            });
+        const saved = res.pipeline;
+        if (state.draft.selectedPipelineId === saved.id) {
+          state.draft.selectedPipelineVersion = saved.version || 1;
+          writeStorage(LS.selectedPipelineVersion, saved.version || 1);
+        }
+        state.pipelineEditor = null;
+        closeModal();
+        await refreshStateSilent();
+        showToast(`已保存工作流「${saved.name}」（v${saved.version || 1}）`, 'success');
+        renderCurrentPage();
+      } catch (err) {
+        showEditorErr(err.message);
+      } finally {
+        ed.saving = false;
+        if (saveBtn) saveBtn.disabled = false;
+      }
     },
 
     setHistoryFilter(f) {

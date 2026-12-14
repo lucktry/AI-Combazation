@@ -13,6 +13,16 @@ import {
 import type { Hub } from './hub';
 import { buildProjectContextPrompt } from './store';
 import { redactSecrets } from './model-discovery/types';
+import {
+  buildPipelineRunSnapshot,
+  createNodeExecutionId,
+  getRunCapabilities,
+  getSnapshotAsPipeline,
+  isBuiltinPipeline,
+  mapPurposeToCollabMode,
+  renderTemplateString,
+  validatePipelineDefinition,
+} from './pipeline-engine';
 import type {
   AgentConfig,
   AuditVerdict,
@@ -22,11 +32,13 @@ import type {
   FileChangeSummary,
   FinalizationRoundRecord,
   MessageRecord,
+  NodeExecutionRecord,
   PipelineConfig,
   PipelineStep,
   ReviewScope,
   RoundSnapshot,
   RunRecord,
+  StepRunOverride,
 } from './types';
 import {
   captureWorkspaceSnapshot,
@@ -35,15 +47,17 @@ import {
 } from './workspace-snapshot';
 
 export class ValidationError extends Error {
-  readonly statusCode = 400;
-  constructor(message: string) {
+  readonly statusCode: number;
+  constructor(message: string, statusCode = 400) {
     super(message);
     this.name = 'ValidationError';
+    this.statusCode = statusCode;
   }
 }
 
 export interface StartPipelineParams {
   pipelineId: string;
+  expectedPipelineVersion?: number;
   input: string;
   initiatorAgentId?: string;
   projectId?: string;
@@ -59,6 +73,7 @@ export interface StartPipelineParams {
   reviewScope?: ReviewScope;
   reviewTargetFiles?: string[];
   roleAssignments?: Record<string, string>;
+  stepOverrides?: Record<string, StepRunOverride>;
   customTitle?: string;
   sourceRunId?: string;
   finalFixByAuditor?: boolean;
@@ -488,19 +503,7 @@ async function collectReadOnlyReviewContext(params: {
 }
 
 export function renderTemplate(template: string, vars: Record<string, string>): string {
-  let output = template.replace(
-    /\{\{#if\s+([a-zA-Z0-9_.-]+)\}\}([\s\S]*?)\{\{\/if\}\}/g,
-    (_match, key: string, inner: string) => {
-      const val = vars[key];
-      return val && val.trim().length > 0 ? inner : '';
-    }
-  );
-
-  output = output.replace(/\{\{([a-zA-Z0-9_.-]+)\}\}/g, (_match, key: string) => {
-    return key in vars ? vars[key] : '';
-  });
-
-  return output.replace(/\n{3,}/g, '\n\n').trim();
+  return renderTemplateString(template, vars);
 }
 
 /**
@@ -592,6 +595,20 @@ function mergeLoopAlerts(
   return out;
 }
 
+function mergeNodeExecutions(
+  baseList: RunRecord['nodeExecutions'],
+  incomingList: RunRecord['nodeExecutions']
+): NodeExecutionRecord[] {
+  const byId = new Map<string, NodeExecutionRecord>();
+  for (const item of baseList || []) {
+    if (item?.executionId) byId.set(item.executionId, item);
+  }
+  for (const item of incomingList || []) {
+    if (item?.executionId) byId.set(item.executionId, item);
+  }
+  return Array.from(byId.values());
+}
+
 function mergeCheckpointsById(
   latestCps: RunRecord['checkpoints'],
   runCps: RunRecord['checkpoints']
@@ -649,6 +666,9 @@ function syncAndSaveRun(
     run.checkpoints = mergeCheckpointsById(latest.checkpoints, run.checkpoints);
     run.messages = mergeMessagesById(latest.messages, run.messages);
     run.loopAlerts = mergeLoopAlerts(latest.loopAlerts, run.loopAlerts);
+    run.nodeExecutions = opts?.writeControl
+      ? mergeNodeExecutions(run.nodeExecutions, latest.nodeExecutions)
+      : mergeNodeExecutions(latest.nodeExecutions, run.nodeExecutions);
 
     if (latest.deletedAt) {
       run.deletedAt = latest.deletedAt;
@@ -763,18 +783,29 @@ function buildDeliverySummary(hub: Hub, run: RunRecord): DeliverySummary {
   const lastAudit = auditMessages[auditMessages.length - 1];
 
   const provenanceMap = new Map<string, DeliveryProvenance>();
+  const bindingMap = new Map(
+    (run.pipelineSnapshot?.agentBindings || []).map((b) => [b.agentId, b])
+  );
   for (const msg of run.messages) {
     if (msg.role !== 'assistant' && msg.role !== 'audit') continue;
     const agent = hub.store.getAgent(msg.fromAgentId);
+    const snapBinding = bindingMap.get(msg.fromAgentId);
     const meta = (msg.metadata || {}) as Record<string, unknown>;
     provenanceMap.set(msg.fromAgentId, {
       agentId: msg.fromAgentId,
-      agentName: agent?.name || msg.fromAgentId,
-      adapter: agent?.adapter || 'cli',
-      cliPreset: (meta.cliPreset as DeliveryProvenance['cliPreset']) || agent?.config.cliPreset,
+      agentName: agent?.name || snapBinding?.agentName || msg.fromAgentId,
+      adapter: agent?.adapter || snapBinding?.adapter || 'cli',
+      cliPreset:
+        (meta.cliPreset as DeliveryProvenance['cliPreset']) ||
+        agent?.config.cliPreset ||
+        snapBinding?.cliPreset,
       executablePath: typeof meta.executablePath === 'string' ? meta.executablePath : undefined,
-      model: typeof meta.model === 'string' ? meta.model : undefined,
-      reasoningEffort: typeof meta.reasoningEffort === 'string' ? meta.reasoningEffort : undefined,
+      model:
+        typeof meta.model === 'string' ? meta.model : snapBinding?.effectiveModel,
+      reasoningEffort:
+        typeof meta.reasoningEffort === 'string'
+          ? meta.reasoningEffort
+          : snapBinding?.effectiveReasoningEffort,
       authSource: typeof meta.authSource === 'string' ? meta.authSource : undefined,
       billingSource: typeof meta.billingSource === 'string' ? meta.billingSource : undefined,
       sessionId: typeof meta.sessionId === 'string' ? meta.sessionId : run.sessions[msg.fromAgentId],
@@ -820,7 +851,8 @@ function buildDeliverySummary(hub: Hub, run: RunRecord): DeliverySummary {
     .reverse()
     .find((s) => s.testCommand !== undefined && s.testExitCode !== undefined);
 
-  const isCodeReview = run.collabMode === 'code_review' || run.pipelineId === 'code-review-only';
+  const runCaps = getRunCapabilities(run, hub.store.getPipeline(run.pipelineId));
+  const isCodeReview = runCaps.purpose === 'code_review' || run.collabMode === 'code_review';
   const reviewText = lastWork?.content || lastAudit?.content || run.finalOutput || '';
   const testStatus: DeliverySummary['testStatus'] = latestTestSnap
     ? latestTestSnap.testExitCode === 0
@@ -866,25 +898,51 @@ function buildDeliverySummary(hub: Hub, run: RunRecord): DeliverySummary {
   };
 }
 
+function applyStepAgentOverrides(agent: AgentConfig, step: PipelineStep): AgentConfig {
+  const cloned = structuredClone(agent);
+  if (step.modelOverride?.trim()) {
+    const m = step.modelOverride.trim();
+    cloned.config.model = m;
+    cloned.config.cliModel = m;
+  }
+  if (step.reasoningEffortOverride?.trim()) {
+    const r = step.reasoningEffortOverride.trim();
+    cloned.config.reasoningEffort = r;
+    cloned.config.codexReasoningEffort = r;
+    cloned.config.dshReasoningEffort = r;
+  }
+  if (step.systemPromptOverride?.trim()) {
+    cloned.systemPrompt = step.systemPromptOverride.trim();
+  }
+  return cloned;
+}
+
 function resolveStepAgentId(
   pipeline: PipelineConfig,
   step: PipelineStep,
   params: StartPipelineParams
 ): string {
+  const stepOverrideAgent = params.stepOverrides?.[step.id]?.agentId?.trim();
+  if (stepOverrideAgent) return stepOverrideAgent;
+
   const roles = params.roleAssignments || {};
   if (roles[step.id]?.trim()) return roles[step.id].trim();
-  if (step.id === 'implement' && roles.developer?.trim()) return roles.developer.trim();
-  if (step.id === 'audit' && roles.auditor?.trim()) return roles.auditor.trim();
-  if (step.id === 'readonly-review' && roles.reviewer?.trim()) return roles.reviewer.trim();
-  if (step.id === 'turn-a' && (roles.participant_a?.trim() || roles.developer?.trim())) {
-    return (roles.participant_a || roles.developer).trim();
-  }
-  if (step.id === 'turn-b' && (roles.participant_b?.trim() || roles.auditor?.trim())) {
-    return (roles.participant_b || roles.auditor).trim();
-  }
-  if (step.id === 'relay' && roles.single?.trim()) return roles.single.trim();
-  if (pipeline.steps.length === 1 && params.targetAgentOverride?.trim()) {
-    return params.targetAgentOverride.trim();
+
+  // Legacy positional role aliases ONLY apply to the 4 built-in pipelines, never custom templates
+  if (isBuiltinPipeline(pipeline)) {
+    if (step.id === 'implement' && roles.developer?.trim()) return roles.developer.trim();
+    if (step.id === 'audit' && roles.auditor?.trim()) return roles.auditor.trim();
+    if (step.id === 'readonly-review' && roles.reviewer?.trim()) return roles.reviewer.trim();
+    if (step.id === 'turn-a' && (roles.participant_a?.trim() || roles.developer?.trim())) {
+      return (roles.participant_a || roles.developer).trim();
+    }
+    if (step.id === 'turn-b' && (roles.participant_b?.trim() || roles.auditor?.trim())) {
+      return (roles.participant_b || roles.auditor).trim();
+    }
+    if (step.id === 'relay' && roles.single?.trim()) return roles.single.trim();
+    if (pipeline.steps.length === 1 && params.targetAgentOverride?.trim()) {
+      return params.targetAgentOverride.trim();
+    }
   }
   return step.agentId;
 }
@@ -895,44 +953,75 @@ export function startPipelineRun(
 ): { run: RunRecord; completion: Promise<RunRecord> } {
   const pipeline = hub.store.getPipeline(params.pipelineId);
   if (!pipeline) {
-    throw new Error(`Pipeline "${params.pipelineId}" not found`);
+    throw new ValidationError(
+      `未找到工作流「${params.pipelineId}」，可能已被删除或 ID 无效（系统已禁止自动回退到默认模板）。`,
+      404
+    );
   }
   if (!pipeline.steps || pipeline.steps.length === 0) {
-    throw new Error(`Pipeline "${params.pipelineId}" has no steps`);
+    throw new ValidationError(`工作流「${pipeline.name}」不包含任何执行步骤`, 400);
+  }
+  const pipelineVersion = pipeline.version ?? 1;
+  if (
+    params.expectedPipelineVersion !== undefined &&
+    params.expectedPipelineVersion !== pipelineVersion
+  ) {
+    throw new ValidationError(
+      `工作流「${pipeline.name}」当前版本为 v${pipelineVersion}，与请求期望版本 v${params.expectedPipelineVersion} 不一致，请刷新后重试。`,
+      409
+    );
   }
 
   const settings = hub.store.getSettings();
-  const isCodeReview =
-    pipeline.id === 'code-review-only' || params.collabMode === 'code_review';
+  const allAgents = hub.store.listAgents();
+  const builtin = isBuiltinPipeline(pipeline);
 
-  // Enforce honest read-only capability validation for pure read-only code review
-  if (isCodeReview) {
-    const reviewStep = pipeline.steps[0];
-    const reviewerId = resolveStepAgentId(pipeline, reviewStep, params);
-    const reviewer = hub.store.getAgent(reviewerId);
-    if (!reviewer) {
-      throw new ValidationError(`未找到指定的审查成员 "${reviewerId}"`);
-    }
-    const roCap = evaluateAgentReadOnlyCapability(reviewer);
-    if (!roCap.canEnforceReadOnly) {
-      throw new ValidationError(
-        `成员「${reviewer.name}」当前通道（${roCap.label}）不支持强制只读保护，无法保证只读代码审查期间不修改项目文件。请改选支持只读沙箱的成员（如 Codex）或纯文本通道成员。`
-      );
-    }
+  // Merge explicit per-run step overrides on top of workflow step config (without mutating stored template)
+  const resolvedSteps: PipelineStep[] = pipeline.steps.map((s) => {
+    const ovr = params.stepOverrides?.[s.id];
+    const resolvedAgentId = resolveStepAgentId(pipeline, s, params);
+    return {
+      ...structuredClone(s),
+      agentId: resolvedAgentId,
+      modelOverride: ovr?.modelOverride?.trim() || s.modelOverride,
+      reasoningEffortOverride:
+        ovr?.reasoningEffortOverride?.trim() || s.reasoningEffortOverride,
+      systemPromptOverride: ovr?.systemPromptOverride?.trim() || s.systemPromptOverride,
+      timeoutSec:
+        typeof ovr?.timeoutSec === 'number' && ovr.timeoutSec > 0 ? ovr.timeoutSec : s.timeoutSec,
+      promptTemplate: ovr?.promptTemplate?.trim() ? ovr.promptTemplate : s.promptTemplate,
+    };
+  });
+
+  const effectiveForValidation: PipelineConfig = {
+    ...structuredClone(pipeline),
+    steps: resolvedSteps,
+  };
+  const validation = validatePipelineDefinition(effectiveForValidation, allAgents);
+  if (!validation.valid) {
+    throw new ValidationError(validation.errors[0], 400);
   }
+  const caps = validation.capabilities;
 
+  if (caps.readOnly && params.testCommand?.trim()) {
+    throw new ValidationError(
+      '严格只读工作流禁止配置自动化测试命令（避免执行可能修改工作区的命令）。',
+      400
+    );
+  }
   if (params.maxRoundsOverride !== undefined) {
     validateRoundInt(params.maxRoundsOverride, '最大开发轮次', 1, 10);
   }
+
   const initiatorAgentId = params.initiatorAgentId?.trim() || 'human';
   const runId = `run_${crypto.randomBytes(6).toString('hex')}`;
   let resolvedProject =
     params.projectId?.trim() ? hub.store.getProject(params.projectId.trim()) : undefined;
   let workspaceDir =
     params.workspaceDir?.trim() || resolvedProject?.path?.trim() || settings.defaultWorkspaceDir?.trim() || '';
-  const hasWritableWorkStep = pipeline.steps.some(
-    (s) => s.stepType === 'work' && s.id !== 'readonly-review'
-  );
+  const hasWritableWorkStep =
+    !caps.readOnly &&
+    resolvedSteps.some((s) => s.stepType === 'work' && s.id !== 'readonly-review' && s.readOnly !== true);
   if (!workspaceDir && hasWritableWorkStep) {
     workspaceDir = path.join(hub.store.dataDir, 'workspaces', runId);
     fs.mkdirSync(workspaceDir, { recursive: true });
@@ -943,25 +1032,43 @@ export function startPipelineRun(
   if (workspaceDir) {
     hub.store.touchProjectByPath(workspaceDir);
   }
-  const auditMax = pipeline.steps.find((s) => typeof s.maxRounds === 'number' && s.maxRounds > 0)?.maxRounds;
-  const maxRounds = Math.max(
-    1,
-    Math.min(
-      10,
-      params.maxRoundsOverride ??
-        (isCodeReview ? 1 : resolvedProject?.defaultMaxRounds ?? settings.defaultMaxRounds ?? auditMax ?? 3)
-    )
-  );
+
+  // Strict Precedence: Explicit Override -> Workflow Config (custom) -> Project Default -> Global Default -> Fallback
+  // (Built-in templates allow project/global defaults when no explicit override is provided)
+  const auditMax = resolvedSteps.find((s) => typeof s.maxRounds === 'number' && s.maxRounds > 0)?.maxRounds;
+  const workflowRounds = auditMax ?? pipeline.defaultMaxRounds;
+  const maxRounds = caps.readOnly
+    ? 1
+    : !caps.supportsReworkLoop && params.maxRoundsOverride === undefined
+      ? 1
+      : Math.max(
+          1,
+          Math.min(
+            10,
+            params.maxRoundsOverride ??
+              (builtin
+                ? resolvedProject?.defaultMaxRounds ?? settings.defaultMaxRounds ?? workflowRounds ?? 3
+                : workflowRounds ?? resolvedProject?.defaultMaxRounds ?? settings.defaultMaxRounds ?? 3)
+          )
+        );
+
   const now = new Date().toISOString();
   const initialStepIdx = Math.min(
     Math.max(0, params.initialStepIndex ?? 0),
-    pipeline.steps.length - 1
+    resolvedSteps.length - 1
   );
 
-  const supportsAutoFinalFix =
-    !isCodeReview && pipeline.id === 'dev-audit-loop';
-  const finalFixByAuditor = supportsAutoFinalFix
-    ? (params.finalFixByAuditor ?? resolvedProject?.defaultAutoFinalFix ?? settings.autoFinalFixByAuditor ?? true)
+  const finalFixByAuditor = caps.supportsAutoFinalFix
+    ? params.finalFixByAuditor ??
+      (builtin
+        ? resolvedProject?.defaultAutoFinalFix ??
+          settings.autoFinalFixByAuditor ??
+          pipeline.defaultAutoFinalFix ??
+          true
+        : pipeline.defaultAutoFinalFix ??
+          resolvedProject?.defaultAutoFinalFix ??
+          settings.autoFinalFixByAuditor ??
+          true)
     : false;
   if (finalFixByAuditor && params.maxFinalFixRoundsOverride !== undefined) {
     validateRoundInt(params.maxFinalFixRoundsOverride, '审计官收尾轮次', 1, 5);
@@ -972,23 +1079,64 @@ export function startPipelineRun(
         Math.min(
           5,
           params.maxFinalFixRoundsOverride ??
-            resolvedProject?.defaultMaxFinalFixRounds ??
-            settings.defaultMaxFinalFixRounds ??
-            2
+            (builtin
+              ? resolvedProject?.defaultMaxFinalFixRounds ??
+                settings.defaultMaxFinalFixRounds ??
+                (pipeline.defaultMaxFinalFixRounds && pipeline.defaultMaxFinalFixRounds > 0
+                  ? pipeline.defaultMaxFinalFixRounds
+                  : 2)
+              : (pipeline.defaultMaxFinalFixRounds && pipeline.defaultMaxFinalFixRounds > 0
+                  ? pipeline.defaultMaxFinalFixRounds
+                  : resolvedProject?.defaultMaxFinalFixRounds ??
+                    settings.defaultMaxFinalFixRounds ??
+                    2))
         )
       )
     : 0;
   const finalReviewerAgentId =
     params.finalReviewerAgentId?.trim() ||
     params.roleAssignments?.finalReviewer?.trim() ||
+    pipeline.defaultFinalReviewerId?.trim() ||
     settings.defaultFinalReviewerId?.trim() ||
     undefined;
+
+  const explicitOrWorkflowTimeoutSec = params.timeoutSec ?? pipeline.defaultTimeoutSec;
+  const effectiveTimeoutSec = explicitOrWorkflowTimeoutSec ?? settings.defaultTimeoutSec;
+  const effectiveTestCommand = caps.allowsTestCommand
+    ? params.testCommand?.trim() || pipeline.defaultTestCommand?.trim() || undefined
+    : undefined;
+
+  const pipelineSnapshot = buildPipelineRunSnapshot({
+    pipeline,
+    resolvedSteps,
+    agents: allAgents,
+    capabilities: caps,
+    policy: {
+      maxRounds,
+      finalFixByAuditor,
+      finalFixMaxRounds,
+      finalReviewerAgentId,
+      timeoutSec: effectiveTimeoutSec,
+      testCommand: effectiveTestCommand,
+      requiresDeliverableFiles: caps.requiresDeliverableFiles,
+      readOnly: caps.readOnly,
+    },
+  });
+  const frozenPipeline = getSnapshotAsPipeline(pipelineSnapshot);
+  // Keep timeoutOverride undefined in runtime pipeline if neither params nor workflow explicitly configured defaultTimeoutSec
+  if (explicitOrWorkflowTimeoutSec === undefined) {
+    frozenPipeline.defaultTimeoutSec = undefined;
+  }
+
+  const resolvedCollabMode: CollabMode = builtin
+    ? params.collabMode || mapPurposeToCollabMode(caps.purpose, true, pipeline.id)
+    : 'custom_workflow';
 
   const run: RunRecord = {
     id: runId,
     projectId: resolvedProject?.id,
     title: params.customTitle?.trim() || generateConciseTitle(params.input, pipeline.name),
-    collabMode: params.collabMode || inferCollabMode(pipeline.id),
+    collabMode: resolvedCollabMode,
     reviewScope: params.reviewScope,
     reviewTargetFiles: params.reviewTargetFiles,
     roleAssignments: params.roleAssignments,
@@ -1002,13 +1150,17 @@ export function startPipelineRun(
     controlRevision: 0,
     pipelineId: pipeline.id,
     pipelineName: pipeline.name,
+    pipelineVersion,
+    pipelineSnapshot,
+    nodeExecutions: [],
+    isLegacyCompat: false,
     initiatorAgentId,
     input: params.input,
     contextText: '',
     workspaceDir: workspaceDir || undefined,
-    testCommand: params.testCommand?.trim() || undefined,
+    testCommand: effectiveTestCommand,
     status: 'running',
-    currentStepId: pipeline.steps[initialStepIdx].id,
+    currentStepId: resolvedSteps[initialStepIdx].id,
     round: 1,
     maxRounds,
     messages: [],
@@ -1027,8 +1179,12 @@ export function startPipelineRun(
   const completion = executePipeline(
     hub,
     run,
-    pipeline,
-    params,
+    frozenPipeline,
+    {
+      ...params,
+      timeoutSec: explicitOrWorkflowTimeoutSec,
+      testCommand: effectiveTestCommand,
+    },
     abortController,
     settings.defaultTimeoutSec,
     initialStepIdx
@@ -1068,7 +1224,8 @@ async function executePipeline(
   const stepIndexById = new Map<string, number>();
   pipeline.steps.forEach((s, idx) => stepIndexById.set(s.id, idx));
 
-  const timeoutMs = Math.max(10, params.timeoutSec ?? defaultTimeoutSec) * 1000;
+  const caps = getRunCapabilities(run, pipeline);
+  const timeoutMs = Math.max(10, params.timeoutSec ?? pipeline.defaultTimeoutSec ?? defaultTimeoutSec) * 1000;
   const timeoutOverrideMs =
     typeof params.timeoutSec === 'number' && params.timeoutSec > 0
       ? Math.max(10, params.timeoutSec) * 1000
@@ -1078,7 +1235,7 @@ async function executePipeline(
   try {
     await hub.acquireWorkspaceSlot(run.id, run.workspaceDir, abortController.signal);
     const baselineSnapshot = await captureWorkspaceSnapshot(run.workspaceDir);
-    const isCodeReview = pipeline.id === 'code-review-only' || run.collabMode === 'code_review';
+    const isCodeReview = caps.readOnly || run.collabMode === 'code_review';
 
     // Capture pre-run baseline checkpoint for any writable task
     if (!isCodeReview && run.workspaceDir && (!run.checkpoints || run.checkpoints.length === 0)) {
@@ -1183,9 +1340,14 @@ async function executePipeline(
       if (!agent) {
         throw new Error(`Agent "${effectiveAgentId}" in step "${step.name}" not found`);
       }
+      const effectiveAgent = applyStepAgentOverrides(agent, step);
+      const stepTimeoutOverrideMs =
+        typeof step.timeoutSec === 'number' && step.timeoutSec > 0
+          ? step.timeoutSec * 1000
+          : timeoutOverrideMs;
 
       // Create pre-round code checkpoint before round 2+ work steps
-      if (!isCodeReview && step.stepType === 'work' && run.round > 1 && run.workspaceDir) {
+      if (!isCodeReview && step.stepType === 'work' && step.readOnly !== true && run.round > 1 && run.workspaceDir) {
         const preRoundCp = await createWorkspaceCheckpoint({
           dataDir: hub.store.dataDir,
           runId: run.id,
@@ -1193,7 +1355,7 @@ async function executePipeline(
           label: `第 ${run.round} 轮返工前快照`,
           stage: 'pre_round',
           round: run.round,
-          summary: `第 ${run.round} 轮 ${agent.name} 修改代码前自动保存`,
+          summary: `第 ${run.round} 轮 ${effectiveAgent.name} 修改代码前自动保存`,
         });
         if (preRoundCp) {
           run.checkpoints = [...(run.checkpoints || []), preRoundCp];
@@ -1201,20 +1363,23 @@ async function executePipeline(
         }
       }
 
-      // Before audit steps, re-collect live workspace changes (Git + non-Git snapshot) and run testCommand
-      if (step.stepType === 'audit' && (run.workspaceDir || run.testCommand)) {
+      // Before audit steps, re-collect live workspace changes (Git + non-Git snapshot) and run testCommand if allowed
+      const stepTestCmd = caps.allowsTestCommand
+        ? step.testCommand?.trim() || run.testCommand?.trim() || undefined
+        : undefined;
+      if (step.stepType === 'audit' && (run.workspaceDir || stepTestCmd)) {
         hub.appendRunLog(run.id, {
           stepId: step.id,
           round: run.round,
           agentId: 'hub',
           stream: 'info',
-          text: `[证据采集] 正在对比文件快照变更${run.testCommand ? ` 并运行测试: ${run.testCommand}` : '（未配置自动化测试命令）'}...`,
+          text: `[证据采集] 正在对比文件快照变更${stepTestCmd ? ` 并运行测试: ${stepTestCmd}` : '（未配置自动化测试命令）'}...`,
         });
         latestEvidence = await collectRoundEvidence({
           workspaceDir: run.workspaceDir,
           baselineSnapshot,
           includeGitDiff: params.includeGitDiff !== false,
-          testCommand: run.testCommand,
+          testCommand: stepTestCmd,
           signal: abortController.signal,
         });
         run.fileChanges = latestEvidence.fileChanges;
@@ -1236,6 +1401,33 @@ async function executePipeline(
 
       run.currentStepId = step.id;
       run.status = hub.isRunPaused(run.id) ? 'paused' : 'running';
+      run.nodeExecutions = Array.isArray(run.nodeExecutions) ? run.nodeExecutions : [];
+      const attemptNum =
+        run.nodeExecutions.filter((e) => e.stepId === step.id && e.round === run.round).length + 1;
+      const nodeExec: NodeExecutionRecord = {
+        executionId: createNodeExecutionId(),
+        stepId: step.id,
+        stepName: step.name,
+        stepType: step.stepType,
+        round: run.round,
+        attempt: attemptNum,
+        agentId: effectiveAgent.id,
+        agentName: effectiveAgent.name,
+        model:
+          step.modelOverride ||
+          effectiveAgent.config.model ||
+          effectiveAgent.config.cliModel ||
+          undefined,
+        reasoningEffort:
+          step.reasoningEffortOverride ||
+          effectiveAgent.config.reasoningEffort ||
+          effectiveAgent.config.codexReasoningEffort ||
+          effectiveAgent.config.dshReasoningEffort ||
+          undefined,
+        status: 'running',
+        startedAt: new Date().toISOString(),
+      };
+      run.nodeExecutions.push(nodeExec);
       syncAndSaveRun(hub, run);
 
       const initiatorObj = hub.store.getAgent(run.initiatorAgentId);
@@ -1264,7 +1456,8 @@ async function executePipeline(
 
       const renderedPrompt = renderTemplate(step.promptTemplate, vars);
       const forceReadOnly =
-        pipeline.id === 'code-review-only' ||
+        caps.readOnly ||
+        step.readOnly === true ||
         run.collabMode === 'code_review' ||
         step.id === 'readonly-review';
 
@@ -1273,53 +1466,81 @@ async function executePipeline(
         stepId: step.id,
         round: run.round,
         fromAgentId: prevSenderId,
-        toAgentId: agent.id,
+        toAgentId: effectiveAgent.id,
         role: 'system',
         content: renderedPrompt,
-        metadata: { kind: 'dispatch', stepName: step.name, adapter: agent.adapter, forceReadOnly },
+        metadata: {
+          kind: 'dispatch',
+          stepName: step.name,
+          adapter: effectiveAgent.adapter,
+          forceReadOnly,
+          executionId: nodeExec.executionId,
+          modelOverride: step.modelOverride,
+          reasoningEffortOverride: step.reasoningEffortOverride,
+        },
       });
 
       const t0 = Date.now();
       let result: { content: string; metadata?: Record<string, unknown> };
-      hub.markAgentRunning(agent.id, run.id, run.title || run.pipelineName);
+      hub.markAgentRunning(effectiveAgent.id, run.id, run.title || run.pipelineName);
       try {
-        result = await dispatchToAgent(hub, agent, renderedPrompt, {
+        result = await dispatchToAgent(hub, effectiveAgent, renderedPrompt, {
           runId: run.id,
           stepId: step.id,
           fromAgentId: prevSenderId,
           timeoutMs,
-          timeoutOverrideMs,
+          timeoutOverrideMs: stepTimeoutOverrideMs,
           signal: abortController.signal,
           workspaceDir: run.workspaceDir,
           stepType: step.stepType,
           forceReadOnly,
-          sessionId: run.sessions[agent.id],
+          sessionId: run.sessions[effectiveAgent.id],
           onLog: (stream, text) => {
             hub.appendRunLog(run.id, {
               stepId: step.id,
               round: run.round,
-              agentId: agent.id,
+              agentId: effectiveAgent.id,
               stream,
               text,
             });
           },
         });
-        hub.markAgentVerified(agent.id, '任务调用成功');
+        hub.markAgentVerified(effectiveAgent.id, '任务调用成功');
       } catch (dispatchErr) {
+        const errMessage =
+          dispatchErr instanceof Error ? dispatchErr.message : String(dispatchErr);
+        nodeExec.status = abortController.signal.aborted ? 'aborted' : 'failed';
+        nodeExec.finishedAt = new Date().toISOString();
+        nodeExec.durationMs = Date.now() - t0;
+        nodeExec.error = errMessage;
         if (!abortController.signal.aborted) {
-          hub.markAgentError(
-            agent.id,
-            dispatchErr instanceof Error ? dispatchErr.message : String(dispatchErr)
-          );
+          hub.markAgentError(effectiveAgent.id, errMessage);
+        }
+        if (
+          step.stepType !== 'audit' &&
+          step.onFailure === 'review_failed' &&
+          !abortController.signal.aborted
+        ) {
+          run.status = 'review_failed';
+          run.error = `步骤「${step.name}」执行失败，已按工作流配置转入人工验收：${errMessage}`;
+          run.delivery = buildDeliverySummary(hub, run);
+          syncAndSaveRun(hub, run);
+          hub.emit('run:attention', {
+            runId: run.id,
+            title: run.title,
+            status: run.status,
+            error: run.error,
+          });
+          return structuredClone(run);
         }
         throw dispatchErr;
       } finally {
-        hub.markAgentIdle(agent.id, run.id);
+        hub.markAgentIdle(effectiveAgent.id, run.id);
       }
       let durationMs = Date.now() - t0;
 
       if (typeof result.metadata?.sessionId === 'string' && result.metadata.sessionId) {
-        run.sessions[agent.id] = result.metadata.sessionId;
+        run.sessions[effectiveAgent.id] = result.metadata.sessionId;
       }
 
       let verdict = step.stepType === 'audit' ? evaluateVerdict(step, result.content) : undefined;
@@ -1335,7 +1556,7 @@ async function executePipeline(
             runId: run.id,
             stepId: step.id,
             round: run.round,
-            fromAgentId: agent.id,
+            fromAgentId: effectiveAgent.id,
             toAgentId: prevSenderId,
             role: 'audit',
             content: `[格式未识别，自动重试审计 ${attempt}/${retryLimit}]\n${result.content}`,
@@ -1356,46 +1577,61 @@ async function executePipeline(
             round: run.round,
             agentId: 'hub',
             stream: 'info',
-            text: `[格式重试] 未识别审计结论，向 ${agent.name} 发起第 ${attempt}/${retryLimit} 次格式纠正请求`,
+            text: `[格式重试] 未识别审计结论，向 ${effectiveAgent.name} 发起第 ${attempt}/${retryLimit} 次格式纠正请求`,
           });
 
           const retryStart = Date.now();
-          hub.markAgentRunning(agent.id, run.id, run.title || run.pipelineName);
+          hub.markAgentRunning(effectiveAgent.id, run.id, run.title || run.pipelineName);
           try {
-            result = await dispatchToAgent(hub, agent, retryPrompt, {
+            result = await dispatchToAgent(hub, effectiveAgent, retryPrompt, {
               runId: run.id,
               stepId: step.id,
               fromAgentId: 'hub',
               timeoutMs,
-              timeoutOverrideMs,
+              timeoutOverrideMs: stepTimeoutOverrideMs,
               signal: abortController.signal,
               workspaceDir: run.workspaceDir,
               stepType: 'audit',
               forceReadOnly: true,
-              sessionId: run.sessions[agent.id],
+              sessionId: run.sessions[effectiveAgent.id],
               onLog: (stream, text) => {
                 hub.appendRunLog(run.id, {
                   stepId: step.id,
                   round: run.round,
-                  agentId: agent.id,
+                  agentId: effectiveAgent.id,
                   stream,
                   text,
                 });
               },
             });
           } finally {
-            hub.markAgentIdle(agent.id, run.id);
+            hub.markAgentIdle(effectiveAgent.id, run.id);
           }
           durationMs = Date.now() - retryStart;
           if (typeof result.metadata?.sessionId === 'string' && result.metadata.sessionId) {
-            run.sessions[agent.id] = result.metadata.sessionId;
+            run.sessions[effectiveAgent.id] = result.metadata.sessionId;
           }
           verdict = evaluateVerdict(step, result.content);
         }
       }
 
+      nodeExec.status = 'completed';
+      nodeExec.finishedAt = new Date().toISOString();
+      nodeExec.durationMs = durationMs;
+      nodeExec.verdict = verdict;
+      nodeExec.summary = result.content.slice(0, 300);
+      if (typeof result.metadata?.model === 'string' && result.metadata.model) {
+        nodeExec.model = result.metadata.model;
+      }
+      if (
+        typeof result.metadata?.reasoningEffort === 'string' &&
+        result.metadata.reasoningEffort
+      ) {
+        nodeExec.reasoningEffort = result.metadata.reasoningEffort;
+      }
+
       // Verify read-only review did not modify any file on disk
-      if (isCodeReview && run.workspaceDir) {
+      if ((isCodeReview || step.readOnly === true) && run.workspaceDir) {
         const postReviewSnap = await captureWorkspaceSnapshot(run.workspaceDir);
         const roDiff = await diffWorkspaceSnapshots(baselineSnapshot, postReviewSnap, false);
         if (roDiff.changedFiles.length > 0) {
@@ -1406,7 +1642,7 @@ async function executePipeline(
       }
 
       // Refresh workspace evidence snapshot after work steps too
-      if (!isCodeReview && step.stepType === 'work' && run.workspaceDir) {
+      if (!isCodeReview && step.stepType === 'work' && step.readOnly !== true && run.workspaceDir) {
         latestEvidence = await collectRoundEvidence({
           workspaceDir: run.workspaceDir,
           baselineSnapshot,
@@ -1421,19 +1657,22 @@ async function executePipeline(
         runId: run.id,
         stepId: step.id,
         round: run.round,
-        fromAgentId: agent.id,
+        fromAgentId: effectiveAgent.id,
         toAgentId: prevSenderId,
         role: step.stepType === 'audit' ? 'audit' : 'assistant',
         content: result.content,
         verdict,
         durationMs,
-        metadata: result.metadata,
+        metadata: {
+          ...(result.metadata || {}),
+          executionId: nodeExec.executionId,
+        },
       });
 
       run.roundSnapshots.push({
         round: run.round,
         stepId: step.id,
-        agentId: agent.id,
+        agentId: effectiveAgent.id,
         changedFiles: latestEvidence.changedFiles,
         fileChanges: latestEvidence.fileChanges,
         gitDiff: latestEvidence.gitDiff,
@@ -1441,11 +1680,11 @@ async function executePipeline(
         testExitCode: latestEvidence.testResult?.exitCode,
         testOutput: latestEvidence.testResult?.output,
         verdict,
-        model: typeof result.metadata?.model === 'string' ? result.metadata.model : undefined,
+        model: typeof result.metadata?.model === 'string' ? result.metadata.model : nodeExec.model,
         reasoningEffort:
           typeof result.metadata?.reasoningEffort === 'string'
             ? result.metadata.reasoningEffort
-            : undefined,
+            : nodeExec.reasoningEffort,
         authSource:
           typeof result.metadata?.authSource === 'string' ? result.metadata.authSource : undefined,
         billingSource:
@@ -1458,7 +1697,7 @@ async function executePipeline(
 
       stepOutputs[step.id] = result.content;
       prevOutput = result.content;
-      prevSenderId = agent.id;
+      prevSenderId = effectiveAgent.id;
 
       if (step.stepType === 'audit') {
         lastAudit = result.content;
@@ -1474,7 +1713,7 @@ async function executePipeline(
         }
 
         const requiresDeliverableFiles =
-          pipeline.id === 'dev-audit-loop' && agent.adapter !== 'folder_bridge';
+          caps.requiresDeliverableFiles && effectiveAgent.adapter !== 'folder_bridge';
         const gate = evaluateCompletionGate({
           run,
           verdict,
@@ -1496,7 +1735,7 @@ async function executePipeline(
             stepId: step.id,
             round: run.round,
             fromAgentId: 'hub',
-            toAgentId: agent.id,
+            toAgentId: effectiveAgent.id,
             role: 'audit',
             verdict: 'REJECT',
             content: `[VERDICT: REJECT]\n【自动放行门禁拦截】${gate.reason}\n\n请先修复上述阻断性问题并确认所有必要测试通过、交付文件真实存在。`,
@@ -1561,7 +1800,7 @@ async function executePipeline(
             return structuredClone(run);
           }
 
-          if (run.triggerAuditorFixRequested && pipeline.id === 'dev-audit-loop') {
+          if (run.triggerAuditorFixRequested && caps.supportsAutoFinalFix) {
             await hub.waitIfPaused(run.id);
             if (abortController.signal.aborted) {
               throw new Error('Run aborted');
@@ -1616,9 +1855,9 @@ async function executePipeline(
           }
           const maxFixRounds = run.finalFixMaxRounds ?? 2;
           if (
+            caps.supportsAutoFinalFix &&
             run.finalFixByAuditor &&
-            maxFixRounds > 0 &&
-            pipeline.id === 'dev-audit-loop'
+            maxFixRounds > 0
           ) {
             await hub.waitIfPaused(run.id);
             if (abortController.signal.aborted) {
@@ -1658,7 +1897,7 @@ async function executePipeline(
     }
 
     run.status = 'completed';
-    if (!run.finalOutput) {
+    if (prevOutput) {
       run.finalOutput = prevOutput;
     }
     run.delivery = buildDeliverySummary(hub, run);
@@ -1707,6 +1946,7 @@ async function runFinalizationLoop(params: {
     timeoutOverrideMs,
   } = params;
   pullLatestControlState(hub, run);
+  const caps = getRunCapabilities(run, pipeline);
   const initialMaxFixRounds = Math.max(1, run.finalFixMaxRounds || params.maxFixRounds || 1);
   const auditStep =
     pipeline.steps.find((s) => s.stepType === 'audit') || {
@@ -1717,6 +1957,9 @@ async function runFinalizationLoop(params: {
       promptTemplate: '',
       auditFormatRetryLimit: 2,
     };
+  const stepTestCmd = caps.allowsTestCommand
+    ? auditStep.testCommand?.trim() || run.testCommand?.trim() || undefined
+    : undefined;
 
   if (!run.workspaceDir || !run.workspaceDir.trim()) {
     const fallbackDir = path.join(hub.store.dataDir, 'workspaces', run.id);
@@ -1829,6 +2072,31 @@ async function runFinalizationLoop(params: {
 
     const fixStart = Date.now();
     let fixResult: { content: string; metadata?: Record<string, unknown> };
+    run.nodeExecutions = Array.isArray(run.nodeExecutions) ? run.nodeExecutions : [];
+    const fixAttemptNum =
+      run.nodeExecutions.filter((e) => e.stepId === 'auditor-fix' && e.round === fixRound && e.batchIndex === batchIndex).length + 1;
+    const fixNodeExec: NodeExecutionRecord = {
+      executionId: createNodeExecutionId(),
+      stepId: 'auditor-fix',
+      stepName: `审计官接管修复（收尾 ${fixRound}/${liveMaxFix}）`,
+      stepType: 'auditor_fix',
+      round: fixRound,
+      attempt: fixAttemptNum,
+      batchIndex,
+      agentId: auditorAgent.id,
+      agentName: auditorAgent.name,
+      model: fixerAgent.config.model || fixerAgent.config.cliModel || undefined,
+      reasoningEffort:
+        fixerAgent.config.reasoningEffort ||
+        fixerAgent.config.codexReasoningEffort ||
+        fixerAgent.config.dshReasoningEffort ||
+        undefined,
+      status: 'running',
+      startedAt: new Date().toISOString(),
+    };
+    run.nodeExecutions.push(fixNodeExec);
+    syncAndSaveRun(hub, run);
+
     hub.markAgentRunning(
       auditorAgent.id,
       run.id,
@@ -1859,14 +2127,25 @@ async function runFinalizationLoop(params: {
       });
       hub.markAgentVerified(auditorAgent.id, '收尾修复调用完成');
     } catch (err) {
+      fixNodeExec.status = abortController.signal.aborted ? 'aborted' : 'failed';
+      fixNodeExec.finishedAt = new Date().toISOString();
+      fixNodeExec.durationMs = Date.now() - fixStart;
+      fixNodeExec.error = err instanceof Error ? err.message : String(err);
       if (!abortController.signal.aborted) {
-        hub.markAgentError(auditorAgent.id, err instanceof Error ? err.message : String(err));
+        hub.markAgentError(auditorAgent.id, fixNodeExec.error);
       }
       throw err;
     } finally {
       hub.markAgentIdle(auditorAgent.id, run.id);
     }
     const fixDurationMs = Date.now() - fixStart;
+    fixNodeExec.status = 'completed';
+    fixNodeExec.finishedAt = new Date().toISOString();
+    fixNodeExec.durationMs = fixDurationMs;
+    fixNodeExec.summary = fixResult.content.slice(0, 300);
+    if (typeof fixResult.metadata?.model === 'string' && fixResult.metadata.model) {
+      fixNodeExec.model = fixResult.metadata.model;
+    }
 
     // Never unconditionally mark APPROVE on the fix step!
     appendMessage(hub, run, {
@@ -1883,6 +2162,7 @@ async function runFinalizationLoop(params: {
         kind: 'auditor_final_fix',
         finalFixRound: fixRound,
         temporaryWriteAccess: true,
+        executionId: fixNodeExec.executionId,
       },
     });
 
@@ -1892,13 +2172,13 @@ async function runFinalizationLoop(params: {
       round: run.round,
       agentId: 'hub',
       stream: 'info',
-      text: `[证据采集] 收尾修复完成，正在采集最新文件变更快照${run.testCommand ? `并重新运行测试: ${run.testCommand}` : '（未配置自动化测试命令）'}...`,
+      text: `[证据采集] 收尾修复完成，正在采集最新文件变更快照${stepTestCmd ? `并重新运行测试: ${stepTestCmd}` : '（未配置自动化测试命令）'}...`,
     });
     const evidence = await collectRoundEvidence({
       workspaceDir: run.workspaceDir,
       baselineSnapshot,
       includeGitDiff: true,
-      testCommand: run.testCommand,
+      testCommand: stepTestCmd,
       signal: abortController.signal,
     });
     run.fileChanges = evidence.fileChanges;
@@ -1975,6 +2255,28 @@ async function runFinalizationLoop(params: {
 
     const auditStart = Date.now();
     let auditRes: { content: string; metadata?: Record<string, unknown> };
+    const finalAuditNodeExec: NodeExecutionRecord = {
+      executionId: createNodeExecutionId(),
+      stepId: 'final-audit',
+      stepName: `独立最终复审（收尾 ${fixRound}/${liveMaxFix}）`,
+      stepType: 'final_audit',
+      round: fixRound,
+      attempt: 1,
+      batchIndex,
+      agentId: effectiveReviewer.id,
+      agentName: effectiveReviewer.name,
+      model: effectiveReviewer.config.model || effectiveReviewer.config.cliModel || undefined,
+      reasoningEffort:
+        effectiveReviewer.config.reasoningEffort ||
+        effectiveReviewer.config.codexReasoningEffort ||
+        effectiveReviewer.config.dshReasoningEffort ||
+        undefined,
+      status: 'running',
+      startedAt: new Date().toISOString(),
+    };
+    run.nodeExecutions.push(finalAuditNodeExec);
+    syncAndSaveRun(hub, run);
+
     hub.markAgentRunning(
       effectiveReviewer.id,
       run.id,
@@ -2004,8 +2306,12 @@ async function runFinalizationLoop(params: {
       });
       hub.markAgentVerified(effectiveReviewer.id, '独立最终复审调用完成');
     } catch (err) {
+      finalAuditNodeExec.status = abortController.signal.aborted ? 'aborted' : 'failed';
+      finalAuditNodeExec.finishedAt = new Date().toISOString();
+      finalAuditNodeExec.durationMs = Date.now() - auditStart;
+      finalAuditNodeExec.error = err instanceof Error ? err.message : String(err);
       if (!abortController.signal.aborted) {
-        hub.markAgentError(effectiveReviewer.id, err instanceof Error ? err.message : String(err));
+        hub.markAgentError(effectiveReviewer.id, finalAuditNodeExec.error);
       }
       throw err;
     } finally {
@@ -2069,9 +2375,20 @@ async function runFinalizationLoop(params: {
       verdict: finalVerdict,
       evidence,
       requiresAuditVerdict: true,
-      requiresDeliverableFiles: true,
+      requiresDeliverableFiles:
+        caps.requiresDeliverableFiles &&
+        effectiveReviewer.adapter !== 'folder_bridge' &&
+        auditorAgent.adapter !== 'folder_bridge',
       blockingError,
     });
+    finalAuditNodeExec.status = 'completed';
+    finalAuditNodeExec.finishedAt = new Date().toISOString();
+    finalAuditNodeExec.durationMs = auditDurationMs;
+    finalAuditNodeExec.verdict = finalVerdict;
+    finalAuditNodeExec.summary = auditRes.content.slice(0, 300);
+    if (typeof auditRes.metadata?.model === 'string' && auditRes.metadata.model) {
+      finalAuditNodeExec.model = auditRes.metadata.model;
+    }
 
     appendMessage(hub, run, {
       runId: run.id,
@@ -2221,7 +2538,11 @@ export function takeoverRun(
     throw new Error(`Run "${runId}" is in status "${run.status}" and does not require takeover`);
   }
 
-  const isCodeReview = run.pipelineId === 'code-review-only' || run.collabMode === 'code_review';
+  const frozenOrStoredPipeline = run.pipelineSnapshot
+    ? getSnapshotAsPipeline(run.pipelineSnapshot)
+    : hub.store.getPipeline(run.pipelineId);
+  const caps = getRunCapabilities(run, frozenOrStoredPipeline);
+  const isCodeReview = caps.readOnly || run.collabMode === 'code_review';
   if (isCodeReview && options.action !== 'approve') {
     throw new ValidationError(
       '纯只读代码审查模式禁止直接接管修改项目文件；如需修复，请发起独立的开发修复任务。'
@@ -2229,9 +2550,12 @@ export function takeoverRun(
   }
 
   if (options.action === 'auditor_fix') {
-    const pipeline = hub.store.getPipeline(run.pipelineId);
+    if (!caps.supportsAutoFinalFix) {
+      throw new ValidationError('当前工作流未启用审计官接管修改代码权限（例如圆桌讨论或只读审查模式）');
+    }
+    const pipeline = frozenOrStoredPipeline;
     if (!pipeline) {
-      throw new Error(`Pipeline "${run.pipelineId}" not found`);
+      throw new ValidationError(`Pipeline "${run.pipelineId}" not found`, 404);
     }
     const lastAuditMsg = [...(run.messages || [])].reverse().find((m) => m.role === 'audit');
     const auditorAgentId =
@@ -2241,7 +2565,7 @@ export function takeoverRun(
       'gpt-astra';
     const auditorAgent = hub.store.getAgent(auditorAgentId);
     if (!auditorAgent) {
-      throw new Error(`Auditor agent "${auditorAgentId}" not found`);
+      throw new ValidationError(`Auditor agent "${auditorAgentId}" not found`, 400);
     }
 
     if (options.note?.trim()) {
@@ -2257,7 +2581,11 @@ export function takeoverRun(
     }
 
     const abortController = new AbortController();
-    const timeoutMs = Math.max(10, hub.store.getSettings().defaultTimeoutSec) * 1000;
+    const timeoutMs =
+      Math.max(
+        10,
+        run.pipelineSnapshot?.policy.timeoutSec || hub.store.getSettings().defaultTimeoutSec
+      ) * 1000;
     const lastAuditContent = lastAuditMsg?.content || run.finalOutput || '';
     const maxFixRounds = Math.max(
       1,
@@ -2349,10 +2677,10 @@ export function takeoverRun(
     return structuredClone(run);
   }
 
-  // Grant one extra rework round
-  const pipeline = hub.store.getPipeline(run.pipelineId);
+  // Grant one extra rework round (from frozen snapshot when present)
+  const pipeline = frozenOrStoredPipeline;
   if (!pipeline || pipeline.steps.length === 0) {
-    throw new Error(`Pipeline "${run.pipelineId}" not found`);
+    throw new ValidationError(`Pipeline "${run.pipelineId}" not found`, 404);
   }
   if (options.note?.trim()) {
     run.contextText = run.contextText
@@ -2402,6 +2730,7 @@ export function takeoverRun(
       initiatorAgentId: run.initiatorAgentId,
       workspaceDir: run.workspaceDir,
       testCommand: run.testCommand,
+      timeoutSec: run.pipelineSnapshot?.policy.timeoutSec,
       includeGitDiff: true,
       collabMode: run.collabMode,
       roleAssignments: run.roleAssignments,
@@ -3024,11 +3353,11 @@ export function controlRunRounds(
   const run = hub.store.getRun(runId);
   if (!run) return undefined;
 
-  const isUnsupportedMode =
-    run.pipelineId !== 'dev-audit-loop' ||
-    run.collabMode === 'code_review' ||
-    run.collabMode === 'single_ai';
-  if (isUnsupportedMode) {
+  const snapshotOrStoredPipeline = run.pipelineSnapshot
+    ? getSnapshotAsPipeline(run.pipelineSnapshot)
+    : hub.store.getPipeline(run.pipelineId);
+  const caps = getRunCapabilities(run, snapshotOrStoredPipeline);
+  if (!caps.supportsRoundControl) {
     throw new ValidationError('当前协作模式不支持开发返工或收尾轮次控制');
   }
 
@@ -3044,6 +3373,9 @@ export function controlRunRounds(
     : run.finalizationHistory?.length || 0;
 
   if (params.action === 'trigger_auditor_fix') {
+    if (!caps.supportsAutoFinalFix) {
+      throw new ValidationError('当前工作流不支持审计官接管写入修改代码收尾');
+    }
     if (run.status === 'review_failed') {
       const updated = takeoverRun(hub, runId, {
         action: 'auditor_fix',
@@ -3402,6 +3734,7 @@ export function formatRunAsMarkdown(hub: Hub, run: RunRecord): string {
     : `${run.pipelineName} (${run.id})`;
   const lines: string[] = [
     `# ${heading}`,
+    `- 工作流: ${run.pipelineName} (\`${run.pipelineId}\`)${run.pipelineSnapshot ? ` · 快照 v${run.pipelineSnapshot.pipelineVersion}（${run.pipelineSnapshot.purpose}）` : ' · 历史兼容模式'}`,
     `- 状态: ${run.status}${run.forceApproved ? '（人工强制放行）' : ''}`,
     `- 发起者: ${run.initiatorAgentId}`,
     `- 轮次: ${run.round}/${run.maxRounds}`,

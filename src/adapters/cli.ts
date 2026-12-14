@@ -43,12 +43,14 @@ async function spawnAndStream(params: {
   stdinText?: string;
   timeoutMs: number;
   signal: AbortSignal;
+  extraEnv?: Record<string, string>;
   onStdoutLine?: (line: string) => void;
   onStderrLine?: (line: string) => void;
 }): Promise<ProcessRunResult> {
   return new Promise((resolve, reject) => {
     const child = spawn(params.command, params.args, {
       cwd: params.cwd,
+      env: params.extraEnv ? { ...process.env, ...params.extraEnv } : process.env,
       windowsHide: true,
       stdio: ['pipe', 'pipe', 'pipe'],
     });
@@ -544,6 +546,15 @@ async function runGenericCli(
       : (agent.config.cliTimeoutSec ?? 180) * 1000 || ctx.timeoutMs;
 
   ctx.onLog?.('info', `[cli] 启动: ${command} ${args.join(' ')} (cwd=${cwd})`);
+  const effectiveModel = agent.config.cliModel?.trim() || agent.config.model?.trim() || '';
+  const effectiveEffort =
+    agent.config.reasoningEffort?.trim() ||
+    agent.config.codexReasoningEffort?.trim() ||
+    agent.config.dshReasoningEffort?.trim() ||
+    '';
+  const extraEnv: Record<string, string> = {};
+  if (effectiveModel) extraEnv.AI_COMBAZATION_MODEL = effectiveModel;
+  if (effectiveEffort) extraEnv.AI_COMBAZATION_REASONING_EFFORT = effectiveEffort;
 
   const res = await spawnAndStream({
     command,
@@ -552,6 +563,7 @@ async function runGenericCli(
     stdinText: inputMode === 'stdin' ? fullPrompt : undefined,
     timeoutMs,
     signal: ctx.signal,
+    extraEnv: Object.keys(extraEnv).length > 0 ? extraEnv : undefined,
     onStdoutLine: (line) => ctx.onLog?.('stdout', line),
     onStderrLine: (line) => ctx.onLog?.('stderr', line),
   });
@@ -570,7 +582,8 @@ async function runGenericCli(
       cliPreset: 'generic',
       executablePath: command,
       cwd,
-      model: agent.config.cliModel || 'custom-cli',
+      model: effectiveModel || 'custom-cli',
+      reasoningEffort: effectiveEffort || undefined,
       authSource: '本地命令环境',
       billingSource: '本地 CLI 配置',
       exitCode: res.code,

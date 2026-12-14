@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { classifyRunError, generateConciseTitle, inferCollabMode } from './diagnostics';
+import { computePipelineCapabilities, normalizePipelineConfig } from './pipeline-engine';
 import type {
   AgentConfig,
   AppConfig,
@@ -104,12 +105,22 @@ export function createDefaultAgents(
 }
 
 export function createDefaultPipelines(): PipelineConfig[] {
-  return [
+  const raw: PipelineConfig[] = [
     {
       id: 'dev-audit-loop',
       name: '开发 → 审计自动返工闭环',
       description:
         '大肥鱼 DeepSeek-V4.1-Flash 原生 CLI 自动开发实现，GPT 6.3 Astra 在只读沙箱审计真实变更与测试结果；收到 [VERDICT: REJECT] 自动带意见返工，直到明确 [VERDICT: APPROVE] 或标为 review_failed 等待人工处理。',
+      schemaVersion: 2,
+      version: 1,
+      revision: 1,
+      isBuiltin: true,
+      purpose: 'code_dev',
+      requiresDeliverableFiles: true,
+      readOnly: false,
+      defaultMaxRounds: 3,
+      defaultAutoFinalFix: true,
+      defaultMaxFinalFixRounds: 2,
       steps: [
         {
           id: 'implement',
@@ -184,6 +195,16 @@ export function createDefaultPipelines(): PipelineConfig[] {
       id: 'two-ai-dialogue',
       name: '多 AI 圆桌讨论与汇总',
       description: '多个 AI 围绕同一议题发言、交叉互评补充，并在共识或讨论结束后自动汇总协作结论。',
+      schemaVersion: 2,
+      version: 1,
+      revision: 1,
+      isBuiltin: true,
+      purpose: 'roundtable',
+      requiresDeliverableFiles: false,
+      readOnly: false,
+      defaultMaxRounds: 3,
+      defaultAutoFinalFix: false,
+      defaultMaxFinalFixRounds: 0,
       steps: [
         {
           id: 'turn-a',
@@ -246,6 +267,16 @@ export function createDefaultPipelines(): PipelineConfig[] {
       id: 'direct-relay',
       name: '单步点对点传话',
       description: '将任务直接转发给目标 AI 执行并返回结果（无循环）。',
+      schemaVersion: 2,
+      version: 1,
+      revision: 1,
+      isBuiltin: true,
+      purpose: 'single_ai',
+      requiresDeliverableFiles: false,
+      readOnly: false,
+      defaultMaxRounds: 1,
+      defaultAutoFinalFix: false,
+      defaultMaxFinalFixRounds: 0,
       steps: [
         {
           id: 'relay',
@@ -268,12 +299,23 @@ export function createDefaultPipelines(): PipelineConfig[] {
       name: '只读代码审查',
       description:
         '在严格只读沙箱中检查项目代码、指定文件或 Git 未提交变更，按严重程度输出问题清单与修改建议，绝不修改任何项目文件。',
+      schemaVersion: 2,
+      version: 1,
+      revision: 1,
+      isBuiltin: true,
+      purpose: 'code_review',
+      requiresDeliverableFiles: false,
+      readOnly: true,
+      defaultMaxRounds: 1,
+      defaultAutoFinalFix: false,
+      defaultMaxFinalFixRounds: 0,
       steps: [
         {
           id: 'readonly-review',
           name: '只读代码审查',
           agentId: 'gpt-astra',
           stepType: 'work',
+          readOnly: true,
           promptTemplate: [
             '【严格只读代码审查任务】',
             '注意：本次为严格只读审查模式，严禁修改、创建或删除工作目录中的任何文件。',
@@ -303,6 +345,7 @@ export function createDefaultPipelines(): PipelineConfig[] {
       ],
     },
   ];
+  return raw.map((pl) => normalizePipelineConfig(pl));
 }
 
 export function buildProjectContextPrompt(project: ProjectRecord): string {
@@ -385,7 +428,7 @@ export class Store {
           },
         };
 
-        // Ensure new built-in code-review-only pipeline is available without touching user pipelines
+        // Ensure new built-in code-review-only pipeline is available and migrate pipelines to P2 schema non-destructively
         const hasCodeReview = seeded.pipelines.some((p) => p.id === 'code-review-only');
         let configDirty = false;
         if (!hasCodeReview) {
@@ -395,6 +438,16 @@ export class Store {
             configDirty = true;
           }
         }
+        seeded.pipelines = seeded.pipelines.map((pl) => {
+          const needsNorm =
+            !pl.capabilities ||
+            pl.schemaVersion !== 2 ||
+            typeof pl.isBuiltin !== 'boolean' ||
+            typeof pl.version !== 'number' ||
+            typeof pl.revision !== 'number';
+          if (needsNorm) configDirty = true;
+          return normalizePipelineConfig(pl);
+        });
 
         // Migrate v1 clipboard_relay default configs to detected native CLI
         if (rawVersion < 2) {
@@ -528,17 +581,27 @@ export class Store {
   }
 
   listPipelines(): PipelineConfig[] {
-    return structuredClone(this.config.pipelines);
+    return structuredClone(
+      this.config.pipelines.map((p) => ({
+        ...p,
+        capabilities: computePipelineCapabilities(p),
+      }))
+    );
   }
 
   getPipeline(id: string): PipelineConfig | undefined {
     const found = this.config.pipelines.find((p) => p.id === id);
-    return found ? structuredClone(found) : undefined;
+    if (!found) return undefined;
+    return structuredClone({
+      ...found,
+      capabilities: computePipelineCapabilities(found),
+    });
   }
 
   upsertPipeline(pipeline: PipelineConfig): PipelineConfig {
     const idx = this.config.pipelines.findIndex((p) => p.id === pipeline.id);
-    const copy = structuredClone(pipeline);
+    const existing = idx >= 0 ? this.config.pipelines[idx] : undefined;
+    const copy = normalizePipelineConfig(pipeline, existing);
     if (idx >= 0) {
       this.config.pipelines[idx] = copy;
     } else {
@@ -590,6 +653,7 @@ export class Store {
     if (!copy.collabMode) {
       copy.collabMode = inferCollabMode(copy.pipelineId);
     }
+    copy.isLegacyCompat = !copy.pipelineSnapshot;
     copy.errorInfo = classifyRunError(copy, this.config.agents);
     return copy;
   }
