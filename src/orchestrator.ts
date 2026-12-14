@@ -86,6 +86,7 @@ export interface StartPipelineParams {
   maxFinalFixRoundsOverride?: number;
   finalReviewerAgentId?: string;
   initialStepIndex?: number;
+  initialRound?: number;
   initialStepOutputs?: Record<string, string>;
   initialPrevOutput?: string;
   initialLastAudit?: string;
@@ -851,33 +852,18 @@ function resolveUpstreamContinuationForRetry(
   hub: Hub,
   orig: RunRecord,
   resolvedSteps: PipelineStep[],
-  initialStepIndex: number
+  initialStepIndex: number,
+  isContinueStage: boolean
 ): {
+  resumeRound: number;
   continuationState?: RunContinuationState;
   initialStepOutputs: Record<string, string>;
   initialPrevOutput: string;
   initialLastAudit: string;
 } {
-  if (initialStepIndex <= 0) {
-    if ((orig.round || 1) > 1 && orig.continuationState?.lastAudit) {
-      const preservedAudit = structuredClone(orig.continuationState.lastAudit);
-      const preservedPrev = orig.continuationState.prevOutput
-        ? structuredClone(orig.continuationState.prevOutput)
-        : undefined;
-      return {
-        continuationState: {
-          schemaVersion: 1,
-          stepOutputs: {},
-          byRound: {},
-          prevOutput: preservedPrev,
-          lastAudit: preservedAudit,
-        },
-        initialStepOutputs: {},
-        initialPrevOutput: preservedPrev?.content ?? '',
-        initialLastAudit: preservedAudit.content,
-      };
-    }
+  if (!isContinueStage) {
     return {
+      resumeRound: 1,
       continuationState: undefined,
       initialStepOutputs: {},
       initialPrevOutput: '',
@@ -921,24 +907,26 @@ function resolveUpstreamContinuationForRetry(
   const priorStepIds = new Set(priorSteps.map((s) => s.id));
   const allStepIds = new Set(resolvedSteps.map((s) => s.id));
   const allStepIdList = resolvedSteps.map((s) => s.id);
+  const targetStep = resolvedSteps[initialStepIndex];
+  const resumeRound = Math.max(1, orig.continuationState?.currentRound ?? orig.round ?? 1);
 
   const stepOutputs: Record<string, PersistedStepOutput> = {};
   const byRound: Record<string, Record<string, PersistedStepOutput>> = {};
-  let prevOutput: RunContinuationState['prevOutput'] | undefined;
+  let chronologicalPrevOutput: RunContinuationState['prevOutput'] | undefined;
   let lastAudit: RunContinuationState['lastAudit'] | undefined;
 
   for (const anc of orderedChain) {
     const ancCont = anc.continuationState;
     if (ancCont) {
       for (const [sid, entry] of Object.entries(ancCont.stepOutputs || {})) {
-        if (priorStepIds.has(sid) && entry && typeof entry.content === 'string') {
+        if (allStepIds.has(sid) && entry && typeof entry.content === 'string') {
           stepOutputs[sid] = { ...entry };
         }
       }
       for (const [rk, roundMap] of Object.entries(ancCont.byRound || {})) {
         if (!roundMap || typeof roundMap !== 'object') continue;
         for (const [sid, entry] of Object.entries(roundMap)) {
-          if (priorStepIds.has(sid) && entry && typeof entry.content === 'string') {
+          if (allStepIds.has(sid) && entry && typeof entry.content === 'string') {
             if (!byRound[rk]) byRound[rk] = {};
             byRound[rk][sid] = { ...entry };
           }
@@ -946,10 +934,10 @@ function resolveUpstreamContinuationForRetry(
       }
       if (
         ancCont.prevOutput &&
-        priorStepIds.has(ancCont.prevOutput.stepId) &&
+        allStepIds.has(ancCont.prevOutput.stepId) &&
         typeof ancCont.prevOutput.content === 'string'
       ) {
-        prevOutput = { ...ancCont.prevOutput };
+        chronologicalPrevOutput = { ...ancCont.prevOutput };
       }
       if (
         ancCont.lastAudit &&
@@ -979,7 +967,7 @@ function resolveUpstreamContinuationForRetry(
         continue;
       }
 
-      if (priorStepIds.has(m.stepId)) {
+      if (allStepIds.has(m.stepId)) {
         const existingFromAnc = ancCont?.stepOutputs?.[m.stepId];
         if (!existingFromAnc || existingFromAnc.sourceRunId !== anc.id) {
           const roundNum = m.round || 1;
@@ -996,7 +984,7 @@ function resolveUpstreamContinuationForRetry(
           const rk = String(roundNum);
           if (!byRound[rk]) byRound[rk] = {};
           byRound[rk][m.stepId] = { ...entry };
-          prevOutput = {
+          chronologicalPrevOutput = {
             stepId: m.stepId,
             round: roundNum,
             content: m.content,
@@ -1022,20 +1010,125 @@ function resolveUpstreamContinuationForRetry(
     }
   }
 
-  // Ensure prevOutput strictly aligns with the immediate predecessor step when continuing
-  const immediatePrevStep = resolvedSteps[initialStepIndex - 1];
-  if (immediatePrevStep && Object.prototype.hasOwnProperty.call(stepOutputs, immediatePrevStep.id)) {
-    const prevEntry = stepOutputs[immediatePrevStep.id];
-    prevOutput = {
-      stepId: prevEntry.stepId,
-      round: prevEntry.round,
-      content: prevEntry.content,
-      sourceRunId: prevEntry.sourceRunId,
-      recordedAt: prevEntry.recordedAt,
-    };
+  // Determine runtime entry transition and actual predecessor step ID (distinguishing loop_back from static linear order)
+  const immediateLinearPrevStep = initialStepIndex > 0 ? resolvedSteps[initialStepIndex - 1] : undefined;
+  let entryTransition: 'start' | 'linear' | 'loop_back';
+  let actualPrevStepId: string | undefined;
+  let prevOutput: RunContinuationState['prevOutput'] | undefined;
+
+  const origCont = orig.continuationState;
+  const hasAuthoritativeCursor =
+    origCont?.entryTransition !== undefined &&
+    (!origCont.currentStepId || origCont.currentStepId === targetStep.id);
+
+  if (hasAuthoritativeCursor && origCont?.entryTransition) {
+    entryTransition = origCont.entryTransition;
+    actualPrevStepId = origCont.actualPrevStepId;
+    if (entryTransition === 'start') {
+      prevOutput = undefined;
+    } else if (actualPrevStepId) {
+      if (
+        origCont.prevOutput &&
+        origCont.prevOutput.stepId === actualPrevStepId &&
+        typeof origCont.prevOutput.content === 'string'
+      ) {
+        prevOutput = { ...origCont.prevOutput };
+      } else if (Object.prototype.hasOwnProperty.call(stepOutputs, actualPrevStepId)) {
+        const entry = stepOutputs[actualPrevStepId];
+        prevOutput = {
+          stepId: entry.stepId,
+          round: entry.round,
+          content: entry.content,
+          sourceRunId: entry.sourceRunId,
+          recordedAt: entry.recordedAt,
+        };
+      }
+    }
   } else {
-    prevOutput = undefined;
+    // Legacy compatibility fallback when orig lacks persisted runtime cursor fields
+    const loopSourceAuditSteps = resolvedSteps.filter(
+      (s) => s.stepType === 'audit' && s.loopTargetStepId === targetStep.id
+    );
+    if (resumeRound > 1) {
+      if (
+        chronologicalPrevOutput &&
+        loopSourceAuditSteps.some((s) => s.id === chronologicalPrevOutput.stepId)
+      ) {
+        entryTransition = 'loop_back';
+        actualPrevStepId = chronologicalPrevOutput.stepId;
+        prevOutput = { ...chronologicalPrevOutput };
+      } else if (
+        immediateLinearPrevStep &&
+        chronologicalPrevOutput &&
+        chronologicalPrevOutput.stepId === immediateLinearPrevStep.id &&
+        chronologicalPrevOutput.round === resumeRound
+      ) {
+        entryTransition = 'linear';
+        actualPrevStepId = immediateLinearPrevStep.id;
+        prevOutput = { ...chronologicalPrevOutput };
+      } else if (loopSourceAuditSteps.length > 0) {
+        entryTransition = 'loop_back';
+        actualPrevStepId =
+          lastAudit && loopSourceAuditSteps.some((s) => s.id === lastAudit.stepId)
+            ? lastAudit.stepId
+            : loopSourceAuditSteps[0].id;
+        if (Object.prototype.hasOwnProperty.call(stepOutputs, actualPrevStepId)) {
+          const entry = stepOutputs[actualPrevStepId];
+          prevOutput = {
+            stepId: entry.stepId,
+            round: entry.round,
+            content: entry.content,
+            sourceRunId: entry.sourceRunId,
+            recordedAt: entry.recordedAt,
+          };
+        } else if (lastAudit && lastAudit.stepId === actualPrevStepId) {
+          prevOutput = {
+            stepId: lastAudit.stepId,
+            round: lastAudit.round,
+            content: lastAudit.content,
+            sourceRunId: lastAudit.sourceRunId,
+            recordedAt: lastAudit.recordedAt,
+          };
+        }
+      } else if (immediateLinearPrevStep) {
+        entryTransition = 'linear';
+        actualPrevStepId = immediateLinearPrevStep.id;
+        if (Object.prototype.hasOwnProperty.call(stepOutputs, actualPrevStepId)) {
+          const entry = stepOutputs[actualPrevStepId];
+          prevOutput = {
+            stepId: entry.stepId,
+            round: entry.round,
+            content: entry.content,
+            sourceRunId: entry.sourceRunId,
+            recordedAt: entry.recordedAt,
+          };
+        }
+      } else {
+        entryTransition = 'start';
+        actualPrevStepId = undefined;
+        prevOutput = undefined;
+      }
+    } else if (immediateLinearPrevStep) {
+      entryTransition = 'linear';
+      actualPrevStepId = immediateLinearPrevStep.id;
+      if (Object.prototype.hasOwnProperty.call(stepOutputs, actualPrevStepId)) {
+        const entry = stepOutputs[actualPrevStepId];
+        prevOutput = {
+          stepId: entry.stepId,
+          round: entry.round,
+          content: entry.content,
+          sourceRunId: entry.sourceRunId,
+          recordedAt: entry.recordedAt,
+        };
+      }
+    } else {
+      entryTransition = 'start';
+      actualPrevStepId = undefined;
+      prevOutput = undefined;
+    }
   }
+
+  const nextStepRetryCount = (origCont?.stepRetryCount ?? 0) + 1;
 
   // Validate that all required upstream outputs referenced by remaining steps are present (distinguishing "" from missing)
   const missingReasons: string[] = [];
@@ -1043,12 +1136,25 @@ function resolveUpstreamContinuationForRetry(
   const remainingSteps = resolvedSteps.slice(initialStepIndex);
   const firstResumeStep = remainingSteps[0];
 
-  if (firstResumeStep) {
+  if (entryTransition !== 'start' && firstResumeStep) {
     const firstVars = new Set(inspectPromptTemplate(firstResumeStep.promptTemplate, allStepIdList).variables);
     if (firstVars.has('prev_output') && !prevOutput) {
-      missingReasons.push(
-        `前置步骤「${immediatePrevStep.name || immediatePrevStep.id}」的输出（{{prev_output}}）`
-      );
+      const prevStepName = actualPrevStepId
+        ? stepNameById.get(actualPrevStepId) || actualPrevStepId
+        : immediateLinearPrevStep?.name || immediateLinearPrevStep?.id || '前序节点';
+      missingReasons.push(`前置步骤「${prevStepName}」的输出（{{prev_output}}）`);
+    }
+  }
+
+  const expectedExecutedStepIds = new Set(priorStepIds);
+  if (entryTransition === 'loop_back' && actualPrevStepId) {
+    const loopFromIdx = resolvedSteps.findIndex((s) => s.id === actualPrevStepId);
+    if (loopFromIdx >= initialStepIndex) {
+      for (let idx = initialStepIndex; idx <= loopFromIdx; idx += 1) {
+        expectedExecutedStepIds.add(resolvedSteps[idx].id);
+      }
+    } else {
+      expectedExecutedStepIds.add(actualPrevStepId);
     }
   }
 
@@ -1065,7 +1171,7 @@ function resolveUpstreamContinuationForRetry(
       const m = v.match(/^step\.([a-zA-Z0-9_.-]+)\.output$/);
       if (m) {
         const refId = m[1];
-        if (priorStepIds.has(refId) && !Object.prototype.hasOwnProperty.call(stepOutputs, refId)) {
+        if (expectedExecutedStepIds.has(refId) && !Object.prototype.hasOwnProperty.call(stepOutputs, refId)) {
           missingStepRefs.add(refId);
         }
       }
@@ -1079,7 +1185,9 @@ function resolveUpstreamContinuationForRetry(
     missingReasons.push(`上游步骤「${stepNameById.get(refId) || refId}」的输出（{{step.${refId}.output}}）`);
   }
 
-  if (needsLastAuditFromHistory && priorSteps.some((s) => s.stepType === 'audit') && !lastAudit) {
+  const hasUpstreamAudit =
+    entryTransition === 'loop_back' || resumeRound > 1 || priorSteps.some((s) => s.stepType === 'audit');
+  if (needsLastAuditFromHistory && hasUpstreamAudit && !lastAudit) {
     missingReasons.push('上游审计步骤的输出（{{last_audit}}）');
   }
 
@@ -1105,6 +1213,11 @@ function resolveUpstreamContinuationForRetry(
 
   const continuationState: RunContinuationState = {
     schemaVersion: 1,
+    currentRound: resumeRound,
+    currentStepId: targetStep.id,
+    entryTransition,
+    actualPrevStepId,
+    stepRetryCount: nextStepRetryCount,
     stepOutputs,
     byRound,
     prevOutput,
@@ -1112,6 +1225,7 @@ function resolveUpstreamContinuationForRetry(
   };
 
   return {
+    resumeRound,
     continuationState,
     initialStepOutputs,
     initialPrevOutput: prevOutput?.content ?? '',
@@ -1595,7 +1709,7 @@ export function startPipelineRun(
     testCommand: effectiveTestCommand,
     status: 'running',
     currentStepId: resolvedSteps[initialStepIdx].id,
-    round: 1,
+    round: Math.max(1, params.initialRound ?? 1),
     maxRounds,
     messages: [],
     logs: [],
@@ -1734,7 +1848,7 @@ async function executePipeline(
       appendMessage(hub, run, {
         runId: run.id,
         stepId: 'init',
-        round: 1,
+        round: run.round,
         fromAgentId: run.initiatorAgentId,
         toAgentId: 'hub',
         role: 'user',
@@ -1743,6 +1857,13 @@ async function executePipeline(
     }
 
     let stepIdx = initialStepIdx;
+    let currentEntryTransition: 'start' | 'linear' | 'loop_back' =
+      run.continuationState?.entryTransition ?? (initialStepIdx > 0 ? 'linear' : 'start');
+    let currentActualPrevStepId: string | undefined =
+      run.continuationState?.actualPrevStepId ??
+      run.continuationState?.prevOutput?.stepId ??
+      (initialStepIdx > 0 ? pipeline.steps[initialStepIdx - 1]?.id : undefined);
+    let currentStepRetryCount = run.continuationState?.stepRetryCount ?? 0;
     let prevSenderId = run.initiatorAgentId;
     let prevChangeSignature = '';
     let prevAuditFingerprint = '';
@@ -1857,9 +1978,17 @@ async function executePipeline(
 
       run.currentStepId = step.id;
       run.status = hub.isRunPaused(run.id) ? 'paused' : 'running';
+      const activeCont = ensureContinuationState(run);
+      activeCont.currentRound = run.round;
+      activeCont.currentStepId = step.id;
+      activeCont.entryTransition = currentEntryTransition;
+      activeCont.actualPrevStepId = currentActualPrevStepId;
+      activeCont.stepRetryCount = currentStepRetryCount;
       run.nodeExecutions = Array.isArray(run.nodeExecutions) ? run.nodeExecutions : [];
-      const attemptNum =
-        run.nodeExecutions.filter((e) => e.stepId === step.id && e.round === run.round).length + 1;
+      const localAttemptCount = run.nodeExecutions.filter(
+        (e) => e.stepId === step.id && e.round === run.round
+      ).length;
+      const attemptNum = localAttemptCount + (localAttemptCount === 0 ? currentStepRetryCount : 0) + 1;
       const nodeExec: NodeExecutionRecord = {
         executionId: createNodeExecutionId(),
         stepId: step.id,
@@ -2326,6 +2455,9 @@ async function executePipeline(
               if (run.round < run.maxRounds) {
                 run.round += 1;
                 stepIdx = targetIdx;
+                currentEntryTransition = 'loop_back';
+                currentActualPrevStepId = step.id;
+                currentStepRetryCount = 0;
                 continue;
               }
             }
@@ -2370,6 +2502,9 @@ async function executePipeline(
         }
       }
 
+      currentEntryTransition = 'linear';
+      currentActualPrevStepId = step.id;
+      currentStepRetryCount = 0;
       stepIdx += 1;
     }
 
@@ -3260,6 +3395,13 @@ export function takeoverRun(
   run.triggerAuditorFixRequested = false;
   run.controlRevision = (run.controlRevision ?? 0) + 1;
   run.currentStepId = pipeline.steps[0].id;
+  const takeoverCont = ensureContinuationState(run);
+  takeoverCont.currentRound = run.round;
+  takeoverCont.currentStepId = pipeline.steps[0].id;
+  takeoverCont.entryTransition = 'loop_back';
+  takeoverCont.actualPrevStepId =
+    takeoverCont.lastAudit?.stepId ?? takeoverCont.prevOutput?.stepId;
+  takeoverCont.stepRetryCount = 0;
   run.status = 'running';
   run.error = undefined;
   run.errorInfo = undefined;
@@ -3342,8 +3484,9 @@ export function retryRun(
       throw new ValidationError(`任务「${orig.id}」的冻结工作流快照不包含任何执行步骤`, 400);
     }
 
+    const isContinueStage = options.mode === 'continue_stage' && orig.status !== 'review_failed';
     let initialStepIndex = 0;
-    if (options.mode === 'continue_stage' && orig.currentStepId && orig.status !== 'review_failed') {
+    if (isContinueStage && orig.currentStepId) {
       const idx = resolvedSteps.findIndex((s) => s.id === orig.currentStepId);
       if (idx >= 0) initialStepIndex = idx;
     }
@@ -3435,13 +3578,20 @@ export function retryRun(
       frozenPipeline.defaultTimeoutSec = undefined;
     }
 
-    // Preserve and validate upstream outputs across arbitrary consecutive retries (persisted in continuationState)
+    // Preserve and validate upstream outputs, runtime round & actual predecessor across arbitrary consecutive retries
     const {
+      resumeRound,
       continuationState: inheritedContinuationState,
       initialStepOutputs,
       initialPrevOutput,
       initialLastAudit,
-    } = resolveUpstreamContinuationForRetry(hub, orig, resolvedSteps, initialStepIndex);
+    } = resolveUpstreamContinuationForRetry(
+      hub,
+      orig,
+      resolvedSteps,
+      initialStepIndex,
+      isContinueStage
+    );
 
     const now = new Date().toISOString();
     const newInput = options.editedInput?.trim() || orig.input;
@@ -3477,7 +3627,7 @@ export function retryRun(
       testCommand: orig.testCommand ?? snap.policy.testCommand,
       status: 'running',
       currentStepId: resolvedSteps[initialStepIndex].id,
-      round: 1,
+      round: resumeRound,
       maxRounds: orig.maxRounds ?? snap.policy.maxRounds,
       messages: [],
       logs: [],
@@ -3547,18 +3697,20 @@ export function retryRun(
     nextRoles[failedStepId] = options.overrideAgentId.trim();
   }
 
+  const isContinueStage = options.mode === 'continue_stage' && orig.status !== 'review_failed';
   let initialStepIndex = 0;
-  if (options.mode === 'continue_stage' && orig.currentStepId && orig.status !== 'review_failed') {
+  if (isContinueStage && orig.currentStepId) {
     const idx = pipeline.steps.findIndex((s) => s.id === orig.currentStepId);
     if (idx >= 0) initialStepIndex = idx;
   }
 
   const {
+    resumeRound,
     continuationState: inheritedContinuationState,
     initialStepOutputs,
     initialPrevOutput,
     initialLastAudit,
-  } = resolveUpstreamContinuationForRetry(hub, orig, pipeline.steps, initialStepIndex);
+  } = resolveUpstreamContinuationForRetry(hub, orig, pipeline.steps, initialStepIndex, isContinueStage);
 
   extraNotes.push(
     '### 历史兼容恢复说明\n原任务创建于快照冻结机制之前（无冻结快照），本次已按当前工作流最新配置兼容恢复执行。'
@@ -3582,6 +3734,7 @@ export function retryRun(
       : orig.title,
     sourceRunId: orig.id,
     initialStepIndex,
+    initialRound: resumeRound,
     initialStepOutputs,
     initialPrevOutput,
     initialLastAudit,

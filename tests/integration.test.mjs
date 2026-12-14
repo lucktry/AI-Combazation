@@ -3562,6 +3562,318 @@ process.stdin.on('end', () => {
       fs.rmSync(ws29, { recursive: true, force: true });
       console.log('[test] PASS Scenario 29: P2.0.2 Consecutive Retry Persistence, Audit Inheritance, Restart & Legacy Safety');
     }
+
+    // =========================================================================
+    // Scenario 30: P2.0.3 Audit Loop-Back Continuation, Actual Predecessor & Round Budget
+    // =========================================================================
+    {
+      const ws30 = makeTempDir('combazation-ws30-');
+      await setMockCliAgent(
+        baseUrl,
+        'p30-prep',
+        'P30 Prep',
+        'prep',
+        "require('fs').appendFileSync('prep.log','x');console.log('PLAN_638')"
+      );
+      await setMockCliAgent(
+        baseUrl,
+        'p30-dev',
+        'P30 Dev',
+        'dev',
+        [
+          "const fs=require('fs'),inp=fs.readFileSync(0,'utf8');",
+          "const m=inp.match(/TRACE_R=(\\d+)\\/(\\d+)\\|PREV=([\\s\\S]*?)\\|AUD=([\\s\\S]*?)\\|PREP=([\\s\\S]*?)\\|END_TRACE/);",
+          "if(!m)throw Error('missing trace');",
+          "const [,round,limit,prev,last,prep]=m;",
+          "fs.appendFileSync('dev.log',JSON.stringify({round,limit,prev,last,prep})+'\\n');",
+          "const n=fs.readFileSync('dev.log','utf8').trim().split('\\n').length;",
+          "if(n===2||n===3)process.exit(4);",
+          "console.log('DEVELOPED_'+n);",
+        ].join('')
+      );
+      await setMockCliAgent(
+        baseUrl,
+        'p30-qa',
+        'P30 QA',
+        'qa',
+        [
+          "const fs=require('fs');",
+          "fs.appendFileSync('audit.log','x');",
+          "const n=fs.readFileSync('audit.log','utf8').length;",
+          "console.log(n===1?'[VERDICT: REJECT] FIX_483':fs.existsSync('rejectagain')?'[VERDICT: REJECT] STILL_BAD':'[VERDICT: APPROVE] DONE');",
+        ].join('')
+      );
+
+      for (const kind of ['first', 'middle', 'budget']) {
+        const steps = [
+          {
+            id: 'dev',
+            name: 'Dev',
+            stepType: 'work',
+            agentId: 'p30-dev',
+            promptTemplate:
+              kind === 'first'
+                ? 'TRACE_R={{round}}/{{max_rounds}}|PREV={{prev_output}}|AUD={{last_audit}}|PREP=NONE|END_TRACE'
+                : 'TRACE_R={{round}}/{{max_rounds}}|PREV={{prev_output}}|AUD={{last_audit}}|PREP={{step.prep.output}}|END_TRACE',
+          },
+          {
+            id: 'qa',
+            name: 'QA',
+            stepType: 'audit',
+            agentId: 'p30-qa',
+            promptTemplate: 'Check: {{prev_output}}',
+            loopTargetStepId: 'dev',
+            maxRounds: 2,
+          },
+        ];
+        if (kind !== 'first') {
+          steps.unshift({
+            id: 'prep',
+            name: 'Prep',
+            stepType: 'work',
+            agentId: 'p30-prep',
+            promptTemplate: 'PREP {{input}}',
+          });
+        }
+        const pRes = await apiJson(baseUrl, '/api/pipelines', {
+          method: 'POST',
+          body: JSON.stringify({
+            id: `p30-loop-${kind}`,
+            name: `P30 Loop ${kind}`,
+            purpose: 'custom',
+            requiresDeliverableFiles: false,
+            defaultMaxRounds: 2,
+            defaultAutoFinalFix: false,
+            steps,
+          }),
+        });
+        assert.equal(pRes.status, 201);
+
+        const wsKind = path.join(ws30, kind);
+        fs.mkdirSync(wsKind, { recursive: true });
+        if (kind === 'budget') {
+          fs.writeFileSync(path.join(wsKind, 'rejectagain'), '1');
+        }
+        const r0Start = await apiJson(baseUrl, '/api/runs', {
+          method: 'POST',
+          body: JSON.stringify({ pipelineId: `p30-loop-${kind}`, workspaceDir: wsKind, input: 'loop-qa' }),
+        });
+        assert.equal(r0Start.status, 201);
+        let rCur = await waitForRunEnd(baseUrl, r0Start.data.run.id);
+        assert.equal(rCur.status, 'failed');
+        assert.equal(rCur.round, 2);
+        assert.equal(rCur.currentStepId, 'dev');
+        assert.equal(rCur.continuationState?.entryTransition, 'loop_back');
+        assert.equal(rCur.continuationState?.actualPrevStepId, 'qa');
+
+        for (let k = 0; k < 2; k += 1) {
+          const ret = await apiJson(baseUrl, `/api/runs/${rCur.id}/retry`, {
+            method: 'POST',
+            body: JSON.stringify({ mode: 'continue_stage' }),
+          });
+          assert.equal(ret.status, 201);
+          rCur = await waitForRunEnd(baseUrl, ret.data.run.id);
+          if (k === 0) {
+            assert.equal(rCur.status, 'failed');
+            assert.equal(rCur.round, 2);
+            assert.equal(rCur.continuationState?.stepRetryCount, 1);
+          }
+        }
+
+        const devCalls = fs
+          .readFileSync(path.join(wsKind, 'dev.log'), 'utf8')
+          .trim()
+          .split('\n')
+          .map((l) => JSON.parse(l));
+        const auditCount = fs.readFileSync(path.join(wsKind, 'audit.log'), 'utf8').length;
+        const prepCount = fs.existsSync(path.join(wsKind, 'prep.log'))
+          ? fs.readFileSync(path.join(wsKind, 'prep.log'), 'utf8').length
+          : 0;
+
+        assert.equal(prepCount, kind === 'first' ? 0 : 1, `${kind}: prep must run at most once`);
+        assert.equal(auditCount, 2, `${kind}: must execute exactly 2 audits (no extra rework budget)`);
+        assert.equal(devCalls.length, 4, `${kind}: expected 4 dev invocations total`);
+        assert.equal(rCur.status, kind === 'budget' ? 'review_failed' : 'completed');
+        assert.equal(rCur.round, 2);
+
+        const retries = devCalls.slice(2, 4);
+        assert.ok(retries.every((x) => x.round === '2' && x.limit === '2'), `${kind}: round/limit must stay 2/2`);
+        assert.ok(retries.every((x) => x.prev === devCalls[1].prev && x.prev.includes('FIX_483')), `${kind}: prev_output must stay audit output`);
+        assert.ok(retries.every((x) => x.last === devCalls[1].last && x.last.includes('FIX_483')), `${kind}: last_audit must stay audit output`);
+        if (kind !== 'first') {
+          assert.ok(retries.every((x) => x.prep === 'PLAN_638'), `${kind}: step.prep.output must remain preserved`);
+        }
+      }
+
+      // 30D: Restart + deleted root ancestor + legacy loop-back & missing-parent 400 guard
+      const p30RestartDataDir = makeTempDir('combazation-p30-restart-');
+      const ws30d = path.join(ws30, 'restart-loop');
+      fs.mkdirSync(ws30d, { recursive: true });
+      let r0Id30;
+      let r1Id30;
+      const hub30R1 = spawn(process.execPath, [bundlePath, '--port', '0', '--data-dir', p30RestartDataDir, '--no-open'], {
+        cwd: rootDir,
+        windowsHide: true,
+      });
+      try {
+        const u1 = await waitForUrl(hub30R1);
+        await setMockCliAgent(
+          u1,
+          'p30r-prep',
+          'P30R Prep',
+          'prep',
+          "require('fs').appendFileSync('prep.log','x');console.log('PLAN_638')"
+        );
+        await setMockCliAgent(
+          u1,
+          'p30r-dev',
+          'P30R Dev',
+          'dev',
+          [
+            "const fs=require('fs'),inp=fs.readFileSync(0,'utf8');",
+            "const m=inp.match(/TRACE_R=(\\d+)\\/(\\d+)\\|PREV=([\\s\\S]*?)\\|AUD=([\\s\\S]*?)\\|END_TRACE/);",
+            "if(!m)throw Error('missing trace');",
+            "const [,round,limit,prev,last]=m;",
+            "fs.appendFileSync('dev.log',JSON.stringify({round,limit,prev,last})+'\\n');",
+            "const n=fs.readFileSync('dev.log','utf8').trim().split('\\n').length;",
+            "if(n===2||n===3)process.exit(4);",
+            "console.log('DEVELOPED_'+n);",
+          ].join('')
+        );
+        await setMockCliAgent(
+          u1,
+          'p30r-qa',
+          'P30R QA',
+          'qa',
+          "require('fs').appendFileSync('audit.log','x');console.log(require('fs').readFileSync('audit.log','utf8').length===1?'[VERDICT: REJECT] FIX_483':'[VERDICT: APPROVE] DONE')"
+        );
+        await apiJson(u1, '/api/pipelines', {
+          method: 'POST',
+          body: JSON.stringify({
+            id: 'p30r-loop-pipe',
+            name: 'P30R Loop Pipe',
+            purpose: 'custom',
+            requiresDeliverableFiles: false,
+            defaultMaxRounds: 2,
+            defaultAutoFinalFix: false,
+            steps: [
+              { id: 'prep', name: 'Prep', stepType: 'work', agentId: 'p30r-prep', promptTemplate: '{{input}}' },
+              { id: 'dev', name: 'Dev', stepType: 'work', agentId: 'p30r-dev', promptTemplate: 'TRACE_R={{round}}/{{max_rounds}}|PREV={{prev_output}}|AUD={{last_audit}}|END_TRACE' },
+              { id: 'qa', name: 'QA', stepType: 'audit', agentId: 'p30r-qa', promptTemplate: 'Check: {{prev_output}}', loopTargetStepId: 'dev', maxRounds: 2 },
+            ],
+          }),
+        });
+        const r0 = await waitForRunEnd(
+          u1,
+          (await apiJson(u1, '/api/runs', { method: 'POST', body: JSON.stringify({ pipelineId: 'p30r-loop-pipe', workspaceDir: ws30d, input: 'restart-loop' }) })).data.run.id
+        );
+        assert.equal(r0.status, 'failed');
+        assert.equal(r0.round, 2);
+        r0Id30 = r0.id;
+        const r1 = await waitForRunEnd(
+          u1,
+          (await apiJson(u1, `/api/runs/${r0Id30}/retry`, { method: 'POST', body: JSON.stringify({ mode: 'continue_stage' }) })).data.run.id
+        );
+        assert.equal(r1.status, 'failed');
+        assert.equal(r1.round, 2);
+        r1Id30 = r1.id;
+        const delR0 = await apiJson(u1, `/api/runs/${r0Id30}?permanent=true&confirmed=true`, { method: 'DELETE' });
+        assert.equal(delR0.status, 200);
+      } finally {
+        hub30R1.kill();
+        await new Promise((res) => hub30R1.once('exit', () => res()));
+      }
+
+      // Seed legacy loop-back records (valid parent vs missing parent) while Hub is stopped
+      const runsDir30 = path.join(p30RestartDataDir, 'runs');
+      const r1File30 = JSON.parse(fs.readFileSync(path.join(runsDir30, `${r1Id30}.json`), 'utf8'));
+      const legLoopRootId = 'run_p30_legacy_loop_root';
+      const legLoopChildId = 'run_p30_legacy_loop_child';
+      const legLoopMissingId = 'run_p30_legacy_loop_missing';
+      const baseLeg30 = {
+        ...structuredClone(r1File30),
+        pipelineSnapshot: undefined,
+        continuationState: undefined,
+        isLegacyCompat: true,
+        status: 'failed',
+        currentStepId: 'dev',
+        round: 2,
+        maxRounds: 2,
+      };
+      fs.writeFileSync(
+        path.join(runsDir30, `${legLoopRootId}.json`),
+        JSON.stringify({
+          ...baseLeg30,
+          id: legLoopRootId,
+          sourceRunId: undefined,
+          messages: [
+            { id: 'm30_1', runId: legLoopRootId, stepId: 'prep', round: 1, fromAgentId: 'p30r-prep', toAgentId: 'hub', role: 'assistant', content: 'PLAN_638', timestamp: new Date().toISOString() },
+            { id: 'm30_2', runId: legLoopRootId, stepId: 'dev', round: 1, fromAgentId: 'p30r-dev', toAgentId: 'hub', role: 'assistant', content: 'DEVELOPED_1', timestamp: new Date().toISOString() },
+            { id: 'm30_3', runId: legLoopRootId, stepId: 'qa', round: 1, fromAgentId: 'p30r-qa', toAgentId: 'hub', role: 'audit', verdict: 'REJECT', content: '[VERDICT: REJECT] FIX_483', timestamp: new Date().toISOString() },
+          ],
+        })
+      );
+      fs.writeFileSync(
+        path.join(runsDir30, `${legLoopChildId}.json`),
+        JSON.stringify({ ...baseLeg30, id: legLoopChildId, sourceRunId: legLoopRootId, messages: [] })
+      );
+      fs.writeFileSync(
+        path.join(runsDir30, `${legLoopMissingId}.json`),
+        JSON.stringify({ ...baseLeg30, id: legLoopMissingId, sourceRunId: 'run_missing_loop_parent_30', messages: [] })
+      );
+
+      const hub30R2 = spawn(process.execPath, [bundlePath, '--port', '0', '--data-dir', p30RestartDataDir, '--no-open'], {
+        cwd: rootDir,
+        windowsHide: true,
+      });
+      try {
+        const u2 = await waitForUrl(hub30R2);
+        // Restarted Hub continues r1 even with root r0 deleted
+        const r2 = await waitForRunEnd(
+          u2,
+          (await apiJson(u2, `/api/runs/${r1Id30}/retry`, { method: 'POST', body: JSON.stringify({ mode: 'continue_stage' }) })).data.run.id
+        );
+        assert.equal(r2.status, 'completed');
+        assert.equal(r2.round, 2);
+        const dev30d = fs.readFileSync(path.join(ws30d, 'dev.log'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+        assert.equal(dev30d.length, 4);
+        assert.equal(dev30d[3].round, '2');
+        assert.ok(dev30d[3].prev.includes('FIX_483') && dev30d[3].last.includes('FIX_483'));
+        assert.equal(fs.readFileSync(path.join(ws30d, 'prep.log'), 'utf8').length, 1);
+        assert.equal(fs.readFileSync(path.join(ws30d, 'audit.log'), 'utf8').length, 2);
+
+        // Legacy loop-back child recovers round 2 + audit prev_output/last_audit from parent messages
+        const legOk = await waitForRunEnd(
+          u2,
+          (await apiJson(u2, `/api/runs/${legLoopChildId}/retry`, { method: 'POST', body: JSON.stringify({ mode: 'continue_stage' }) })).data.run.id
+        );
+        assert.equal(legOk.status, 'completed');
+        assert.equal(legOk.round, 2);
+        const dev30dAfterLeg = fs.readFileSync(path.join(ws30d, 'dev.log'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+        assert.equal(dev30dAfterLeg.length, 5);
+        assert.equal(dev30dAfterLeg[4].round, '2');
+        assert.ok(dev30dAfterLeg[4].prev.includes('FIX_483') && dev30dAfterLeg[4].last.includes('FIX_483'));
+
+        // Legacy loop-back record with missing parent must reject with HTTP 400 (not fall back to prep or empty string)
+        const legMiss = await apiJson(u2, `/api/runs/${legLoopMissingId}/retry`, {
+          method: 'POST',
+          body: JSON.stringify({ mode: 'continue_stage' }),
+        });
+        assert.equal(legMiss.status, 400, 'Missing loop-back parent context must fail with HTTP 400');
+        assert.ok((legMiss.data?.error || '').includes('run_missing_loop_parent_30'));
+      } finally {
+        hub30R2.kill();
+        await new Promise((res) => hub30R2.once('exit', () => res()));
+        try {
+          fs.rmSync(p30RestartDataDir, { recursive: true, force: true });
+        } catch {
+          // Ignore Windows cleanup locks
+        }
+      }
+
+      fs.rmSync(ws30, { recursive: true, force: true });
+      console.log('[test] PASS Scenario 30: P2.0.3 Audit Loop-Back Continuation, Actual Predecessor & Round Budget');
+    }
   } finally {
     hubProc.kill();
   }
@@ -3615,7 +3927,7 @@ process.stdin.on('end', () => {
     }
   }
 
-  console.log('\nALL 29 REGRESSION SCENARIOS + P2.0.2 CONSECUTIVE RETRY + P2.0.1 EDGE/GATE + P1.6.2 STABILITY + V2 BINARY SMOKE TESTS PASSED!');
+  console.log('\nALL 30 REGRESSION SCENARIOS + P2.0.3 LOOP-BACK + P2.0.2 RETRY + P2.0.1 EDGE/GATE + P1.6.2 STABILITY + V2 BINARY SMOKE TESTS PASSED!');
 }
 
 runTests().catch((err) => {

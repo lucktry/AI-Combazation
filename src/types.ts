@@ -487,6 +487,11 @@ export interface PersistedStepOutput {
 
 export interface RunContinuationState {
   schemaVersion: 1;
+  currentRound?: number;
+  currentStepId?: string;
+  entryTransition?: 'start' | 'linear' | 'loop_back';
+  actualPrevStepId?: string;
+  stepRetryCount?: number;
   stepOutputs: Record<string, PersistedStepOutput>;
   byRound?: Record<string, Record<string, PersistedStepOutput>>;
   prevOutput?: {
