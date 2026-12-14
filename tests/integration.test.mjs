@@ -1856,6 +1856,165 @@ async function runTests() {
 
       console.log('[test] PASS Scenario 25: All live in-flight runtime round controls, finalization stops, persistence & guards');
     }
+
+    // P1.6.2 Scenario 26: Pause Persistence Across Active Subprocesses, Continue vs Add Semantics & Re-Takeover Batch Counting
+    {
+      await setMockCliAgent(
+        baseUrl,
+        'deepseek-fish',
+        '大肥鱼 DeepSeek',
+        '开发工程师',
+        "require('fs').appendFileSync('qa.txt','x');setTimeout(()=>console.log('dev step'),380);"
+      );
+      await setMockCliAgent(
+        baseUrl,
+        'gpt-astra',
+        'GPT 6.3 Astra',
+        '代码审计员',
+        "setTimeout(()=>console.log('[VERDICT: REJECT]\\nNeeds fix.'),350);",
+        { codexSandbox: 'read-only' }
+      );
+
+      async function waitPred26(runId, pred, timeoutMs = 20000) {
+        const deadline = Date.now() + timeoutMs;
+        while (Date.now() < deadline) {
+          const r = (await apiJson(baseUrl, `/api/runs/${runId}`)).data.run;
+          if (pred(r)) return r;
+          await new Promise((res) => setTimeout(res, 40));
+        }
+        throw new Error(`Timed out waiting for predicate on ${runId}`);
+      }
+
+      // 26a: Pause during active implement, audit, and auditor-fix -> stays paused > 1.2s after subprocess ends, single resume continues
+      for (const phase of ['implement', 'audit', 'auditor-fix']) {
+        const wsP = makeTempDir(`combazation-pause-${phase}-`);
+        const sP = await apiJson(baseUrl, '/api/runs', {
+          method: 'POST',
+          body: JSON.stringify({
+            pipelineId: 'dev-audit-loop',
+            workspaceDir: wsP,
+            input: `Pause check ${phase}`,
+            maxRoundsOverride: phase === 'audit' ? 2 : 1,
+            finalFixByAuditor: phase === 'auditor-fix',
+            ...(phase === 'auditor-fix' ? { maxFinalFixRoundsOverride: 1 } : {}),
+          }),
+        });
+        const rid = sP.data.run.id;
+        await waitPred26(rid, (r) => r.status === 'running' && r.currentStepId === phase);
+        const pRes = await apiJson(baseUrl, `/api/runs/${rid}/pause`, { method: 'POST', body: '{}' });
+        assert.equal(pRes.status, 200);
+        await new Promise((res) => setTimeout(res, 1100));
+        const held = (await apiJson(baseUrl, `/api/runs/${rid}`)).data.run;
+        assert.equal(held.status, 'paused', `${phase}: must remain paused after child subprocess finishes`);
+        assert.equal(held.currentStepId, phase, `${phase}: must not advance to next step while paused`);
+        if (phase === 'implement') assert.equal(held.round, 1);
+
+        const resRes = await apiJson(baseUrl, `/api/runs/${rid}/resume`, { method: 'POST', body: '{}' });
+        assert.equal(resRes.status, 200);
+        const doneP = await waitForRunEnd(baseUrl, rid, 25000);
+        assert.equal(doneP.status, 'review_failed');
+        fs.rmSync(wsP, { recursive: true, force: true });
+      }
+
+      // 26b: Stop early at 1/3 -> takeover extra_round keeps maxRounds === 3 and completes at 3/3
+      const wsRes = makeTempDir('combazation-resume-1of3-');
+      const rRes = (
+        await apiJson(baseUrl, '/api/runs', {
+          method: 'POST',
+          body: JSON.stringify({ pipelineId: 'dev-audit-loop', workspaceDir: wsRes, input: 'Resume 1/3', maxRoundsOverride: 3, finalFixByAuditor: false }),
+        })
+      ).data.run;
+      await waitPred26(rRes.id, (r) => r.status === 'running' && r.currentStepId === 'implement');
+      await apiJson(baseUrl, `/api/runs/${rRes.id}/round-control`, { method: 'POST', body: JSON.stringify({ action: 'stop_after_round' }) });
+      await waitForRunEnd(baseUrl, rRes.id);
+      const contRes = await apiJson(baseUrl, `/api/runs/${rRes.id}/takeover`, { method: 'POST', body: JSON.stringify({ action: 'extra_round' }) });
+      assert.equal(contRes.status, 200);
+      assert.equal(contRes.data.run.maxRounds, 3, 'Continuing with remaining rounds must keep maxRounds at 3');
+      const doneRes = await waitForRunEnd(baseUrl, rRes.id, 25000);
+      assert.equal(doneRes.maxRounds, 3);
+      assert.equal(doneRes.round, 3);
+      assert.equal(fs.readFileSync(path.join(wsRes, 'qa.txt'), 'utf8').length, 3);
+      fs.rmSync(wsRes, { recursive: true, force: true });
+
+      // 26c: Exhausted 1/1 -> add_round (max=2) -> takeover extra_round runs ONLY 1 more round (total 2/2)
+      const wsAdd = makeTempDir('combazation-add-then-cont-');
+      const rAdd = (
+        await apiJson(baseUrl, '/api/runs', {
+          method: 'POST',
+          body: JSON.stringify({ pipelineId: 'dev-audit-loop', workspaceDir: wsAdd, input: 'Add then continue', maxRoundsOverride: 1, finalFixByAuditor: false }),
+        })
+      ).data.run;
+      await waitForRunEnd(baseUrl, rAdd.id);
+      await apiJson(baseUrl, `/api/runs/${rAdd.id}/round-control`, { method: 'POST', body: JSON.stringify({ action: 'add_round' }) });
+      const contAdd = await apiJson(baseUrl, `/api/runs/${rAdd.id}/takeover`, { method: 'POST', body: JSON.stringify({ action: 'extra_round' }) });
+      assert.equal(contAdd.data.run.maxRounds, 2);
+      const doneAdd = await waitForRunEnd(baseUrl, rAdd.id, 25000);
+      assert.equal(doneAdd.maxRounds, 2);
+      assert.equal(doneAdd.round, 2);
+      assert.equal(fs.readFileSync(path.join(wsAdd, 'qa.txt'), 'utf8').length, 2);
+      fs.rmSync(wsAdd, { recursive: true, force: true });
+
+      // 26d: Cap 10 enforcement (1/10 keep max=10; exhausted 10/10 rejects extra_round with HTTP 400, never 11)
+      const ws10 = makeTempDir('combazation-cap10-');
+      const r10 = (
+        await apiJson(baseUrl, '/api/runs', {
+          method: 'POST',
+          body: JSON.stringify({ pipelineId: 'dev-audit-loop', workspaceDir: ws10, input: 'Cap 10 test', maxRoundsOverride: 10, finalFixByAuditor: false }),
+        })
+      ).data.run;
+      await waitPred26(r10.id, (r) => r.status === 'running' && r.currentStepId === 'implement');
+      await apiJson(baseUrl, `/api/runs/${r10.id}/round-control`, { method: 'POST', body: JSON.stringify({ action: 'stop_after_round' }) });
+      await waitForRunEnd(baseUrl, r10.id);
+      const cont10 = await apiJson(baseUrl, `/api/runs/${r10.id}/takeover`, { method: 'POST', body: JSON.stringify({ action: 'extra_round' }) });
+      assert.equal(cont10.status, 200);
+      assert.equal(cont10.data.run.maxRounds, 10);
+      await apiJson(baseUrl, `/api/runs/${r10.id}/round-control`, { method: 'POST', body: JSON.stringify({ action: 'stop_after_round' }) });
+      await waitForRunEnd(baseUrl, r10.id);
+
+      // Verify exhausted 10/10 rejects extra_round with HTTP 400 and never bumps to 11
+      await setMockCliAgent(baseUrl, 'deepseek-fish', '大肥鱼 DeepSeek', '开发工程师', "console.log('fast dev');");
+      await setMockCliAgent(baseUrl, 'gpt-astra', 'GPT 6.3 Astra', '代码审计员', "console.log('[VERDICT: REJECT]\\nNo');", { codexSandbox: 'read-only' });
+      const r10Full = (
+        await apiJson(baseUrl, '/api/runs', {
+          method: 'POST',
+          body: JSON.stringify({ pipelineId: 'dev-audit-loop', workspaceDir: ws10, input: 'Exhaust 10', maxRoundsOverride: 10, finalFixByAuditor: false }),
+        })
+      ).data.run;
+      const done10Full = await waitForRunEnd(baseUrl, r10Full.id, 30000);
+      assert.equal(done10Full.round, 10);
+      assert.equal(done10Full.maxRounds, 10);
+      const over10 = await apiJson(baseUrl, `/api/runs/${r10Full.id}/takeover`, { method: 'POST', body: JSON.stringify({ action: 'extra_round' }) });
+      assert.equal(over10.status, 400, 'Exhausted 10/10 must reject extra_round instead of bumping to 11');
+      await setMockCliAgent(baseUrl, 'deepseek-fish', '大肥鱼 DeepSeek', '开发工程师', "require('fs').appendFileSync('qa.txt','x');setTimeout(()=>console.log('dev step'),380);");
+      await setMockCliAgent(baseUrl, 'gpt-astra', 'GPT 6.3 Astra', '代码审计员', "setTimeout(()=>console.log('[VERDICT: REJECT]\\nNeeds fix.'),350);", { codexSandbox: 'read-only' });
+
+      fs.rmSync(ws10, { recursive: true, force: true });
+
+      // 26e: Manual auditor re-takeover immediately leaves review_failed, preserves batch+cumulative history, never shows 2/1
+      const wsRetake = makeTempDir('combazation-retakeover-');
+      const rRetake = (
+        await apiJson(baseUrl, '/api/runs', {
+          method: 'POST',
+          body: JSON.stringify({ pipelineId: 'dev-audit-loop', workspaceDir: wsRetake, input: 'Re-takeover counts', maxRoundsOverride: 1, finalFixByAuditor: true, maxFinalFixRoundsOverride: 1 }),
+        })
+      ).data.run;
+      await waitForRunEnd(baseUrl, rRetake.id);
+      const tRes = await apiJson(baseUrl, `/api/runs/${rRetake.id}/takeover`, { method: 'POST', body: JSON.stringify({ action: 'auditor_fix' }) });
+      assert.equal(tRes.status, 200);
+      const immediate = (await apiJson(baseUrl, `/api/runs/${rRetake.id}`)).data.run;
+      assert.equal(immediate.status, 'running', 'Takeover must immediately leave review_failed into running');
+      const doneRetake = await waitForRunEnd(baseUrl, rRetake.id, 25000);
+      assert.equal(doneRetake.finalizationHistory.length, 2);
+      assert.equal(doneRetake.finalFixBatchCount, 2);
+      assert.equal(doneRetake.finalFixBatchExecuted, 1);
+      assert.ok(!/2\s*\/\s*1/.test(doneRetake.error || ''), `Error summary must NEVER show 2/1: ${doneRetake.error}`);
+      assert.ok(doneRetake.error.includes('本次审计官接管修复 1/1 轮（累计修复 2 轮）'));
+      const mdRetake = await (await fetch(`${baseUrl}/api/runs/${rRetake.id}/export`)).text();
+      assert.ok(mdRetake.includes('累计收尾') && mdRetake.includes('第 2 次接管'));
+      fs.rmSync(wsRetake, { recursive: true, force: true });
+
+      console.log('[test] PASS Scenario 26: Pause across phases, continue vs add semantics, cap 10 & re-takeover batch counts');
+    }
   } finally {
     hubProc.kill();
   }
@@ -1909,7 +2068,7 @@ async function runTests() {
     }
   }
 
-  console.log('\nALL 25 REGRESSION SCENARIOS + P1.6.1 LIVE CONTROLS + V2 BINARY SMOKE TESTS PASSED!');
+  console.log('\nALL 26 REGRESSION SCENARIOS + P1.6.2 STABILITY + V2 BINARY SMOKE TESTS PASSED!');
 }
 
 runTests().catch((err) => {

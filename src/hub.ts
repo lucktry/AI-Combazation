@@ -789,16 +789,20 @@ export class Hub extends EventEmitter {
     }
   }
 
+  isRunPaused(runId: string): boolean {
+    return Boolean(this.runControls.get(runId)?.paused);
+  }
+
   pauseRun(runId: string): boolean {
     const ctrl = this.runControls.get(runId);
     if (!ctrl) return false;
     ctrl.paused = true;
     const run = this.store.getRun(runId);
-    if (run && run.status === 'running') {
+    if (run && (run.status === 'running' || run.status === 'waiting_input')) {
       run.status = 'paused';
       run.updatedAt = new Date().toISOString();
       this.store.saveRun(run);
-      this.emit('run:updated', run);
+      this.emit('run:updated', structuredClone(run));
     }
     return true;
   }
@@ -814,7 +818,7 @@ export class Hub extends EventEmitter {
       run.status = 'running';
       run.updatedAt = new Date().toISOString();
       this.store.saveRun(run);
-      this.emit('run:updated', run);
+      this.emit('run:updated', structuredClone(run));
     }
     return true;
   }
@@ -852,6 +856,13 @@ export class Hub extends EventEmitter {
   async waitIfPaused(runId: string): Promise<void> {
     const ctrl = this.runControls.get(runId);
     if (!ctrl || !ctrl.paused) return;
+    const run = this.store.getRun(runId);
+    if (run && (run.status === 'running' || run.status === 'waiting_input')) {
+      run.status = 'paused';
+      run.updatedAt = new Date().toISOString();
+      this.store.saveRun(run);
+      this.emit('run:updated', structuredClone(run));
+    }
     await new Promise<void>((resolve) => {
       ctrl.resumeWaiters.push(resolve);
     });

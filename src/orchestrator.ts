@@ -635,9 +635,12 @@ function pullLatestControlState(hub: Hub, run: RunRecord): RunRecord | undefined
 function syncAndSaveRun(
   hub: Hub,
   run: RunRecord,
-  opts?: { writeControl?: boolean; clearTriggerAuditorFix?: boolean }
+  opts?: { writeControl?: boolean; clearTriggerAuditorFix?: boolean; allowStatusTransition?: boolean }
 ): void {
   const latest = hub.store.getRun(run.id);
+  const isTerminalStatus = (s: RunRecord['status']): boolean =>
+    s === 'completed' || s === 'aborted' || s === 'failed' || s === 'review_failed';
+
   if (latest) {
     run.logs = latest.logs;
     if (latest.contextText && latest.contextText.length > (run.contextText || '').length) {
@@ -651,12 +654,15 @@ function syncAndSaveRun(
       run.deletedAt = latest.deletedAt;
     }
 
-    if (opts?.writeControl) {
+    if (opts?.writeControl && !opts?.allowStatusTransition) {
       // User control writes only update control fields + control history, never rewinding live execution progress
       run.status = latest.status;
       run.currentStepId = latest.currentStepId;
       run.round = latest.round;
       run.finalFixRound = latest.finalFixRound;
+      run.finalFixBatchCount = latest.finalFixBatchCount;
+      run.finalFixBatchSource = latest.finalFixBatchSource;
+      run.finalFixBatchExecuted = latest.finalFixBatchExecuted;
       if (latest.finalizationHistory && latest.finalizationHistory.length > (run.finalizationHistory || []).length) {
         run.finalizationHistory = latest.finalizationHistory;
       }
@@ -669,7 +675,7 @@ function syncAndSaveRun(
       if (latest.finalOutput && !run.finalOutput) run.finalOutput = latest.finalOutput;
       if (latest.error !== undefined && run.status !== 'running') run.error = latest.error;
       if (latest.errorInfo && run.status !== 'running') run.errorInfo = latest.errorInfo;
-    } else {
+    } else if (!opts?.writeControl) {
       if ((latest.controlRevision ?? 0) > (run.controlRevision ?? 0)) {
         applyControlFields(run, latest);
       }
@@ -680,9 +686,19 @@ function syncAndSaveRun(
   } else if (opts?.clearTriggerAuditorFix) {
     run.triggerAuditorFixRequested = false;
   }
+
+  // Active pause request takes precedence over transient in-flight progress saves unless reaching terminal state
+  if (!isTerminalStatus(run.status) && !opts?.allowStatusTransition && hub.isRunPaused(run.id)) {
+    run.status = 'paused';
+  }
+
   run.updatedAt = new Date().toISOString();
   hub.store.saveRun(run);
-  hub.emit('run:updated', structuredClone(run));
+  const savedSnapshot = hub.store.getRun(run.id);
+  if (savedSnapshot?.errorInfo) {
+    run.errorInfo = savedSnapshot.errorInfo;
+  }
+  hub.emit('run:updated', savedSnapshot || structuredClone(run));
 }
 
 function validateRoundInt(val: unknown, label: string, min: number, max: number): number {
@@ -1213,8 +1229,13 @@ async function executePipeline(
         }
       }
 
+      await hub.waitIfPaused(run.id);
+      if (abortController.signal.aborted) {
+        throw new Error('Run aborted');
+      }
+
       run.currentStepId = step.id;
-      run.status = 'running';
+      run.status = hub.isRunPaused(run.id) ? 'paused' : 'running';
       syncAndSaveRun(hub, run);
 
       const initiatorObj = hub.store.getAgent(run.initiatorAgentId);
@@ -1541,6 +1562,10 @@ async function executePipeline(
           }
 
           if (run.triggerAuditorFixRequested && pipeline.id === 'dev-audit-loop') {
+            await hub.waitIfPaused(run.id);
+            if (abortController.signal.aborted) {
+              throw new Error('Run aborted');
+            }
             const maxFixRounds = Math.max(1, run.finalFixMaxRounds || 1);
             run.triggerAuditorFixRequested = false;
             run.finalFixByAuditor = true;
@@ -1558,15 +1583,35 @@ async function executePipeline(
               abortController,
               timeoutMs,
               timeoutOverrideMs,
+              batchSource: 'manual_takeover',
             });
           }
 
           if (run.round < run.maxRounds && step.loopTargetStepId) {
             const targetIdx = stepIndexById.get(step.loopTargetStepId);
             if (targetIdx !== undefined) {
-              run.round += 1;
-              stepIdx = targetIdx;
-              continue;
+              await hub.waitIfPaused(run.id);
+              if (abortController.signal.aborted) {
+                throw new Error('Run aborted');
+              }
+              pullLatestControlState(hub, run);
+              if (run.skipToManualReview || run.stopAfterCurrentRound) {
+                const stopReason = run.skipToManualReview
+                  ? '已按人工指令跳过后续返工，进入人工验收阶段。'
+                  : `已按人工指令在第 ${run.round} 轮完成后停止自动循环，等待人工处理。`;
+                run.status = 'review_failed';
+                run.error = `${stopReason}（最新门禁结果：${gate.reason}）`;
+                run.finalOutput = lastAudit;
+                run.delivery = buildDeliverySummary(hub, run);
+                syncAndSaveRun(hub, run);
+                hub.emit('run:attention', { runId: run.id, title: run.title, status: run.status, error: run.error });
+                return structuredClone(run);
+              }
+              if (run.round < run.maxRounds) {
+                run.round += 1;
+                stepIdx = targetIdx;
+                continue;
+              }
             }
           }
           const maxFixRounds = run.finalFixMaxRounds ?? 2;
@@ -1575,6 +1620,10 @@ async function executePipeline(
             maxFixRounds > 0 &&
             pipeline.id === 'dev-audit-loop'
           ) {
+            await hub.waitIfPaused(run.id);
+            if (abortController.signal.aborted) {
+              throw new Error('Run aborted');
+            }
             return await runFinalizationLoop({
               hub,
               run,
@@ -1587,6 +1636,7 @@ async function executePipeline(
               abortController,
               timeoutMs,
               timeoutOverrideMs,
+              batchSource: 'auto',
             });
           }
           pushLoopAlert(hub, run, {
@@ -1643,6 +1693,8 @@ async function runFinalizationLoop(params: {
   abortController: AbortController;
   timeoutMs: number;
   timeoutOverrideMs?: number;
+  batchSource?: 'auto' | 'manual_takeover';
+  batchIndex?: number;
 }): Promise<RunRecord> {
   const {
     hub,
@@ -1674,6 +1726,12 @@ async function runFinalizationLoop(params: {
 
   run.finalFixMaxRounds = initialMaxFixRounds;
   run.finalizationHistory = Array.isArray(run.finalizationHistory) ? run.finalizationHistory : [];
+  const batchSource: 'auto' | 'manual_takeover' = params.batchSource || 'auto';
+  const batchIndex =
+    params.batchIndex ?? (run.finalFixBatchCount || (run.finalizationHistory.length > 0 ? 1 : 0)) + 1;
+  run.finalFixBatchCount = batchIndex;
+  run.finalFixBatchSource = batchSource;
+  run.finalFixBatchExecuted = 0;
 
   const reviewerAgentId = run.finalReviewerAgentId?.trim() || auditorAgent.id;
   const configuredReviewer = hub.store.getAgent(reviewerAgentId) || auditorAgent;
@@ -1719,7 +1777,7 @@ async function runFinalizationLoop(params: {
     }
     run.finalFixRound = fixRound;
     run.currentStepId = 'auditor-fix';
-    run.status = 'running';
+    run.status = hub.isRunPaused(run.id) ? 'paused' : 'running';
     run.error = undefined;
     syncAndSaveRun(hub, run);
 
@@ -1856,6 +1914,10 @@ async function runFinalizationLoop(params: {
     }
 
     // 3. Independent read-only final re-audit in a brand-new session
+    await hub.waitIfPaused(run.id);
+    if (abortController.signal.aborted) {
+      throw new Error('Run aborted');
+    }
     run.currentStepId = 'final-audit';
     syncAndSaveRun(hub, run);
 
@@ -2062,9 +2124,13 @@ async function runFinalizationLoop(params: {
       timestamp: new Date().toISOString(),
     });
 
+    const totalFixIndex = run.finalizationHistory.length + 1;
     const record: FinalizationRoundRecord = {
       fixRound,
       maxFixRounds: liveMaxFix,
+      batchIndex,
+      batchSource,
+      totalFixIndex,
       fixerAgentId: auditorAgent.id,
       fixerAgentName: auditorAgent.name,
       fixSummary: fixResult.content.slice(0, 600),
@@ -2079,6 +2145,7 @@ async function runFinalizationLoop(params: {
       gateReason: gate.reason,
       timestamp: new Date().toISOString(),
     };
+    run.finalFixBatchExecuted = fixRound;
     run.finalizationHistory.push(record);
 
     if (gate.passed) {
@@ -2102,7 +2169,7 @@ async function runFinalizationLoop(params: {
         ? `已按人工指令跳过收尾第 ${fixRound} 轮后续自动修复，进入人工验收阶段。`
         : `已按人工指令在审计官收尾第 ${fixRound} 轮复审完成后停止自动收尾，等待人工处理。`;
       run.status = 'review_failed';
-      run.error = `${stopReason}（最新门禁结果：${lastGateReason}）`;
+      run.error = `${stopReason}（本次收尾 ${fixRound}/${liveMaxFix} 轮，累计修复 ${run.finalizationHistory.length} 轮；最新门禁结果：${lastGateReason}）`;
       run.finalOutput = currentAuditReport;
       run.delivery = buildDeliverySummary(hub, run);
       syncAndSaveRun(hub, run);
@@ -2123,9 +2190,14 @@ async function runFinalizationLoop(params: {
   }
 
   // Exhausted all finalization rounds: preserve all artifacts, history, tests, remaining issues, and release resources
-  const executedFinalRounds = run.finalizationHistory.length;
+  const executedBatchRounds = run.finalFixBatchExecuted || fixRound;
+  const batchMaxRounds = run.finalFixMaxRounds || initialMaxFixRounds;
+  const totalExecutedFinalRounds = run.finalizationHistory.length;
   run.status = 'review_failed';
-  run.error = `经过常规 ${run.round}/${run.maxRounds} 轮开发及 ${executedFinalRounds}/${run.finalFixMaxRounds || initialMaxFixRounds} 轮审计官自动收尾修复后仍未通过验收（${lastGateReason}），已保留全部文件、修改记录与测试结果，等待人工处理。`;
+  run.error =
+    batchIndex > 1
+      ? `本次审计官接管修复 ${executedBatchRounds}/${batchMaxRounds} 轮（累计修复 ${totalExecutedFinalRounds} 轮）后仍未通过验收（${lastGateReason}），已保留全部文件、修改记录与测试结果，等待人工处理。`
+      : `经过常规 ${run.round}/${run.maxRounds} 轮开发及 ${executedBatchRounds}/${batchMaxRounds} 轮审计官自动收尾修复后仍未通过验收（${lastGateReason}），已保留全部文件、修改记录与测试结果，等待人工处理。`;
   run.finalOutput = currentAuditReport;
   run.delivery = buildDeliverySummary(hub, run);
   syncAndSaveRun(hub, run);
@@ -2192,16 +2264,22 @@ export function takeoverRun(
       run.finalFixMaxRounds || hub.store.getSettings().defaultMaxFinalFixRounds || 2
     );
 
+    const nextBatchIndex = (run.finalFixBatchCount || (run.finalizationHistory?.length ? 1 : 0)) + 1;
     run.currentStepId = 'auditor-fix';
     run.status = 'running';
     run.error = undefined;
+    run.errorInfo = undefined;
     run.stopAfterCurrentRound = false;
     run.skipToManualReview = false;
     run.triggerAuditorFixRequested = false;
     run.finalFixByAuditor = true;
     run.finalFixMaxRounds = maxFixRounds;
+    run.finalFixBatchCount = nextBatchIndex;
+    run.finalFixBatchSource = 'manual_takeover';
+    run.finalFixBatchExecuted = 0;
+    run.finalFixRound = 0;
     run.controlRevision = (run.controlRevision ?? 0) + 1;
-    syncAndSaveRun(hub, run, { writeControl: true });
+    syncAndSaveRun(hub, run, { writeControl: true, allowStatusTransition: true });
 
     const completion = (async () => {
       await hub.acquireWorkspaceSlot(run.id, run.workspaceDir, abortController.signal);
@@ -2218,6 +2296,8 @@ export function takeoverRun(
         abortController,
         timeoutMs,
         timeoutOverrideMs: undefined,
+        batchSource: 'manual_takeover',
+        batchIndex: nextBatchIndex,
       });
     })()
       .catch((err) => {
@@ -2289,17 +2369,27 @@ export function takeoverRun(
     });
   }
 
-  run.round += 1;
-  run.maxRounds = Math.max(run.maxRounds + 1, run.round);
+  if (run.round < run.maxRounds) {
+    run.round += 1;
+    run.maxRounds = Math.min(10, run.maxRounds);
+  } else {
+    if (run.maxRounds >= 10) {
+      throw new ValidationError('已达到最大开发轮次上限 10 轮，不能继续追加；请基于当前成果发起新任务。');
+    }
+    run.round += 1;
+    run.maxRounds = Math.min(10, run.round);
+  }
   run.stopAfterCurrentRound = false;
   run.skipToManualReview = false;
   run.triggerAuditorFixRequested = false;
   run.controlRevision = (run.controlRevision ?? 0) + 1;
+  run.currentStepId = pipeline.steps[0].id;
   run.status = 'running';
   run.error = undefined;
+  run.errorInfo = undefined;
   run.updatedAt = new Date().toISOString();
   hub.store.saveRun(run);
-  hub.emit('run:updated', structuredClone(run));
+  hub.emit('run:updated', hub.store.getRun(run.id) || structuredClone(run));
 
   const abortController = new AbortController();
   const completion = executePipeline(
@@ -3373,9 +3463,16 @@ export function formatRunAsMarkdown(hub: Hub, run: RunRecord): string {
 
   if (run.delivery?.finalizationHistory?.length) {
     lines.push('## 自动收尾接管记录');
-    for (const fh of run.delivery.finalizationHistory) {
+    const totalCount = run.delivery.finalizationHistory.length;
+    if ((run.finalFixBatchCount || 0) > 1) {
       lines.push(
-        `- **收尾第 ${fh.fixRound}/${fh.maxFixRounds} 轮**：修复成员 ${fh.fixerAgentName} → 独立复审 ${fh.reviewerAgentName}（结论：${fh.reviewVerdict || '未识别'}，门禁：${fh.gatePassed ? '通过' : `未通过：${fh.gateReason || ''}`}）`
+        `- **累计收尾**：共 ${totalCount} 轮（最新第 ${run.finalFixBatchCount} 次接管 ${run.finalFixBatchExecuted || 0}/${run.finalFixMaxRounds || 1} 轮）`
+      );
+    }
+    for (const fh of run.delivery.finalizationHistory) {
+      const batchPrefix = fh.batchIndex && fh.batchIndex > 1 ? `第 ${fh.batchIndex} 次接管 · ` : '';
+      lines.push(
+        `- **${batchPrefix}收尾第 ${fh.fixRound}/${fh.maxFixRounds} 轮**：修复成员 ${fh.fixerAgentName} → 独立复审 ${fh.reviewerAgentName}（结论：${fh.reviewVerdict || '未识别'}，门禁：${fh.gatePassed ? '通过' : `未通过：${fh.gateReason || ''}`}）`
       );
     }
     lines.push('');

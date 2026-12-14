@@ -147,6 +147,9 @@ export interface FileChangeSummary {
 export interface FinalizationRoundRecord {
   fixRound: number;
   maxFixRounds: number;
+  batchIndex?: number;
+  batchSource?: 'auto' | 'manual_takeover';
+  totalFixIndex?: number;
   fixerAgentId: string;
   fixerAgentName: string;
   fixSummary: string;
@@ -384,6 +387,9 @@ export interface RunRecord {
   finalFixByAuditor?: boolean;
   finalFixRound?: number;
   finalFixMaxRounds?: number;
+  finalFixBatchCount?: number;
+  finalFixBatchSource?: 'auto' | 'manual_takeover';
+  finalFixBatchExecuted?: number;
   finalReviewerAgentId?: string;
   finalizationHistory?: FinalizationRoundRecord[];
   fileChanges?: FileChangeSummary;

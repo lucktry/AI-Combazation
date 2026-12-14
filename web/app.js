@@ -683,8 +683,14 @@
     switch (run.status) {
       case 'running':
         return { label: '执行中', badge: 'badge-primary', dot: 'dot-primary' };
-      case 'paused':
-        return { label: '已暂停', badge: 'badge-warning', dot: 'dot-warning' };
+      case 'paused': {
+        const busyOnThis = (state.agentStatuses || []).some((s) => s?.activeRunId === run.id);
+        return {
+          label: busyOnThis ? '正在暂停（当前步骤结束后暂停）' : '已暂停',
+          badge: 'badge-warning',
+          dot: 'dot-warning',
+        };
+      }
       case 'waiting_input':
         return { label: '等待人工处理', badge: 'badge-warning', dot: 'dot-warning' };
       case 'completed':
@@ -1920,17 +1926,35 @@
                     run.currentStepId === 'auditor-fix' || run.currentStepId === 'final-audit';
                   const finalRoundsDone = Array.isArray(run.finalizationHistory) ? run.finalizationHistory.length : 0;
                   const finalMax = run.finalFixMaxRounds || 0;
+                  const batchCount = run.finalFixBatchCount || (finalRoundsDone > 0 ? 1 : 0);
+                  const batchExecuted = run.finalFixBatchExecuted ?? (batchCount === 1 ? finalRoundsDone : 0);
                   const activeFixDisplay = isFinalPhase
-                    ? Math.max(run.finalFixRound || 1, finalRoundsDone)
+                    ? Math.max(run.finalFixRound || 1, run.status === 'running' ? batchExecuted + 1 : batchExecuted)
                     : finalRoundsDone;
+                  const endStatusLabel =
+                    run.status === 'completed'
+                      ? '已完成'
+                      : run.status === 'aborted'
+                        ? '已中止'
+                        : '等待人工处理';
                   const finalStatusText =
-                    !run.finalFixByAuditor || finalMax <= 0
-                      ? '未开启'
-                      : isFinalPhase
-                        ? `第 ${activeFixDisplay} / ${finalMax} 轮（进行中）`
-                        : finalRoundsDone > 0
-                          ? `第 ${finalRoundsDone} / ${finalMax} 轮`
-                          : `尚未开始，最多 ${finalMax} 轮`;
+                    run.status === 'running' && isFinalPhase
+                      ? batchCount > 1
+                        ? `本次接管 ${activeFixDisplay}/${finalMax} 轮（累计 ${finalRoundsDone} 轮，进行中）`
+                        : `第 ${activeFixDisplay} / ${finalMax} 轮（进行中）`
+                      : run.status === 'paused' && isFinalPhase
+                        ? `已暂停（本次收尾 ${activeFixDisplay}/${finalMax} 轮）`
+                        : !isActive && finalRoundsDone > 0
+                          ? batchCount > 1
+                            ? `本次接管 ${batchExecuted}/${finalMax} 轮，累计修复 ${finalRoundsDone} 轮，${endStatusLabel}`
+                            : run.finalFixBatchCount === 1
+                              ? `自动收尾 ${batchExecuted}/${finalMax} 轮，${endStatusLabel}`
+                              : `累计修复 ${finalRoundsDone} 轮，${endStatusLabel}`
+                          : !run.finalFixByAuditor || finalMax <= 0
+                            ? '未开启'
+                            : finalRoundsDone > 0
+                              ? `累计已修复 ${finalRoundsDone} 轮`
+                              : `尚未开始，最多 ${finalMax} 轮`;
                   const nextStageText =
                     run.status === 'completed'
                       ? '已完成交付'
@@ -1938,30 +1962,36 @@
                         ? '已中止'
                         : run.status === 'review_failed'
                           ? '等待人工处理或接管'
-                          : run.skipToManualReview
-                            ? '本轮完成后跳过后续自动循环，进入人工验收'
-                            : run.stopAfterCurrentRound
-                              ? isFinalPhase
-                                ? '本轮收尾复审完成后停止自动收尾'
-                                : '本轮审计完成后停止自动循环'
-                              : run.triggerAuditorFixRequested
-                                ? '本轮审计未通过后转由审计官接管收尾'
-                                : isFinalPhase
-                                  ? run.currentStepId === 'auditor-fix'
-                                    ? '独立只读最终复审'
-                                    : '根据复审结果交付或下一轮收尾'
-                                  : run.currentStepId === 'implement'
-                                    ? '自动测试与代码审计'
-                                    : run.currentStepId === 'audit'
-                                      ? '根据结论交付或下一轮返工'
-                                      : '继续执行';
+                          : run.status === 'paused'
+                            ? '等待人工点击继续后恢复'
+                            : run.skipToManualReview
+                              ? '本轮完成后跳过后续自动循环，进入人工验收'
+                              : run.stopAfterCurrentRound
+                                ? isFinalPhase
+                                  ? '本轮收尾复审完成后停止自动收尾'
+                                  : '本轮审计完成后停止自动循环'
+                                : run.triggerAuditorFixRequested
+                                  ? '本轮审计未通过后转由审计官接管收尾'
+                                  : isFinalPhase
+                                    ? run.currentStepId === 'auditor-fix'
+                                      ? '独立只读最终复审'
+                                      : '根据复审结果交付或下一轮收尾'
+                                    : run.currentStepId === 'implement'
+                                      ? '自动测试与代码审计'
+                                      : run.currentStepId === 'audit'
+                                        ? '根据结论交付或下一轮返工'
+                                        : '继续执行';
                   const activeStage = stages.find((s) => s.status === 'active') || stages.find((s) => s.status === 'paused');
+                  const currentStatusHint =
+                    run.status === 'review_failed'
+                      ? '等待人工处理'
+                      : stageStateLabel[activeStage?.status] || meta.label;
                   return `
                     <div class="run-round-control-bar">
                       <div style="display:flex;flex-wrap:wrap;gap:12px;align-items:center;font-size:12.5px;">
                         <span><strong>常规开发：</strong>第 ${run.round || 1} / ${run.maxRounds || 1} 轮</span>
                         <span><strong>自动收尾：</strong>${escapeHtml(finalStatusText)}</span>
-                        <span><strong>当前执行：</strong>${escapeHtml(currentAgent?.name || currentAgentId)}（${escapeHtml(stageStateLabel[activeStage?.status] || meta.label)}）</span>
+                        <span><strong>当前执行：</strong>${escapeHtml(currentAgent?.name || currentAgentId)}（${escapeHtml(currentStatusHint)}）</span>
                         <span><strong>下一阶段：</strong>${escapeHtml(nextStageText)}</span>
                         ${run.stopAfterCurrentRound ? `<span class="badge badge-warning">已设定本轮后停止</span>` : ''}
                         ${run.skipToManualReview ? `<span class="badge badge-warning">待进入人工验收</span>` : ''}
@@ -2021,10 +2051,16 @@
             <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
               <strong style="font-size:14px;display:inline-flex;align-items:center;gap:6px;">
                 ${icon('wrench', 'svg-icon-sm')}
-                自动收尾接管记录（已完成 ${run.finalizationHistory.length} / ${run.finalFixMaxRounds || 2} 轮收尾）
+                ${
+                  (run.finalFixBatchCount || 0) > 1
+                    ? `自动收尾接管记录（本次接管 ${run.finalFixBatchExecuted ?? 0}/${run.finalFixMaxRounds || 1} 轮 · 累计修复 ${run.finalizationHistory.length} 轮）`
+                    : run.finalFixBatchCount === 1
+                      ? `自动收尾接管记录（已完成 ${run.finalFixBatchExecuted ?? run.finalizationHistory.length}/${run.finalFixMaxRounds || 2} 轮收尾）`
+                      : `自动收尾接管记录（累计已修复 ${run.finalizationHistory.length} 轮）`
+                }
               </strong>
               <span class="badge ${run.status === 'completed' && !run.forceApproved ? 'badge-success' : 'badge-warning'}">
-                ${run.status === 'completed' && !run.forceApproved ? '独立复审通过' : '等待进一步处理'}
+                ${run.status === 'completed' && !run.forceApproved ? '独立复审通过' : isActive ? '收尾进行中' : '等待人工处理'}
               </span>
             </div>
             <div style="display:flex;flex-direction:column;gap:8px;">
@@ -2033,7 +2069,7 @@
                   (fh) => `
                 <div class="card-subtle" style="display:flex;flex-direction:column;gap:4px;font-size:13px;">
                   <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
-                    <strong>收尾第 ${fh.fixRound}/${fh.maxFixRounds} 轮：${escapeHtml(fh.fixerAgentName)} 修复 → ${escapeHtml(fh.reviewerAgentName)} 独立只读复审</strong>
+                    <strong>${fh.batchIndex && fh.batchIndex > 1 ? `第 ${fh.batchIndex} 次接管 · ` : ''}收尾第 ${fh.fixRound}/${fh.maxFixRounds} 轮：${escapeHtml(fh.fixerAgentName)} 修复 → ${escapeHtml(fh.reviewerAgentName)} 独立只读复审</strong>
                     <div style="display:flex;gap:6px;align-items:center;">
                       <span class="badge ${fh.testCommand ? (fh.testExitCode === 0 ? 'badge-success' : 'badge-error') : 'badge-muted'}">
                         ${fh.testCommand ? (fh.testExitCode === 0 ? '测试通过' : '测试未通过') : '未执行自动化测试'}
@@ -2068,10 +2104,23 @@
                     run.roleAssignments?.auditor ||
                     'gpt-astra';
                   const auditorName = getAgent(lastAuditAgentId)?.name || '审计官';
+                  const remainingRounds = Math.max(0, (run.maxRounds || 1) - (run.round || 1));
+                  const atMaxCap = (run.maxRounds || 1) >= 10 && remainingRounds === 0;
+                  const continueBtnLabel =
+                    remainingRounds > 0
+                      ? `按原上限继续（剩余 ${remainingRounds} 轮）`
+                      : atMaxCap
+                        ? '已达 10 轮上限'
+                        : '追加 1 轮并继续';
+                  const isBusy = state.takeoverBusyRunId === run.id;
                   primaryActionHtml = `
                     <div class="recovery-actions" style="align-items:center;">
-                      <button class="btn btn-primary btn-sm" onclick="window.appUI.takeoverAuditorFix(${jsArg(run.id)})">${icon('wrench', 'svg-icon-sm')}<span>审计官接管修复（${escapeHtml(auditorName)}）</span></button>
-                      <button class="btn btn-secondary btn-sm" onclick="window.appUI.takeoverExtraRound(${jsArg(run.id)})">${icon('refresh', 'svg-icon-sm')}<span>继续开发返工</span></button>
+                      <button class="btn btn-primary btn-sm" ${isBusy ? 'disabled' : ''} onclick="window.appUI.takeoverAuditorFix(${jsArg(run.id)})">${icon('wrench', 'svg-icon-sm')}<span>审计官接管修复（${escapeHtml(auditorName)}）</span></button>
+                      ${
+                        atMaxCap
+                          ? `<button class="btn btn-secondary btn-sm" onclick="window.appUI.continueFromRun(${jsArg(run.id)}, 'modify')">${icon('plus', 'svg-icon-sm')}<span>基于当前成果发起新任务</span></button>`
+                          : `<button class="btn btn-secondary btn-sm" ${isBusy ? 'disabled' : ''} onclick="window.appUI.takeoverExtraRound(${jsArg(run.id)})">${icon('refresh', 'svg-icon-sm')}<span>${continueBtnLabel}</span></button>`
+                      }
                       <details class="more-dropdown">
                         <summary class="btn btn-secondary btn-sm">更多操作 ▾</summary>
                         <div class="more-menu-panel">
@@ -5450,31 +5499,55 @@
     },
 
     async takeoverAuditorFix(runId) {
+      if (state.takeoverBusyRunId === runId) return;
+      state.takeoverBusyRunId = runId;
+      renderCurrentPage();
       try {
-        await api(`/api/runs/${encodeURIComponent(runId)}/takeover`, {
+        const res = await api(`/api/runs/${encodeURIComponent(runId)}/takeover`, {
           method: 'POST',
           body: JSON.stringify({
             action: 'auditor_fix',
             note: '请由审计模型直接在工作区修复上述审计未通过的问题并完成测试验证。',
           }),
         });
+        if (res.run) {
+          const idx = state.runs.findIndex((x) => x.id === runId);
+          if (idx >= 0) state.runs[idx] = res.run;
+        }
         await refreshStateSilent();
-        showToast('已切换由审计模型在原工作区亲自修改收尾', 'success');
+        showToast('已立即切换至审计官接管修复收尾', 'success');
       } catch (err) {
         showToast(err.message, 'error');
+      } finally {
+        state.takeoverBusyRunId = null;
+        renderCurrentPage();
       }
     },
 
     async takeoverExtraRound(runId) {
+      if (state.takeoverBusyRunId === runId) return;
+      state.takeoverBusyRunId = runId;
+      renderCurrentPage();
       try {
-        await api(`/api/runs/${encodeURIComponent(runId)}/takeover`, {
+        const res = await api(`/api/runs/${encodeURIComponent(runId)}/takeover`, {
           method: 'POST',
-          body: JSON.stringify({ action: 'extra_round', note: '用户确认追加返工轮次' }),
+          body: JSON.stringify({ action: 'extra_round', note: '用户确认继续开发返工' }),
         });
+        if (res.run) {
+          const idx = state.runs.findIndex((x) => x.id === runId);
+          if (idx >= 0) state.runs[idx] = res.run;
+        }
         await refreshStateSilent();
-        showToast('已追加返工轮次，AI 正在修复', 'success');
+        const r = res.run;
+        showToast(
+          r ? `已继续开发返工（当前第 ${r.round} / ${r.maxRounds} 轮）` : '已继续开发返工',
+          'success'
+        );
       } catch (err) {
         showToast(err.message, 'error');
+      } finally {
+        state.takeoverBusyRunId = null;
+        renderCurrentPage();
       }
     },
 
