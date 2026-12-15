@@ -1,6 +1,6 @@
 # AI Combazation 开发状态报告（DEVELOPMENT_STATUS）
 
-> 更新时间：2026-12-16 | 当前分支：`feat/v2-p2-1` | 最新功能代码提交：`9f90a8f` | 所属基线：P2.0.4 (`fea9f96`, `feat/v2-p2-0`) → P2.1-A（待 Codex 复验）
+> 更新时间：2026-12-16 | 当前分支：`feat/v2-p2-1` | 最新功能代码提交：`4bb00f7` | 所属基线：P2.0.4 (`fea9f96`, `feat/v2-p2-0`) → P2.1-A 第一轮修复（待 Codex 复验）
 
 ---
 
@@ -9,11 +9,12 @@
 | 项目 | 当前值 |
 |---|---|
 | **当前分支** | `feat/v2-p2-1`（基于已验收基线 `fea9f96` 创建，原 `feat/v2-p2-0` 完整保留；已推送至 `origin/feat/v2-p2-1`） |
-| **P2.1-A 功能提交 SHA-1** | `9f90a8f83cedd007d7d603d00ec9790990a655d0` (`feat(p2.1-a): decouple roles from vendors with 4-layer resolution and failure attribution`) |
+| **P2.1-A 初始功能提交** | `9f90a8f83cedd007d7d603d00ec9790990a655d0` (`feat(p2.1-a): decouple roles from vendors with 4-layer resolution and failure attribution`) |
+| **P2.1-A 第一轮修复提交** | `4bb00f779ff1b1d511bb3c5c9d571264c51c8580` (`fix(p2.1-a): safe migration backup, roundtable role resolution, clone fail-fast, and effort freeze`) |
 | **稳定前提基线** | `29db5ac` / `fea9f96`（P2.0.4 已通过 Codex 51/51 独立验收） |
 | **前期里程碑标签** | `v1.0.0` (`1f1db90`)、`v2.0-p1.6.2` (`2839c11`)（P2.1-A 暂未创建稳定标签，待 Codex 复验） |
 | **V2 单文件产物** | `dist/ai-combazation-v2.exe` |
-| **产物大小 / SHA-256** | `94,978,560` 字节（90.58 MB） / `C8063A9C488CDC85F33149E789C3D885E98A5856E26AA6C2C84E4494D3B4DC3E` |
+| **产物大小 / SHA-256** | `94,984,192` 字节（90.58 MB） / `858EDA3160581427CC916B66F7CB7BABDB39DA48D30F5C9D114EC3A79E0A90EA` |
 | **本机 Hub 运行状态** | 未改动默认 `18765` Hub 与宿主 `--mcp-stdio` 进程；全部测试与浏览器验收均在独立 `--port` / `--data-dir` 隔离运行 |
 
 ---
@@ -33,7 +34,7 @@
 | **P2.0.2 连续恢复上下文持久化** | `4a075da` (✅ 已完成) | 持久化 `RunContinuationState`（按步骤/轮次保存上游与审计输出），支持任意次连续 `continue_stage`、重启恢复、旧任务有界 `sourceRunId` 追溯与循环/缺失阻断 |
 | **P2.0.3 审计退回游标与轮次配额修复** | `fd1e342` (✅ 已完成) | 在 `RunContinuationState` 持久化运行态游标（`currentRound`、`currentStepId`、`entryTransition`、`actualPrevStepId`、`stepRetryCount`），统一恢复审计退回后的实际前驱 `{{prev_output}}`、`{{last_audit}}` 与真实轮次上限，区分单步重试与返工轮次 |
 | **P2.0.4 执行状态与恢复上下文隔离** | `29db5ac` / `fea9f96` (✅ Codex 已验收放行) | 节点进入原子化持久化（`commitStepEntry` + `stepPhase`）、`executionScopeId` / `runOrigin` 隔离上下文与游标一致性校验 |
-| **P2.1-A 角色自由分配与厂商解耦** | `9f90a8f` (**✅ 已完成，待 Codex 复验**) | 独立统筹师/架构师自由分配、互换与兼任；四级解析（`单步覆盖→任务→模板→项目→全局`）；三种绑定模式兼容；严格只读与传统模拟审计区分；冻结空提示词/未指定模型/真实能力；准备阶段失败精确归因（`lastFailure`）与换人弹窗修复；v2→v3 备份迁移 |
+| **P2.1-A 角色自由分配与厂商解耦** | `9f90a8f` → `4bb00f7` (**✅ 第一轮修复已完成，待 Codex 复验**) | 独立统筹师/架构师自由分配、互换与兼任；四级解析（`单步覆盖→任务→模板→项目→全局`）；内置圆桌主角色键优先与失效阻断；克隆失效 fail-fast 400；严格只读与传统模拟审计区分；冻结空提示词/未指定模型/未指定推理强度/真实能力；准备阶段失败精确归因（`lastFailure`）与换人弹窗修复；原子写删校验 v2→v3 备份防覆盖 |
 
 ---
 
@@ -98,14 +99,23 @@
    - 设置页、项目弹窗、工作流编辑器、工作台补齐独立 `统筹师` / `架构师` 分配与互换及生效来源徽标；工作台仅提交显式覆盖项；「更换执行成员并重试」弹窗明示目标节点与原失效成员，禁用原成员及不合格候选并禁空提交。
    - `loadOrSeedConfig` 升级 v2→v3 前自动创建 `config.v2.bak-<ts>.json` 备份，仅向存在成员种子写入 5 个 canonical 角色且二次启动幂等。
 
+4. **P2.1-A 第一轮验收问题修复（针对 Codex `9f90a8f` 复验，对应提交 `4bb00f7`）**：
+   - **P0 — `v2→v3` 备份失败覆盖原配置（[src/store.ts](file:///I:/Antigravity/Antigravity%20Project/AI%20Combazation/src/store.ts)）**：将 `fs.existsSync(this.configPath)` 与首次默认初始化彻底隔离；已有配置读/写/备份任意失败直接保留原件并抛出异常；`v2→v3` 先写临时备份并核验内容、原子重命名为 `config.v2.bak-<ts>.json` 后再写 v3。
+   - **P1 — 内置圆桌角色默认错位（[src/role-resolution.ts](file:///I:/Antigravity/Antigravity%20Project/AI%20Combazation/src/role-resolution.ts) / [web/app.js](file:///I:/Antigravity/Antigravity%20Project/AI%20Combazation/web/app.js)）**：拆分 `primaryTaskKeys` / `primaryLayerKeys` 与可选 `fallbackKeys`，全层级先解析正式主角色键（`two-ai-dialogue`：`architect / auditor / coordinator`），失效立即报错不绕过；仅当全层级未配主角色时才启用 `fallbackKeys`；统一前端 `resolveRolePreviewClient` 到 `resolveStepBindingClient` 并在发起时按当前协作模式过滤角色负载。
+   - **P1 — 内置克隆静默替身（[src/server.ts](file:///I:/Antigravity/Antigravity%20Project/AI%20Combazation/src/server.ts)）**：`POST /api/pipelines/:id/clone` 默认物化前置完整 `resolvePipelineStepBindings` 校验，失效立即返回 HTTP 400 明确报错，禁止吞掉异常并回退种子/首位成员。
+   - **P2 — `continue_stage` 推理强度漂移（[src/types.ts](file:///I:/Antigravity/Antigravity%20Project/AI%20Combazation/src/types.ts) / [src/pipeline-engine.ts](file:///I:/Antigravity/Antigravity%20Project/AI%20Combazation/src/pipeline-engine.ts) / [src/orchestrator.ts](file:///I:/Antigravity/Antigravity%20Project/AI%20Combazation/src/orchestrator.ts)）**：新增 `hasExplicitReasoningEffort` 冻结语义，`false` 时恢复阶段显式置空 `reasoningEffort` / `codexReasoningEffort` / `dshReasoningEffort`，不再继承成员实时默认。
+
 ---
 
-## 8. 最新实测验证结果（对应 `feat/v2-p2-1` 与当前 V2 EXE `C8063A9C...`）
+## 8. 最新实测验证结果（对应 `4bb00f7` 与当前 V2 EXE `858EDA31...`）
 
 | 验证项 | 命令 / 对象 | 结果 | 详情 |
 |---|---|---|---|
 | **TypeScript 类型检查** | `npx.cmd tsc --noEmit` | ✅ **0 错误** | 覆盖全部 `src/**/*.ts` |
 | **JS 语法检查** | `node --check web/app.js; node --check tests/integration.test.mjs` | ✅ **通过** | 无语法异常 |
+| **Codex P2.1-A 配置迁移** | `AI-Combazation-P21A-migration.mjs` | ✅ **2/2 通过 (`Mismatches: 0/2`)** | 对照升级 1 份备份 + 异常 EIO 时零改动原 v2 配置且抛出错误 |
+| **Codex P2.1-A 角色与克隆** | `AI-Combazation-P21A-roles.mjs` | ✅ **12/12 通过 (`Mismatches: 0/12`)** | 内置圆桌全局/任务/旧键/项目/实际执行、定制、失效阻断及克隆 400 均全绿 |
+| **Codex P2.1-A 参数冻结** | `AI-Combazation-P21A-freeze.mjs` | ✅ **4/4 通过 (`Mismatches: 0/4`)** | `continue_stage` 保持 `model-A` / 无系统提示词 / 无 `reasoning_effort` |
 | **Codex P2.1 成员归属预检** | `AI-Combazation-P21-identity.mjs` | ✅ **2/2 通过 (`Mismatches: 0/2`)** | 正向审计准备失败与退回开发准备失败均准确归因目标成员 |
 | **Codex 角色分配** | `AI-Combazation-role-check.mjs` | ✅ **4/4 通过** | 模板、交换、兼任、恢复默认 |
 | **Codex P203 成员校验恢复** | `AI-Combazation-P203-guard.mjs` | ✅ **4/4 通过** | 全绿 |
@@ -114,9 +124,9 @@
 | **Codex P201 连续恢复** | `AI-Combazation-P201-chain.mjs` | ✅ **3/3 通过** | 全绿 |
 | **Codex P20 边界测试** | `AI-Combazation-P20-edge.mjs` | ✅ **11/11 通过** | 全绿 |
 | **Codex P1.6 轮次控制** | `AI-Combazation-P16-rounds.mjs` | ✅ **8/8 通过** | 全绿 |
-| **Codex P1.6.1 恢复与暂停** | `AI-Combazation-P161-recovery.mjs` | ✅ **6/6 通过** | 9 份独立脚本合计 **53/53 全通过**（未修改任何脚本与断言） |
-| **项目集成回归测试** | `node tests/integration.test.mjs` | ✅ **Scenarios 0–32 + Bonus + EXE 冒烟与单实例全通过** | 新增 **Scenario 32（32A–32E）** 覆盖独立/互换/兼任+会话隔离、四级覆盖+混用+fail-fast、strictReadOnly/接管/空值冻结/PUT 保护、MCP/总结解耦+脱敏导出、v2→v3 备份与幂等 |
-| **隔离浏览器实测** | `http://127.0.0.1:18799`（独立临时 `--data-dir`） | ✅ **3/3 流程通过（0 控制台报错）** | 设置页 5 角色保存与统筹/架构互换重载持久化；工作台自定义 `role` 流程来源徽标与互换启动成功；准备失败 run (`ui-aud-broken`) 准确归因并经换人弹窗选 `ui-aud-backup` 恢复至 `completed` |
+| **Codex P1.6.1 恢复与暂停** | `AI-Combazation-P161-recovery.mjs` | ✅ **6/6 通过** | 12 份自动脚本合计 **71/71 全通过**（未修改任何脚本与断言） |
+| **Codex 浏览器圆桌实测** | `AI-Combazation-P21A-ui.mjs`（`http://127.0.0.1:62361/#/home`） | ✅ **1/1 通过 (`Mismatches: 0/1`, 0 控制台报错)** | 工作台三下拉默认显示 `qa-arch / qa-aud / qa-coord` 并实际按序完成 `run_d1048067b519` |
+| **项目集成回归测试** | `node tests/integration.test.mjs` | ✅ **Scenarios 0–32 + Bonus + EXE 冒烟与单实例全通过** | **Scenario 32（32A–32F）** 新增 **32F** 完整覆盖备份 EIO、圆桌角色优先级/互评不劫持/失效阻断、克隆 400 及空 `reasoningEffort` 恢复锁定 |
 
 ---
 

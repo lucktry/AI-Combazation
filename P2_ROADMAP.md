@@ -32,14 +32,14 @@
 
 | 主题 | 规则与实现约定 |
 |---|---|
-| **三种绑定模式兼容 (`legacy` / `fixed` / `role`)** | 1. **未声明 `bindingMode`（`legacy`）**：保留 P2.0 语义——`stepOverrides[step.id]` → `roleAssignments[step.id]` → 步骤固定 `step.agentId`；绝不在迁移时改写旧自定义模板为 `'fixed'`。<br>2. **显式 `'fixed'`**：仅接受 `stepOverrides[step.id]`，忽略 `roleAssignments` 与默认角色；原成员不存在时立即 fail-fast 报错。<br>3. **显式 `'role'`**：按 `stepOverrides[step.id]` → `roleAssignments`（按 `taskKeys` 与 `roleSlot`）→ `pipeline.defaultRoles[roleSlot]` → `project.defaultRoles[roleSlot]` → `settings.defaultRoles[roleSlot]` → 内置模板默认兜底，绝不让迁移残留 `agentId` 遮蔽项目/全局默认；工作台仅提交用户显式选择的覆盖项。 |
-| **旧模板克隆与步骤 ID 兼容** | `POST /api/pipelines/:id/clone` 复制内置 `role` 模板时，默认将各步骤物化为具体 `agentId`（`bindingMode: undefined`，保留 `roleSlot` 提示），保障依赖直接改 `step.agentId` 的 P2.0 客户端兼容；传 `preserveRoleBindings: true` 时保留 `bindingMode: 'role'`。步骤 ID 与角色同名（如 `coordinator`）或不同名均正确解析。 |
+| **三种绑定模式兼容 (`legacy` / `fixed` / `role`)** | 1. **未声明 `bindingMode`（`legacy`）**：保留 P2.0 语义——`stepOverrides[step.id]` → `roleAssignments[step.id]` → 步骤固定 `step.agentId`；绝不在迁移时改写旧自定义模板为 `'fixed'`。<br>2. **显式 `'fixed'`**：仅接受 `stepOverrides[step.id]`，忽略 `roleAssignments` 与默认角色；原成员不存在时立即 fail-fast 报错。<br>3. **显式 `'role'`**：先按「主角色键（如圆桌 `turn-a` 用 `architect/participant_a`、`roundtable-summary` 用 `coordinator`）」贯穿 `stepOverrides → roleAssignments → pipeline.defaultRoles → project.defaultRoles → settings.defaultRoles` 解析，命中任何有效或已失效配置均立即生效或 fail-fast 报错（绝不因 `architect`/`coordinator` 失效而静默切给 `developer`/`auditor`）；仅当所有层级均未配置任何主角色键时，才启用历史兜底键（`fallbackKeys`）；迁移残留 `agentId` 不得遮蔽项目/全局默认；工作台按当前模式过滤角色并仅提交显式覆盖值。 |
+| **旧模板克隆与步骤 ID 兼容** | `POST /api/pipelines/:id/clone` 复制内置 `role` 模板时，默认先执行严格解析并将各步骤物化为具体 `agentId`（`bindingMode: undefined`，保留 `roleSlot` 提示），若存在缺失/失效/不合规成员则直接返回 HTTP 400 明确报错，**绝不静默回退到种子/首位成员**；传 `preserveRoleBindings: true` 时保留 `bindingMode: 'role'` 并清空种子残留，在预览/执行前拦截失效绑定。步骤 ID 与角色同名或不同名均按上述规则解析。 |
 | **只读保护 vs 传统/模拟审计兼容** | 角色职责、审计判定与受控只读能力分别建模：`isStrictReadOnlyStep` 对 `code_review`、`caps.readOnly`、`step.readOnly === true`、`step.strictReadOnly === true`、`readonly-review` 强制要求真实只读能力（禁止 `generic` CLI 等降级或事后文件对比充当沙箱）；普通 `custom` / `dev-audit-loop` 非强制审计保留对普通/模拟 CLI 的兼容并诚实标注「未强制只读」；`testCommand` 由 Hub 独立执行，不受审计成员只读限制。 |
 | **接管修复与群聊总结解耦** | `takeoverRun` 按 `explicit auditorAgentId → 任务冻结审计节点 → 项目/全局 auditor` 解析且强制检验 `assertTakeoverWriteCapable`（无写入能力如无 FS 的 API/只读通道拒绝标为可本地修复）；`summarizeRunCollaboration` 按 `summarizerAgentId → 任务冻结协调者/参与成员 → 项目/全局 coordinator → 首选在线成员` 解析。 |
 | **同成员多职责会话隔离** | 运行期按 `agentId::stepId::ro|rw` 隔离下游 CLI 会话，只读/审计步骤强制 `freshSession: true`，避免复用可写会话做审计。 |
-| **空值冻结与失败归因** | `PipelineRunSnapshot` 显式冻结 `hasExplicitModel`、`hasExplicitSystemPrompt`（允许 `""` 冻结为空，恢复时绝不回退成成员当前默认）。`commitStepEntry` 与 `recordLastFailure` 记录 `stepPhase`（`preparing`/`dispatched`/`completed`），准备失败取该步骤冻结成员，不借用上游成员。 |
+| **空值冻结与失败归因** | `PipelineRunSnapshot` 显式冻结 `hasExplicitModel`、`hasExplicitReasoningEffort`、`hasExplicitSystemPrompt`（允许未指定模型、未指定推理强度与空提示词 `""` 冻结为空，`continue_stage` 恢复时绝不飘移为成员实时默认值）。`commitStepEntry` 与 `recordLastFailure` 记录 `stepPhase`（`preparing`/`dispatched`/`completed`），准备失败取该步骤冻结成员，不借用上游成员。 |
 | **MCP / REST 入口兼容** | 保留 `role_assignments`、`step_overrides`、`initiator_agent`、`reviewer`/`single`/`participant_a`/`participant_b` 等历史键并补充归属测试；未指定外部调用者统一记为 `'mcp-caller'`，与工作流统筹师解耦；REST 入口统一支持 camelCase。 |
-| **v2→v3 迁移与回滚** | `loadOrSeedConfig` 首次升级前原子写入 `config.v2.bak-<ts>.json`；仅种子写入 5 个 canonical 角色到真实存在的成员；二次重启幂等不重复创建备份或覆盖用户修改；回退时可恢复备份副本且不破坏新版 `runs/*.json`。 |
+| **v2→v3 迁移与回滚** | `loadOrSeedConfig` 仅在 `config.json` 尚未存在时创建默认初始化配置；已有配置读取/解析/备份任一步骤失败时直接抛出异常并**逐字节保留原 `config.json`**（绝不静默覆盖为默认 v3）。迁移前先写临时备份并校验内容、原子重命名为 `config.v2.bak-<ts>.json`，成功后才提交 v3，支持安全重试、二次启动幂等与备份回滚。 |
 
 #### P2.1-B1 与 P2.1-B2：图编译器与人工确认机制（📝 设计已修订、尚未实施）
 

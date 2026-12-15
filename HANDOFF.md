@@ -15,8 +15,8 @@
    git status; git log --oneline -n 5
    ```
 3. **当前所处卡点说明**：
-   - **P2.1-A（角色自由分配、厂商解耦与准备阶段失败归属修复）已开发完成、全量测试与隔离浏览器验证全部通过**（`feat/v2-p2-1`，功能提交 `9f90a8f`，V2 EXE 大小 `94,978,560` 字节，SHA-256 `C8063A9C488CDC85F33149E789C3D885E98A5856E26AA6C2C84E4494D3B4DC3E`）。
-   - **暂勿直接开工 P2.1-B1，暂未创建稳定标签**，等待用户通知 Codex 对 `9f90a8f` 复验通过后再按 **P2.1-B1 → P2.1-B2 → P2.1-C → P2.1-D** 顺序推进。
+   - **P2.1-A 第一轮修复（角色自由分配、圆桌解析、克隆拦截、备份原子保底与推理强度冻结）已开发完成、72/72 Codex 验收项与项目全量测试全部通过**（`feat/v2-p2-1`，功能提交 `4bb00f7`，V2 EXE 大小 `94,984,192` 字节，SHA-256 `858EDA3160581427CC916B66F7CB7BABDB39DA48D30F5C9D114EC3A79E0A90EA`）。
+   - **暂勿直接开工 P2.1-B1，暂未创建稳定标签**，等待用户通知 Codex 对 `4bb00f7` 复验通过后再按 **P2.1-B1 → P2.1-B2 → P2.1-C → P2.1-D** 顺序推进。
 
 ---
 
@@ -77,7 +77,11 @@ Start-Process -FilePath ".\dist\ai-combazation-v2.exe" -ArgumentList "--no-open"
 # 1. 项目官方集成回归套件（Scenarios 0–32 + Bonus + V2 EXE 冒烟与单实例唤醒）
 node "tests\integration.test.mjs"
 
-# 2. Codex 独立边界回归脚本（只读执行，严禁修改其断言与逻辑，合计 53 项）
+# 2. Codex 独立边界回归脚本（只读执行，严禁修改其断言与逻辑，合计 71 项自动 + 1 项浏览器圆桌）
+node "I:\mklink\Codex Download\Chat with Codex\AI-Combazation-P21A-migration.mjs" "I:\Antigravity\Antigravity Project\AI Combazation"
+node "I:\mklink\Codex Download\Chat with Codex\AI-Combazation-P21A-roles.mjs"
+node "I:\mklink\Codex Download\Chat with Codex\AI-Combazation-P21A-freeze.mjs"
+node "I:\mklink\Codex Download\Chat with Codex\AI-Combazation-P21A-ui.mjs"
 node "I:\mklink\Codex Download\Chat with Codex\AI-Combazation-P21-identity.mjs"
 node "I:\mklink\Codex Download\Chat with Codex\AI-Combazation-role-check.mjs"
 node "I:\mklink\Codex Download\Chat with Codex\AI-Combazation-P203-guard.mjs"
