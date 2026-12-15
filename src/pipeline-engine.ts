@@ -2,6 +2,11 @@ import crypto from 'node:crypto';
 import { evaluateAgentReadOnlyCapability, evaluateAgentWriteCapability, inferCollabMode } from './diagnostics';
 import { redactSecrets } from './model-discovery/types';
 import type { ResolvedStepBinding } from './role-resolution';
+import {
+  arePipelineStepsSemanticallyEqual,
+  compileWorkflowGraphToSteps,
+  normalizeWorkflowGraph,
+} from './workflow-graph';
 import type {
   AgentConfig,
   CollabMode,
@@ -238,6 +243,11 @@ export function normalizePipelineConfig(
     defaultTestCommand:
       raw.defaultTestCommand?.trim() || existing?.defaultTestCommand || undefined,
     defaultRoles: sanitizeRoleMap(raw.defaultRoles ?? existing?.defaultRoles),
+    ...(raw.graph !== undefined
+      ? { graph: normalizeWorkflowGraph(raw.graph) }
+      : existing?.graph && raw.steps === undefined
+        ? { graph: existing.graph }
+        : {}),
     createdAt: raw.createdAt || existing?.createdAt || now,
     updatedAt: raw.updatedAt || now,
   };
@@ -438,10 +448,17 @@ export function validatePipelineDefinition(
     }
 
     const rawType = String(step.stepType || '');
-    if (rawType !== 'work' && rawType !== 'audit' && rawType !== 'notify') {
+    if (rawType === 'human_gate') {
       errors.push(
-        `步骤「${sname}」使用了 P2.0 尚未支持的节点类型「${rawType}」（human_gate / 条件分支 / 并行节点将在后续里程碑开放）。`
+        `步骤「${sname}」为人工确认节点（human_gate），将在 P2.1-B2 开放运行；当前 P2.1-B1 已拒绝保存或运行该节点，禁止静默跳过确认。`
       );
+    } else if (rawType !== 'work' && rawType !== 'audit' && rawType !== 'notify') {
+      errors.push(
+        `步骤「${sname}」使用了 P2.1-B1 尚未支持的节点类型「${rawType}」（条件分支 / 并行节点将在后续里程碑开放）。`
+      );
+    }
+    if (rawType !== 'audit' && step.loopTargetStepId?.trim()) {
+      errors.push(`非审计步骤「${sname}」不允许配置退回目标「${step.loopTargetStepId.trim()}」`);
     }
 
     if (step.bindingMode === 'role') {
@@ -561,6 +578,28 @@ export function validatePipelineDefinition(
         }
       }
     }
+  }
+
+  // P2.1-B1: if graph is attached, verify topological compilation and semantic equivalence with steps
+  if (pipeline.graph !== undefined) {
+    const graphRes = compileWorkflowGraphToSteps(pipeline.graph, {
+      defaultMaxRounds: pipeline.defaultMaxRounds,
+    });
+    if (!graphRes.valid) {
+      for (const e of graphRes.errors) {
+        if (!errors.includes(e)) errors.push(e);
+      }
+    } else if (steps.length > 0) {
+      const eq = arePipelineStepsSemanticallyEqual(graphRes.steps, steps, {
+        defaultMaxRounds: pipeline.defaultMaxRounds,
+      });
+      if (!eq.equal) {
+        for (const d of eq.diffs) {
+          errors.push(`graph 与 steps 语义冲突：${d}`);
+        }
+      }
+    }
+    for (const w of graphRes.warnings) warnings.push(w);
   }
 
   return {

@@ -35,6 +35,10 @@ import {
   sanitizeCredentialRef,
   validatePipelineDefinition,
 } from './pipeline-engine';
+import {
+  arePipelineStepsSemanticallyEqual,
+  compileWorkflowGraphToSteps,
+} from './workflow-graph';
 import type {
   AgentConfig,
   AuditVerdict,
@@ -1631,6 +1635,29 @@ export function startPipelineRun(
   if (!pipeline.steps || pipeline.steps.length === 0) {
     throw new ValidationError(`工作流「${pipeline.name}」不包含任何执行步骤`, 400);
   }
+  const hasHumanGate =
+    pipeline.steps.some((s) => (s.stepType as string) === 'human_gate') ||
+    pipeline.graph?.nodes?.some((n) => n.kind === 'human_gate');
+  if (hasHumanGate) {
+    throw new ValidationError(
+      `工作流「${pipeline.name}」包含人工确认节点（human_gate），将在 P2.1-B2 开放运行；当前 P2.1-B1 已拒绝启动，禁止静默跳过确认。`,
+      400
+    );
+  }
+  if (pipeline.graph !== undefined) {
+    const graphRes = compileWorkflowGraphToSteps(pipeline.graph, {
+      defaultMaxRounds: pipeline.defaultMaxRounds,
+    });
+    if (!graphRes.valid) {
+      throw new ValidationError(graphRes.errors[0], 400);
+    }
+    const eq = arePipelineStepsSemanticallyEqual(graphRes.steps, pipeline.steps, {
+      defaultMaxRounds: pipeline.defaultMaxRounds,
+    });
+    if (!eq.equal) {
+      throw new ValidationError(`工作流「${pipeline.name}」图结构与步骤语义不一致：${eq.diffs[0]}`, 400);
+    }
+  }
   const pipelineVersion = pipeline.version ?? 1;
   if (
     params.expectedPipelineVersion !== undefined &&
@@ -1691,6 +1718,8 @@ export function startPipelineRun(
 
   const effectiveForValidation: PipelineConfig = {
     ...structuredClone(pipeline),
+    // Template graph vs template steps was already verified above; omit raw template graph on runtime-resolved steps
+    graph: undefined,
     steps: resolvedSteps,
   };
   const validation = validatePipelineDefinition(effectiveForValidation, allAgents);

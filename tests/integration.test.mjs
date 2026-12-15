@@ -5126,6 +5126,345 @@ if (stepTag === 'AUDIT1') {
       }
 
       console.log('[test] PASS Scenario 32: P2.1-A Free Roles, 4-Layer Precedence, Compatibility, Permissions, MCP/Summarize Decoupling & v3 Migration');
+
+      // =========================================================================
+      // P2.1-B1 Scenario 33: Bidirectional Workflow Graph Compiler & Guards (33A-33E)
+      // =========================================================================
+      const ws33 = makeTempDir('combazation-p33-b1-');
+      try {
+        // 33A: All 4 built-in templates round-trip (GET /:id/graph -> compile-graph) + Legacy/Fixed/Role execution parity
+        for (const bId of ['dev-audit-loop', 'two-ai-dialogue', 'direct-relay', 'code-review-only']) {
+          const gRes = await apiJson(baseUrl, `/api/pipelines/${bId}/graph`);
+          assert.equal(gRes.status, 200, `${bId} GET /graph must succeed`);
+          assert.equal(gRes.data.source, 'decompiled');
+          const cRes = await apiJson(baseUrl, '/api/pipelines/compile-graph', {
+            method: 'POST',
+            body: JSON.stringify({ graph: gRes.data.graph, validateAgents: false }),
+          });
+          assert.equal(cRes.status, 200, `${bId} compile-graph must succeed`);
+          assert.equal(cRes.data.steps.length, gRes.data.steps.length, `${bId} step count round-trip mismatch`);
+          for (let i = 0; i < gRes.data.steps.length; i++) {
+            const origS = gRes.data.steps[i];
+            const compS = cRes.data.steps[i];
+            assert.equal(compS.id, origS.id);
+            assert.equal(compS.stepType, origS.stepType);
+            assert.equal(compS.bindingMode, origS.bindingMode, `${bId} must preserve bindingMode`);
+            assert.equal(compS.roleSlot, origS.roleSlot, `${bId} must preserve roleSlot`);
+            assert.equal(compS.loopTargetStepId, origS.loopTargetStepId);
+            assert.equal(compS.maxRounds, origS.maxRounds);
+            assert.equal(compS.auditFormatRetryLimit, origS.auditFormatRetryLimit);
+            assert.equal(compS.approvePattern, origS.approvePattern);
+            assert.equal(compS.rejectPattern, origS.rejectPattern);
+            assert.equal(Boolean(compS.readOnly), Boolean(origS.readOnly));
+          }
+        }
+
+        // Real execution parity: Original custom workflow (legacy + fixed + role + overrides + testCommand + strictReadOnly + reject->approve) vs Graph-compiled clone
+        const trace33 = [];
+        const aud33Srv = http.createServer(async (req, res) => {
+          let b = '';
+          for await (const ch of req) b += ch;
+          const m = JSON.parse(b);
+          const sysMsg = m.messages.find((x) => x.role === 'system')?.content || '';
+          const audCount = trace33.filter((x) => x.who === 'aud').length + 1;
+          trace33.push({ who: 'aud', model: m.model, effort: m.reasoning_effort || '', sys: sysMsg });
+          const verdict = audCount % 2 === 1 ? 'CUSTOM_REJECT_TAG\nNeed v2 tweak' : 'CUSTOM_APPROVE_TAG\nAll good';
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ choices: [{ message: { content: verdict } }] }));
+        });
+        await new Promise((r) => aud33Srv.listen(0, '127.0.0.1', r));
+        try {
+          const aud33Port = aud33Srv.address().port;
+          const cliTrace33 = path.join(ws33, 'cli-trace.jsonl');
+          const devWsA = path.join(ws33, 'ws-a');
+          const devWsB = path.join(ws33, 'ws-b');
+          fs.mkdirSync(devWsA, { recursive: true });
+          fs.mkdirSync(devWsB, { recursive: true });
+          const mkCliCode = (who) => `
+const fs=require('fs'); let d=''; process.stdin.on('data',c=>d+=c);
+process.stdin.on('end',()=>{
+  fs.appendFileSync(${JSON.stringify(cliTrace33)}, JSON.stringify({who:${JSON.stringify(who)}, model:process.env.AI_COMBAZATION_MODEL||'', effort:process.env.AI_COMBAZATION_REASONING_EFFORT||''})+'\\n');
+  fs.writeFileSync('out33.txt', 'v-'+Date.now(), 'utf8');
+  console.log(${JSON.stringify(who)}+'_DONE');
+});`;
+          await setMockCliAgent(baseUrl, 'p33-legacy-dev', 'P33 Legacy Dev', '开发工程师', mkCliCode('legacy-dev'));
+          await setMockCliAgent(baseUrl, 'p33-fixed-prep', 'P33 Fixed Prep', '统筹师', mkCliCode('fixed-prep'));
+          await setMockCliAgent(baseUrl, 'p33-role-note', 'P33 Role Note', '通知者', mkCliCode('role-note'));
+          await apiJson(baseUrl, '/api/agents', {
+            method: 'POST',
+            body: JSON.stringify({
+              id: 'p33-ro-aud',
+              name: 'P33 RO Aud',
+              role: '审计官',
+              adapter: 'api',
+              systemPrompt: 'ORIG_AUD_SYS',
+              config: { apiFormat: 'openai', apiBaseUrl: `http://127.0.0.1:${aud33Port}/v1`, apiKey: 'sk-33', model: 'aud-base' },
+            }),
+          });
+          await apiJson(baseUrl, '/api/settings', {
+            method: 'PUT',
+            body: JSON.stringify({ defaultRoles: { coordinator: 'p33-role-note', developer: 'p33-legacy-dev', auditor: 'p33-ro-aud', architect: 'p33-fixed-prep', tester: 'p33-ro-aud' } }),
+          });
+
+          const origSteps33 = [
+            { id: 'prep', name: 'Fixed Prep', agentId: 'p33-fixed-prep', bindingMode: 'fixed', stepType: 'work', promptTemplate: 'PREP {{input}}', modelOverride: 'm-prep', reasoningEffortOverride: 'low', timeoutSec: 120, onFailure: 'continue' },
+            { id: 'dev', name: 'Legacy Dev', agentId: 'p33-legacy-dev', stepType: 'work', promptTemplate: 'DEV {{prev_output}}', systemPromptOverride: 'SYS_DEV', timeoutSec: 150 },
+            { id: 'qa', name: 'Strict Audit', agentId: 'p33-ro-aud', bindingMode: 'fixed', stepType: 'audit', strictReadOnly: true, promptTemplate: 'AUD {{prev_output}} {{test_results}}', approvePattern: '^CUSTOM_APPROVE_TAG', rejectPattern: '^CUSTOM_REJECT_TAG', loopTargetStepId: 'dev', maxRounds: 2, auditFormatRetryLimit: 1, modelOverride: 'm-aud-ovr', reasoningEffortOverride: 'high', systemPromptOverride: 'OVR_AUD_SYS', testCommand: `${JSON.stringify(process.execPath)} -e "process.exit(0)"` },
+            { id: 'done_note', name: 'Role Notify', agentId: '', bindingMode: 'role', roleSlot: 'coordinator', stepType: 'notify', promptTemplate: 'NOTE {{prev_output}}' },
+          ];
+          const createOrig33 = await apiJson(baseUrl, '/api/pipelines', {
+            method: 'POST',
+            body: JSON.stringify({ id: 'p33-orig-wf', name: 'P33 Orig WF', purpose: 'code_dev', defaultMaxRounds: 2, defaultAutoFinalFix: false, steps: origSteps33 }),
+          });
+          assert.equal(createOrig33.status, 201);
+
+          const dec33 = await apiJson(baseUrl, '/api/pipelines/decompile-graph', {
+            method: 'POST',
+            body: JSON.stringify({ pipelineId: 'p33-orig-wf' }),
+          });
+          assert.equal(dec33.status, 200);
+          assert.equal(dec33.data.graph.nodes.find((n) => n.id === 'dev')?.bindingMode, undefined, 'Legacy bindingMode must survive decompile');
+          assert.equal(dec33.data.graph.edges.find((e) => e.sourcePort === 'reject')?.maxRounds, 2);
+
+          // Save compiled copy ONLY from graph (no steps array in POST body!)
+          const createGraph33 = await apiJson(baseUrl, '/api/pipelines', {
+            method: 'POST',
+            body: JSON.stringify({
+              id: 'p33-graph-wf',
+              name: 'P33 Graph WF',
+              purpose: 'code_dev',
+              defaultAutoFinalFix: false,
+              graph: dec33.data.graph,
+            }),
+          });
+          assert.equal(createGraph33.status, 201);
+          assert.ok(createGraph33.data.pipeline.graph, 'Compiled graph must be persisted');
+          assert.equal(createGraph33.data.pipeline.steps[1].bindingMode, undefined);
+          assert.equal(createGraph33.data.pipeline.steps[2].strictReadOnly, true);
+          assert.equal(createGraph33.data.pipeline.steps[2].approvePattern, '^CUSTOM_APPROVE_TAG');
+          assert.equal(createGraph33.data.pipeline.steps[3].bindingMode, 'role');
+
+          // Run BOTH original & graph-compiled workflows and compare real traces
+          const rOrig = await waitForRunEnd(baseUrl, (await apiJson(baseUrl, '/api/runs', { method: 'POST', body: JSON.stringify({ pipelineId: 'p33-orig-wf', input: 'RUN_33A', workspaceDir: devWsA }) })).data.run.id);
+          const cliSliceA = fs.readFileSync(cliTrace33, 'utf8').trim().split(/\r?\n/).map((l) => JSON.parse(l));
+          fs.writeFileSync(cliTrace33, '', 'utf8');
+          const traceBeforeB = trace33.length;
+          const rGraph = await waitForRunEnd(baseUrl, (await apiJson(baseUrl, '/api/runs', { method: 'POST', body: JSON.stringify({ pipelineId: 'p33-graph-wf', input: 'RUN_33A', workspaceDir: devWsB }) })).data.run.id);
+          const cliSliceB = fs.readFileSync(cliTrace33, 'utf8').trim().split(/\r?\n/).map((l) => JSON.parse(l));
+
+          assert.equal(rOrig.status, 'completed');
+          assert.equal(rGraph.status, 'completed');
+          assert.deepEqual(cliSliceB, cliSliceA, 'Graph-compiled CLI calls & model/effort overrides must match original');
+          assert.deepEqual(trace33.slice(traceBeforeB), trace33.slice(0, traceBeforeB), 'Graph-compiled audit calls & overrides must match original');
+        } finally {
+          aud33Srv.close();
+        }
+
+        // 33B: Negative topology/port/budget/reserved/human_gate validation + runtime disk guard
+        const baseValidGraph = (await apiJson(baseUrl, '/api/pipelines/p33-graph-wf/graph')).data.graph;
+        const badCases = [
+          ['dup-node', { ...baseValidGraph, nodes: [...baseValidGraph.nodes, { ...baseValidGraph.nodes[1] }] }],
+          ['dup-edge', { ...baseValidGraph, edges: [...baseValidGraph.edges, { ...baseValidGraph.edges[0] }] }],
+          ['reserved-id', (() => { const g = structuredClone(baseValidGraph); g.nodes[1].id = 'hub'; g.edges.forEach((e) => { if (e.source === 'prep') e.source = 'hub'; if (e.target === 'prep') e.target = 'hub'; }); return g; })()],
+          ['work-reject-port', (() => { const g = structuredClone(baseValidGraph); g.edges.push({ id: 'e-bad', source: 'prep', sourcePort: 'reject', target: 'prep', targetPort: 'in', maxRounds: 2 }); return g; })()],
+          ['audit-out-port', (() => { const g = structuredClone(baseValidGraph); g.edges.find((e) => e.source === 'qa' && e.sourcePort === 'approve').sourcePort = 'out'; return g; })()],
+          ['dangling-edge', { ...baseValidGraph, edges: [...baseValidGraph.edges, { id: 'e-dangle', source: 'prep', sourcePort: 'out', target: 'no_node', targetPort: 'in' }] }],
+          ['unreachable-node', { ...baseValidGraph, nodes: [...baseValidGraph.nodes, { id: 'orphan', kind: 'work', name: 'Orphan', position: { x: 0, y: 0 }, agentId: 'p33-fixed-prep', promptTemplate: 'x' }] }],
+          ['illegal-branch', { ...baseValidGraph, edges: [...baseValidGraph.edges, { id: 'e-fork', source: 'prep', sourcePort: 'out', target: 'done_note', targetPort: 'in' }] }],
+          ['forward-cycle', (() => { const g = structuredClone(baseValidGraph); g.edges.find((e) => e.source === 'qa' && e.sourcePort === 'approve').target = 'prep'; return g; })()],
+          ['downstream-reject', (() => { const g = structuredClone(baseValidGraph); g.edges.find((e) => e.sourcePort === 'reject').target = 'done_note'; return g; })()],
+          ['budget-zero', (() => { const g = structuredClone(baseValidGraph); g.edges.find((e) => e.sourcePort === 'reject').maxRounds = 0; g.nodes.find((n) => n.id === 'qa').maxRounds = 0; return g; })()],
+          ['budget-over10', (() => { const g = structuredClone(baseValidGraph); g.edges.find((e) => e.sourcePort === 'reject').maxRounds = 11; g.nodes.find((n) => n.id === 'qa').maxRounds = 11; return g; })()],
+          ['human-gate', (() => { const g = structuredClone(baseValidGraph); g.nodes[1].kind = 'human_gate'; return g; })()],
+        ];
+        for (const [label, g] of badCases) {
+          const cBad = await apiJson(baseUrl, '/api/pipelines/compile-graph', {
+            method: 'POST',
+            body: JSON.stringify({ graph: g, validateAgents: false }),
+          });
+          assert.equal(cBad.status, 400, `compile-graph must reject negative case: ${label}`);
+        }
+        // Non-lossless decompile guard (non-audit step with loopTargetStepId)
+        const nonLossless = await apiJson(baseUrl, '/api/pipelines/decompile-graph', {
+          method: 'POST',
+          body: JSON.stringify({
+            steps: [{ id: 's1', name: 'S1', agentId: 'p33-fixed-prep', stepType: 'work', promptTemplate: '{{input}}', loopTargetStepId: 's1', maxRounds: 2 }],
+          }),
+        });
+        assert.equal(nonLossless.status, 400, 'decompile-graph must refuse non-audit step with loopTargetStepId');
+
+        // Seed human_gate workflow directly in temp config & prove startPipelineRun rejects it (never skipped!)
+        const hgCfg = JSON.parse(fs.readFileSync(path.join(tempDataDir, 'config.json'), 'utf8'));
+        hgCfg.pipelines.push({
+          id: 'p33-hg-seeded',
+          name: 'Seeded HG',
+          description: 'hg',
+          steps: [{ id: 'hg', name: 'Gate', agentId: 'p33-fixed-prep', stepType: 'human_gate', promptTemplate: 'Confirm' }],
+        });
+        // Check via /api/pipelines/validate AND via separate mini-hub reload on hgCfg
+        const hgVal = await apiJson(baseUrl, '/api/pipelines/validate', {
+          method: 'POST',
+          body: JSON.stringify({ id: 'hg-val', name: 'hg', steps: [{ id: 'hg', name: 'Gate', agentId: 'p33-fixed-prep', stepType: 'human_gate', promptTemplate: 'Confirm' }] }),
+        });
+        assert.equal(hgVal.data.valid, false);
+        assert.ok(hgVal.data.errors.some((e) => e.includes('human_gate')));
+        const hgDir = makeTempDir('combazation-p33-hg-');
+        try {
+          fs.writeFileSync(path.join(hgDir, 'config.json'), JSON.stringify(hgCfg, null, 2), 'utf8');
+          const hgHub = spawn(process.execPath, [bundlePath, '--port', '0', '--data-dir', hgDir, '--no-open'], { cwd: rootDir, windowsHide: true });
+          try {
+            const hgUrl = await waitForUrl(hgHub);
+            const hgRun = await apiJson(hgUrl, '/api/runs', {
+              method: 'POST',
+              body: JSON.stringify({ pipelineId: 'p33-hg-seeded', input: 'Should reject human_gate' }),
+            });
+            assert.equal(hgRun.status, 400, 'Runtime must reject human_gate workflow rather than silently skipping it');
+          } finally {
+            hgHub.kill();
+            await new Promise((r) => hgHub.once('exit', () => r()));
+          }
+        } finally {
+          try { fs.rmSync(hgDir, { recursive: true, force: true }); } catch {}
+        }
+
+        // 33C: Simultaneous graph + conflicting steps -> 400; matching graph + steps -> 200/201; legacy steps-only preserved
+        const curGraphWf33 = (await apiJson(baseUrl, '/api/pipelines/p33-graph-wf')).data.pipeline;
+        const conflictSteps = structuredClone(curGraphWf33.steps);
+        conflictSteps[0].agentId = 'p33-legacy-dev';
+        const postConflict = await apiJson(baseUrl, '/api/pipelines', {
+          method: 'POST',
+          body: JSON.stringify({ id: 'p33-conflict', name: 'Conflict', graph: baseValidGraph, steps: conflictSteps }),
+        });
+        assert.equal(postConflict.status, 400, 'Conflicting graph + steps on POST must return 400');
+        assert.equal((await apiJson(baseUrl, '/api/pipelines/p33-conflict')).status, 404);
+
+        const putConflict = await apiJson(baseUrl, '/api/pipelines/p33-graph-wf', {
+          method: 'PUT',
+          body: JSON.stringify({ expectedRevision: curGraphWf33.revision, graph: baseValidGraph, steps: conflictSteps }),
+        });
+        assert.equal(putConflict.status, 400, 'Conflicting graph + steps on PUT must return 400 without mutating stored workflow');
+        assert.equal((await apiJson(baseUrl, '/api/pipelines/p33-graph-wf')).data.pipeline.revision, 1);
+
+        const matchBoth = await apiJson(baseUrl, '/api/pipelines', {
+          method: 'POST',
+          body: JSON.stringify({ id: 'p33-match-both', name: 'Match Both', purpose: 'code_dev', defaultMaxRounds: 2, defaultAutoFinalFix: false, graph: baseValidGraph, steps: curGraphWf33.steps }),
+        });
+        assert.equal(matchBoth.status, 201, 'Matching graph + steps on POST must succeed');
+
+        // 33D: expectedRevision required for graph PUT, 409 concurrency conflict, and layout-only versioning
+        const missingRevPut = await apiJson(baseUrl, '/api/pipelines/p33-graph-wf', {
+          method: 'PUT',
+          body: JSON.stringify({ graph: baseValidGraph }),
+        });
+        assert.equal(missingRevPut.status, 400, 'Graph PUT without expectedRevision must return 400');
+
+        const layoutG1 = structuredClone(baseValidGraph);
+        layoutG1.nodes[1].position = { x: 350, y: 240 };
+        const layoutG2 = structuredClone(baseValidGraph);
+        layoutG2.nodes[1].position = { x: 420, y: 290 };
+        const [concA, concB] = await Promise.all([
+          apiJson(baseUrl, '/api/pipelines/p33-graph-wf', {
+            method: 'PUT',
+            body: JSON.stringify({ expectedRevision: 1, graph: layoutG1 }),
+          }),
+          apiJson(baseUrl, '/api/pipelines/p33-graph-wf', {
+            method: 'PUT',
+            body: JSON.stringify({ expectedRevision: 1, graph: layoutG2 }),
+          }),
+        ]);
+        const concStatuses = [concA.status, concB.status].sort();
+        assert.deepEqual(concStatuses, [200, 409], 'Concurrent PUTs on identical expectedRevision must have 1 winner (200) and 1 loser (409)');
+        const winnerRes = concA.status === 200 ? concA : concB;
+        assert.equal(winnerRes.data.layoutOnly, true);
+        assert.equal(winnerRes.data.pipeline.revision, 2, 'Layout-only PUT increments revision');
+        assert.equal(winnerRes.data.pipeline.version, 1, 'Layout-only PUT preserves execution version');
+
+        // Semantic graph PUT increments BOTH version & revision
+        const semGraph = structuredClone(winnerRes.data.pipeline.graph);
+        semGraph.nodes.find((n) => n.id === 'prep').promptTemplate = 'PREP_V2 {{input}}';
+        const semPut = await apiJson(baseUrl, '/api/pipelines/p33-graph-wf', {
+          method: 'PUT',
+          body: JSON.stringify({ expectedRevision: 2, graph: semGraph }),
+        });
+        assert.equal(semPut.status, 200);
+        assert.equal(semPut.data.layoutOnly, false);
+        assert.equal(semPut.data.pipeline.revision, 3);
+        assert.equal(semPut.data.pipeline.version, 2);
+
+        // 33E: Total round budget (1 = no rework, 2 = 1 rework + continue_stage does NOT add rework round)
+        let b33Calls = [];
+        const devFailOncePath = path.join(ws33, 'fail-r2.flag');
+        const audRejPath = path.join(ws33, 'aud-rej-cnt.txt');
+        await setMockCliAgent(
+          baseUrl,
+          'p33-b-dev',
+          'P33 Budget Dev',
+          '开发工程师',
+          `const fs=require('fs'); let d=''; process.stdin.on('data',c=>d+=c); process.stdin.on('end',()=>{
+            if (d.includes('Always reject') && fs.existsSync(${JSON.stringify(devFailOncePath)})) { fs.unlinkSync(${JSON.stringify(devFailOncePath)}); process.exit(2); }
+            fs.appendFileSync(${JSON.stringify(audRejPath)}, 'DEV\\n');
+            fs.writeFileSync('b33.txt', String(Date.now()));
+            console.log('B33_DEV_OK');
+          });`
+        );
+        await setMockCliAgent(
+          baseUrl,
+          'p33-b-aud',
+          'P33 Budget Aud',
+          '审计官',
+          `const fs=require('fs'); let d=''; process.stdin.on('data',c=>d+=c); process.stdin.on('end',()=>{
+            fs.appendFileSync(${JSON.stringify(audRejPath)}, 'AUD\\n');
+            console.log('[VERDICT: REJECT]\\nAlways reject');
+          });`
+        );
+        const mkBudgetGraph = (budget) => ({
+          schemaVersion: 1,
+          nodes: [
+            { id: '__start__', kind: 'start', name: 'Start', position: { x: 0, y: 0 } },
+            { id: 'work1', kind: 'work', name: 'Work1', position: { x: 200, y: 0 }, agentId: 'p33-b-dev', bindingMode: 'fixed', promptTemplate: '{{input}} {{last_audit}}' },
+            { id: 'aud1', kind: 'audit', name: 'Aud1', position: { x: 400, y: 0 }, agentId: 'p33-b-aud', bindingMode: 'fixed', promptTemplate: '{{prev_output}}' },
+            { id: '__end__', kind: 'end', name: 'End', position: { x: 600, y: 0 } },
+          ],
+          edges: [
+            { id: 'e1', source: '__start__', sourcePort: 'out', target: 'work1', targetPort: 'in' },
+            { id: 'e2', source: 'work1', sourcePort: 'out', target: 'aud1', targetPort: 'in' },
+            { id: 'e3', source: 'aud1', sourcePort: 'approve', target: '__end__', targetPort: 'in' },
+            { id: 'e4', source: 'aud1', sourcePort: 'reject', target: 'work1', targetPort: 'in', maxRounds: budget },
+          ],
+        });
+        await apiJson(baseUrl, '/api/pipelines', {
+          method: 'POST',
+          body: JSON.stringify({ id: 'p33-budget-1', name: 'B1', purpose: 'code_dev', defaultAutoFinalFix: false, graph: mkBudgetGraph(1) }),
+        });
+        await apiJson(baseUrl, '/api/pipelines', {
+          method: 'POST',
+          body: JSON.stringify({ id: 'p33-budget-2', name: 'B2', purpose: 'code_dev', defaultAutoFinalFix: false, graph: mkBudgetGraph(2) }),
+        });
+        const wsB1 = path.join(ws33, 'b1');
+        const wsB2 = path.join(ws33, 'b2');
+        fs.mkdirSync(wsB1, { recursive: true });
+        fs.mkdirSync(wsB2, { recursive: true });
+
+        const rB1 = await waitForRunEnd(baseUrl, (await apiJson(baseUrl, '/api/runs', { method: 'POST', body: JSON.stringify({ pipelineId: 'p33-budget-1', input: 'budget 1', workspaceDir: wsB1 }) })).data.run.id);
+        assert.equal(rB1.status, 'review_failed');
+        b33Calls = fs.readFileSync(audRejPath, 'utf8').trim().split(/\r?\n/);
+        assert.deepEqual(b33Calls, ['DEV', 'AUD'], 'maxRounds=1 must run round 1 only with 0 rework');
+
+        fs.writeFileSync(audRejPath, '', 'utf8');
+        // Fail deterministically inside round 2 work1 (after round 1 reject), then continue_stage -> still stops at round 2 audit (2 AUD calls total!)
+        fs.writeFileSync(devFailOncePath, '1', 'utf8');
+        const rB2Init = await apiJson(baseUrl, '/api/runs', { method: 'POST', body: JSON.stringify({ pipelineId: 'p33-budget-2', input: 'budget 2', workspaceDir: wsB2 }) });
+        const rB2FirstEnd = await waitForRunEnd(baseUrl, rB2Init.data.run.id);
+        assert.equal(rB2FirstEnd.status, 'failed', 'Round 2 DEV failure must trigger failed state deterministically');
+        const rB2Cont = await waitForRunEnd(baseUrl, (await apiJson(baseUrl, `/api/runs/${rB2FirstEnd.id}/retry`, { method: 'POST', body: JSON.stringify({ mode: 'continue_stage' }) })).data.run.id);
+        assert.equal(rB2Cont.status, 'review_failed');
+        const b2Calls = fs.readFileSync(audRejPath, 'utf8').trim().split(/\r?\n/);
+        assert.equal(b2Calls.filter((x) => x === 'AUD').length, 2, 'maxRounds=2 must allow exactly 2 audit evaluations even across continue_stage exception retry');
+
+        console.log('[test] PASS Scenario 33: P2.1-B1 Bidirectional Workflow Graph Compiler, Concurrency & Round Budgets');
+      } finally {
+        try { fs.rmSync(ws33, { recursive: true, force: true }); } catch {}
+      }
     }
   } finally {
     hubProc.kill();
@@ -5180,7 +5519,7 @@ if (stepTag === 'AUDIT1') {
     }
   }
 
-  console.log('\nALL 32 REGRESSION SCENARIOS + P2.1-A ROLE DECOUPLING + P2.0.4 GUARD/SCOPE + P2.0.3 LOOP-BACK + P2.0.2 RETRY + P2.0.1 EDGE/GATE + P1.6.2 STABILITY + V2 BINARY SMOKE TESTS PASSED!');
+  console.log('\nALL 33 REGRESSION SCENARIOS + P2.1-B1 GRAPH COMPILER + P2.1-A ROLE DECOUPLING + P2.0.4 GUARD/SCOPE + P2.0.3 LOOP-BACK + P2.0.2 RETRY + P2.0.1 EDGE/GATE + P1.6.2 STABILITY + V2 BINARY SMOKE TESTS PASSED!');
 }
 
 runTests().catch((err) => {

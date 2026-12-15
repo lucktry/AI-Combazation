@@ -294,11 +294,58 @@ export interface PipelineStep {
   onFailure?: 'fail' | 'review_failed' | 'continue';
 }
 
+export type WorkflowGraphNodeKind = 'start' | 'work' | 'audit' | 'notify' | 'human_gate' | 'end';
+
+export type WorkflowGraphSourcePort = 'out' | 'approve' | 'reject';
+
+export type WorkflowGraphTargetPort = 'in';
+
+export interface WorkflowGraphNode {
+  id: string;
+  kind: WorkflowGraphNodeKind;
+  name?: string;
+  position: { x: number; y: number };
+  agentId?: string;
+  bindingMode?: StepBindingMode;
+  roleSlot?: StandardRoleId | string;
+  promptTemplate?: string;
+  rejectPattern?: string;
+  approvePattern?: string;
+  auditFormatRetryLimit?: number;
+  modelOverride?: string;
+  reasoningEffortOverride?: string;
+  systemPromptOverride?: string;
+  timeoutSec?: number;
+  testCommand?: string;
+  readOnly?: boolean;
+  strictReadOnly?: boolean;
+  onFailure?: 'fail' | 'review_failed' | 'continue';
+  maxRounds?: number;
+}
+
+export interface WorkflowGraphEdge {
+  id: string;
+  source: string;
+  sourcePort: WorkflowGraphSourcePort;
+  target: string;
+  targetPort: WorkflowGraphTargetPort;
+  maxRounds?: number;
+  label?: string;
+}
+
+export interface WorkflowGraph {
+  schemaVersion: 1;
+  viewport?: { x: number; y: number; zoom: number };
+  nodes: WorkflowGraphNode[];
+  edges: WorkflowGraphEdge[];
+}
+
 export interface PipelineConfig {
   id: string;
   name: string;
   description: string;
   steps: PipelineStep[];
+  graph?: WorkflowGraph;
   schemaVersion?: number;
   version?: number;
   revision?: number;

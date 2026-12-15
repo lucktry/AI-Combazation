@@ -53,6 +53,12 @@ import {
   validatePipelineDefinition,
 } from './pipeline-engine';
 import {
+  arePipelineStepsSemanticallyEqual,
+  compileWorkflowGraphToSteps,
+  decompileStepsToWorkflowGraph,
+  isLayoutOnlyPipelineUpdate,
+} from './workflow-graph';
+import {
   previewPipelineStepBindings,
   resolvePipelineStepBindings,
 } from './role-resolution';
@@ -62,9 +68,11 @@ import type {
   CollabMode,
   DetectedClientId,
   PipelineConfig,
+  PipelineStep,
   ProjectRecord,
   ReviewScope,
   StepRunOverride,
+  WorkflowGraph,
 } from './types';
 
 export interface ServerInstance {
@@ -1167,13 +1175,136 @@ export async function startServer(
         return sendJson(res, 200, { pipelines: hub.store.listPipelines() });
       }
 
+      if (method === 'POST' && pathname === '/api/pipelines/compile-graph') {
+        const body = await readJsonBody<Partial<PipelineConfig> & { validateAgents?: boolean }>(req);
+        if (!body.graph) {
+          return sendJson(res, 400, {
+            valid: false,
+            error: '缺少 graph 工作流图结构',
+            errors: ['缺少 graph 工作流图结构'],
+            warnings: [],
+          });
+        }
+        const compiled = compileWorkflowGraphToSteps(body.graph, {
+          defaultMaxRounds: body.defaultMaxRounds,
+        });
+        if (!compiled.valid) {
+          return sendJson(res, 400, {
+            valid: false,
+            error: compiled.errors[0],
+            errors: compiled.errors,
+            warnings: compiled.warnings,
+          });
+        }
+        const normalized = normalizePipelineConfig({
+          ...body,
+          id: body.id?.trim() || 'graph-compile-preview',
+          name: body.name?.trim() || 'graph-compile-preview',
+          description: body.description || '',
+          steps: compiled.steps,
+          graph: compiled.graph,
+          defaultMaxRounds: body.defaultMaxRounds ?? compiled.rejectBudget,
+        });
+        const check = validatePipelineDefinition(normalized, hub.store.listAgents(), {
+          allowMissingAgents: body.validateAgents === false,
+        });
+        if (!check.valid) {
+          return sendJson(res, 400, {
+            valid: false,
+            error: check.errors[0],
+            errors: check.errors,
+            warnings: check.warnings,
+            capabilities: check.capabilities,
+          });
+        }
+        return sendJson(res, 200, {
+          valid: true,
+          steps: normalized.steps,
+          graph: compiled.graph,
+          capabilities: check.capabilities,
+          warnings: check.warnings,
+        });
+      }
+
+      if (method === 'POST' && pathname === '/api/pipelines/decompile-graph') {
+        const body = await readJsonBody<{
+          pipelineId?: string;
+          steps?: PipelineStep[];
+          defaultMaxRounds?: number;
+          graph?: WorkflowGraph;
+        }>(req);
+        const sourcePipeline = body.pipelineId?.trim()
+          ? hub.store.getPipeline(body.pipelineId.trim())
+          : undefined;
+        if (body.pipelineId?.trim() && !sourcePipeline) {
+          return sendJson(res, 404, { valid: false, error: `未找到工作流「${body.pipelineId.trim()}」` });
+        }
+        const targetSteps = sourcePipeline ? sourcePipeline.steps : body.steps || [];
+        const targetMax = sourcePipeline ? sourcePipeline.defaultMaxRounds : body.defaultMaxRounds;
+        const targetGraph = sourcePipeline?.graph || body.graph;
+        const dec = decompileStepsToWorkflowGraph({
+          steps: targetSteps,
+          defaultMaxRounds: targetMax,
+          graph: targetGraph,
+        });
+        if (!dec.valid || !dec.graph) {
+          return sendJson(res, 400, {
+            valid: false,
+            error: dec.errors[0] || '反编译工作流图失败',
+            errors: dec.errors,
+            warnings: dec.warnings,
+          });
+        }
+        return sendJson(res, 200, {
+          valid: true,
+          graph: dec.graph,
+          steps: dec.steps,
+          warnings: dec.warnings,
+        });
+      }
+
       if (method === 'POST' && pathname === '/api/pipelines/validate') {
         const body = await readJsonBody<PipelineConfig>(req);
-        const normalized = normalizePipelineConfig({
+        let candidateBody: PipelineConfig = {
           ...body,
           id: body.id?.trim() || 'draft-preview',
           name: body.name?.trim() || '未命名草稿',
-        });
+        };
+        if (body.graph !== undefined) {
+          const compiled = compileWorkflowGraphToSteps(body.graph, {
+            defaultMaxRounds: body.defaultMaxRounds,
+          });
+          if (!compiled.valid) {
+            return sendJson(res, 200, {
+              valid: false,
+              errors: compiled.errors,
+              warnings: compiled.warnings,
+              capabilities: computePipelineCapabilities(candidateBody),
+            });
+          }
+          if (Array.isArray(body.steps)) {
+            const eq = arePipelineStepsSemanticallyEqual(compiled.steps, body.steps, {
+              defaultMaxRounds: body.defaultMaxRounds ?? compiled.rejectBudget,
+            });
+            if (!eq.equal) {
+              const diffs = eq.diffs.map((d) => `graph 与 steps 语义冲突：${d}`);
+              return sendJson(res, 200, {
+                valid: false,
+                errors: diffs,
+                warnings: compiled.warnings,
+                capabilities: computePipelineCapabilities(candidateBody),
+              });
+            }
+          } else {
+            candidateBody = {
+              ...candidateBody,
+              steps: compiled.steps,
+              graph: compiled.graph,
+              defaultMaxRounds: body.defaultMaxRounds ?? compiled.rejectBudget,
+            };
+          }
+        }
+        const normalized = normalizePipelineConfig(candidateBody);
         const check = validatePipelineDefinition(normalized, hub.store.listAgents());
         return sendJson(res, 200, {
           valid: check.valid,
@@ -1293,6 +1424,18 @@ export async function startServer(
             s.bindingMode === 'role' ? { ...s, agentId: '' } : s
           );
         }
+        if (rawClone.graph) {
+          const dec = decompileStepsToWorkflowGraph({
+            steps: rawClone.steps,
+            defaultMaxRounds: rawClone.defaultMaxRounds,
+            graph: rawClone.graph,
+          });
+          if (dec.valid && dec.graph) {
+            rawClone.graph = dec.graph;
+          } else {
+            delete rawClone.graph;
+          }
+        }
         const cloned = normalizePipelineConfig({
           ...rawClone,
           id: targetId,
@@ -1322,8 +1465,8 @@ export async function startServer(
         const body = await readJsonBody<PipelineConfig>(req);
         const targetId =
           body.id?.trim() || `custom-wf-${crypto.randomBytes(4).toString('hex')}`;
-        if (!body.name?.trim() || !Array.isArray(body.steps)) {
-          return sendJson(res, 400, { error: '工作流名称与步骤列表不能为空' });
+        if (!body.name?.trim() || (!Array.isArray(body.steps) && !body.graph)) {
+          return sendJson(res, 400, { error: '工作流名称与步骤列表（或工作流图）不能为空' });
         }
         if (isBuiltinPipelineId(targetId)) {
           return sendJson(res, 400, { error: '不允许覆盖内置受保护模板 ID，请改用复制功能' });
@@ -1331,9 +1474,37 @@ export async function startServer(
         if (hub.store.getPipeline(targetId)) {
           return sendJson(res, 409, { error: `工作流 ID「${targetId}」已存在` });
         }
+        let resolvedBody: PipelineConfig = body;
+        if (body.graph !== undefined) {
+          const compiled = compileWorkflowGraphToSteps(body.graph, {
+            defaultMaxRounds: body.defaultMaxRounds,
+          });
+          if (!compiled.valid) {
+            return sendJson(res, 400, {
+              error: compiled.errors[0],
+              errors: compiled.errors,
+              warnings: compiled.warnings,
+            });
+          }
+          if (Array.isArray(body.steps)) {
+            const eq = arePipelineStepsSemanticallyEqual(compiled.steps, body.steps, {
+              defaultMaxRounds: body.defaultMaxRounds ?? compiled.rejectBudget,
+            });
+            if (!eq.equal) {
+              const errs = eq.diffs.map((d) => `graph 与 steps 语义冲突：${d}`);
+              return sendJson(res, 400, { error: errs[0], errors: errs, warnings: compiled.warnings });
+            }
+          }
+          resolvedBody = {
+            ...body,
+            steps: Array.isArray(body.steps) ? body.steps : compiled.steps,
+            graph: compiled.graph,
+            defaultMaxRounds: body.defaultMaxRounds ?? compiled.rejectBudget,
+          };
+        }
         const now = new Date().toISOString();
         const normalized = normalizePipelineConfig({
-          ...body,
+          ...resolvedBody,
           id: targetId,
           isBuiltin: false,
           version: 1,
@@ -1354,6 +1525,39 @@ export async function startServer(
         return sendJson(res, 201, { pipeline: saved, warnings: check.warnings });
       }
 
+      const pipelineGraphMatch = pathname.match(/^\/api\/pipelines\/([^/]+)\/graph$/);
+      if (pipelineGraphMatch && method === 'GET') {
+        const pipelineId = decodeURIComponent(pipelineGraphMatch[1]);
+        const existing = hub.store.getPipeline(pipelineId);
+        if (!existing) return sendJson(res, 404, { error: '未找到指定工作流' });
+        if (existing.graph) {
+          return sendJson(res, 200, {
+            pipelineId: existing.id,
+            version: existing.version ?? 1,
+            revision: existing.revision ?? 1,
+            source: 'stored',
+            graph: existing.graph,
+            steps: existing.steps,
+          });
+        }
+        const dec = decompileStepsToWorkflowGraph(existing);
+        if (!dec.valid || !dec.graph) {
+          return sendJson(res, 400, {
+            error: dec.errors[0] || '工作流无法无损反编译为图',
+            errors: dec.errors,
+            warnings: dec.warnings,
+          });
+        }
+        return sendJson(res, 200, {
+          pipelineId: existing.id,
+          version: existing.version ?? 1,
+          revision: existing.revision ?? 1,
+          source: 'decompiled',
+          graph: dec.graph,
+          steps: dec.steps,
+        });
+      }
+
       const pipelineMatch = pathname.match(/^\/api\/pipelines\/([^/]+)$/);
       if (pipelineMatch) {
         const pipelineId = decodeURIComponent(pipelineMatch[1]);
@@ -1363,12 +1567,17 @@ export async function startServer(
           return sendJson(res, 200, { pipeline: existing });
         }
         if (method === 'PUT') {
-          const body = await readJsonBody<PipelineConfig & { expectedRevision?: number }>(req);
+          const body = await readJsonBody<Partial<PipelineConfig> & { expectedRevision?: number }>(req);
           const existing = hub.store.getPipeline(pipelineId);
           if (!existing) return sendJson(res, 404, { error: '未找到指定工作流' });
           if (isBuiltinPipeline(existing)) {
             return sendJson(res, 400, {
               error: '内置受保护模板不允许直接修改或覆盖，请先“复制为自定义工作流”后再编辑。',
+            });
+          }
+          if (body.graph !== undefined && typeof body.expectedRevision !== 'number') {
+            return sendJson(res, 400, {
+              error: '通过工作流图（graph）更新时必须提供 expectedRevision 进行并发控制。',
             });
           }
           if (
@@ -1379,20 +1588,74 @@ export async function startServer(
               error: `工作流「${existing.name}」已被其他操作更新（当前修订 r${existing.revision ?? 1}，提交基于 r${body.expectedRevision}），请刷新后重试。`,
             });
           }
-          const candidate = normalizePipelineConfig(
+
+          let nextSteps = body.steps;
+          let nextGraph = body.graph;
+          let nextDefaultMaxRounds = body.defaultMaxRounds;
+          if (body.graph !== undefined) {
+            const compiled = compileWorkflowGraphToSteps(body.graph, {
+              defaultMaxRounds: body.defaultMaxRounds,
+            });
+            if (!compiled.valid) {
+              return sendJson(res, 400, {
+                error: compiled.errors[0],
+                errors: compiled.errors,
+                warnings: compiled.warnings,
+              });
+            }
+            if (Array.isArray(body.steps)) {
+              const eq = arePipelineStepsSemanticallyEqual(compiled.steps, body.steps, {
+                defaultMaxRounds:
+                  body.defaultMaxRounds ?? compiled.rejectBudget ?? existing.defaultMaxRounds,
+              });
+              if (!eq.equal) {
+                const errs = eq.diffs.map((d) => `graph 与 steps 语义冲突：${d}`);
+                return sendJson(res, 400, {
+                  error: errs[0],
+                  errors: errs,
+                  warnings: compiled.warnings,
+                });
+              }
+              nextSteps = body.steps;
+            } else {
+              nextSteps = compiled.steps;
+            }
+            nextGraph = compiled.graph;
+            if (nextDefaultMaxRounds === undefined && compiled.rejectBudget !== undefined) {
+              nextDefaultMaxRounds = compiled.rejectBudget;
+            }
+          }
+
+          const candidatePre = normalizePipelineConfig(
             {
               ...existing,
               ...body,
+              ...(nextSteps !== undefined ? { steps: nextSteps } : {}),
+              ...(nextGraph !== undefined ? { graph: nextGraph } : {}),
+              ...(nextDefaultMaxRounds !== undefined ? { defaultMaxRounds: nextDefaultMaxRounds } : {}),
               id: pipelineId,
               isBuiltin: false,
-              version: (existing.version ?? 1) + 1,
-              revision: (existing.revision ?? 1) + 1,
+              version: existing.version ?? 1,
+              revision: existing.revision ?? 1,
               createdAt: existing.createdAt,
               updatedAt: new Date().toISOString(),
             },
             existing
           );
-          const check = validatePipelineDefinition(candidate, hub.store.listAgents());
+
+          // If legacy PUT changed steps without sending graph while existing had a graph, sync graph losslessly
+          if (body.graph === undefined && existing.graph && body.steps !== undefined) {
+            const synced = decompileStepsToWorkflowGraph({
+              steps: candidatePre.steps,
+              defaultMaxRounds: candidatePre.defaultMaxRounds,
+              graph: existing.graph,
+            });
+            if (synced.valid && synced.graph) {
+              candidatePre.graph = synced.graph;
+            }
+          }
+
+          const check = validatePipelineDefinition(candidatePre, hub.store.listAgents());
           if (!check.valid) {
             return sendJson(res, 400, {
               error: check.errors[0],
@@ -1400,9 +1663,17 @@ export async function startServer(
               warnings: check.warnings,
             });
           }
+
+          const layoutOnly = isLayoutOnlyPipelineUpdate(existing, candidatePre);
+          const candidate: PipelineConfig = {
+            ...candidatePre,
+            version: layoutOnly ? (existing.version ?? 1) : (existing.version ?? 1) + 1,
+            revision: (existing.revision ?? 1) + 1,
+          };
+
           const updated = hub.store.upsertPipeline(candidate);
           broadcastUi('state:snapshot', buildStateSnapshot(req.headers.host));
-          return sendJson(res, 200, { pipeline: updated, warnings: check.warnings });
+          return sendJson(res, 200, { pipeline: updated, warnings: check.warnings, layoutOnly });
         }
         if (method === 'DELETE') {
           const existing = hub.store.getPipeline(pipelineId);
