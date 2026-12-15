@@ -15,8 +15,8 @@
    git status; git log --oneline -n 5
    ```
 3. **当前所处卡点说明**：
-   - **P2.1-A 第一轮修复（角色自由分配、圆桌解析、克隆拦截、备份原子保底与推理强度冻结）已开发完成、72/72 Codex 验收项与项目全量测试全部通过**（`feat/v2-p2-1`，功能提交 `4bb00f7`，V2 EXE 大小 `94,984,192` 字节，SHA-256 `858EDA3160581427CC916B66F7CB7BABDB39DA48D30F5C9D114EC3A79E0A90EA`）。
-   - **暂勿直接开工 P2.1-B1，暂未创建稳定标签**，等待用户通知 Codex 对 `4bb00f7` 复验通过后再按 **P2.1-B1 → P2.1-B2 → P2.1-C → P2.1-D** 顺序推进。
+   - **P2.1-A 已正式通过 Codex 独立验收（`4bb00f7`）；全平台凭据安全与发布隔离前置阶段已独立入库（`684faea`）；P2.1-B1 双向工作流图编译器已完成开发、75/75 Codex 检验与 Scenarios 0–33 全量回归全部通过**（`feat/v2-p2-1`，B1 提交 `91d4074`，V2 EXE 大小 `95,029,248` 字节，SHA-256 `58B433F9DCBDD42F619888C34E9CBE50010F9629D4F1FDC1C26FE31F4683694F`）。
+   - **暂勿直接开工 P2.1-B2、C 或 Claude 适配，暂不创建稳定标签或公开发布**，等待用户通知 Codex 对 `91d4074` 复验通过后再按 **P2.1-B2 → P2.1-C → P2.1-D → P2.1.1 → Release-Gate** 推进。
 
 ---
 
@@ -27,7 +27,8 @@
 | [src/types.ts](file:///I:/Antigravity/Antigravity%20Project/AI%20Combazation/src/types.ts) | 核心数据模型：`AgentConfig`、`PipelineConfig`、`PipelineStep`、`PipelineCapabilities`、`SnapshotAgentBinding`、`RunLastFailure`、`PipelineRunSnapshot`、`NodeExecutionRecord`、`PersistedStepOutput`、`RunContinuationState`、`WorkflowGraph`、`RunRecord`、`FinalizationRoundRecord` |
 | [src/errors.ts](file:///I:/Antigravity/Antigravity%20Project/AI%20Combazation/src/errors.ts) | `ValidationError` 领域校验异常（400/409 状态区分） |
 | [src/role-resolution.ts](file:///I:/Antigravity/Antigravity%20Project/AI%20Combazation/src/role-resolution.ts) | **P2.1-A 核心**：四级解析（`单步覆盖→任务角色→模板→项目→全局`）、`legacy`/`fixed`/`role` 三绑定模式、`isStrictReadOnlyStep`、`resolveTakeoverAuditorId`、`assertTakeoverWriteCapable`、`resolveSummarizerAgentId` |
-| [src/pipeline-engine.ts](file:///I:/Antigravity/Antigravity%20Project/AI%20Combazation/src/pipeline-engine.ts) | `inferPipelinePurpose`、`computePipelineCapabilities`、`normalizePipelineConfig`（保留旧版 `bindingMode: undefined`）、`validatePipelineDefinition`、`buildPipelineRunSnapshot`（按节点冻结模型/空提示词/来源/能力并脱敏）、`renderTemplate`、`getRunCapabilities` |
+| [src/workflow-graph.ts](file:///I:/Antigravity/Antigravity%20Project/AI%20Combazation/src/workflow-graph.ts) | **P2.1-B1 核心**：`compileWorkflowGraphToSteps`、`decompileStepsToWorkflowGraph`、`arePipelineStepsSemanticallyEqual`、`isLayoutOnlyPipelineUpdate`、端口/保留 ID/拓扑/`1..10` 预算校验及 `human_gate` B1 阻断 |
+| [src/pipeline-engine.ts](file:///I:/Antigravity/Antigravity%20Project/AI%20Combazation/src/pipeline-engine.ts) | `inferPipelinePurpose`、`computePipelineCapabilities`、`normalizePipelineConfig`（保留 `graph` 与旧版 `bindingMode: undefined`）、`validatePipelineDefinition`（联动图校验与冲突检测）、`buildPipelineRunSnapshot`、`renderTemplate`、`getRunCapabilities` |
 | [src/orchestrator.ts](file:///I:/Antigravity/Antigravity%20Project/AI%20Combazation/src/orchestrator.ts) | `startPipelineRun`（单次解析+冻结）、`executePipeline`（`commitStepEntry` + `recordLastFailure` + 按 `agentId::stepId::ro|rw` 隔离会话）、`resolveEffectiveTestCommand`、`evaluateCompletionGate`、`resolveFrozenStepAgent`、`runFinalizationLoop`、`takeoverRun`、`retryRun`、`summarizeRunCollaboration`、`formatRunAsMarkdown` |
 | [src/server.ts](file:///I:/Antigravity/Antigravity%20Project/AI%20Combazation/src/server.ts) | REST API & WebSocket 服务。含 `POST /api/pipelines/resolve-bindings`、兼容物化 `POST /api/pipelines/:id/clone`、成员/工作流 **`PUT`** 路由、`/mcp` 与脱敏 `sanitizeAgentForClient` |
 | [src/diagnostics.ts](file:///I:/Antigravity/Antigravity%20Project/AI%20Combazation/src/diagnostics.ts) | `evaluateAgentReadOnlyCapability`、`evaluateAgentWriteCapability`、`resolveAgentDisplay`（优先读取 `lastFailure` 精确归因）、`classifyRunError`、`getStageLabelChinese` |
@@ -74,11 +75,12 @@ Start-Process -FilePath ".\dist\ai-combazation-v2.exe" -ArgumentList "--no-open"
 
 ### 3.3 全量回归测试与 Codex 独立验收脚本
 ```powershell
-# 1. 项目官方集成回归套件（Scenarios 0–32 + Bonus + V2 EXE 冒烟与单实例唤醒）
+# 1. 项目官方集成回归套件（Scenarios 0–33 + Bonus + V2 EXE 冒烟与单实例唤醒）
 node "tests\integration.test.mjs"
 
-# 2. Codex 独立边界回归脚本（只读执行，严禁修改其断言与逻辑，合计 71 项自动 + 1 项浏览器圆桌）
+# 2. Codex 独立边界回归脚本（只读执行，严禁修改其断言与逻辑，合计 74 项自动 + 1 项浏览器圆桌）
 node "I:\mklink\Codex Download\Chat with Codex\AI-Combazation-P21A-migration.mjs" "I:\Antigravity\Antigravity Project\AI Combazation"
+node "I:\mklink\Codex Download\Chat with Codex\AI-Combazation-P21A-migration-commit.mjs" "I:\Antigravity\Antigravity Project\AI Combazation"
 node "I:\mklink\Codex Download\Chat with Codex\AI-Combazation-P21A-roles.mjs"
 node "I:\mklink\Codex Download\Chat with Codex\AI-Combazation-P21A-freeze.mjs"
 node "I:\mklink\Codex Download\Chat with Codex\AI-Combazation-P21A-ui.mjs"

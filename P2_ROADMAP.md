@@ -41,12 +41,15 @@
 | **MCP / REST 入口兼容** | 保留 `role_assignments`、`step_overrides`、`initiator_agent`、`reviewer`/`single`/`participant_a`/`participant_b` 等历史键并补充归属测试；未指定外部调用者统一记为 `'mcp-caller'`，与工作流统筹师解耦；REST 入口统一支持 camelCase。 |
 | **v2→v3 迁移与回滚** | `loadOrSeedConfig` 仅在 `config.json` 尚未存在时创建默认初始化配置；已有配置读取/解析/备份任一步骤失败时直接抛出异常并**逐字节保留原 `config.json`**（绝不静默覆盖为默认 v3）。迁移前先写临时备份并校验内容、原子重命名为 `config.v2.bak-<ts>.json`，成功后才提交 v3，支持安全重试、二次启动幂等与备份回滚。 |
 
-#### P2.1-B1 与 P2.1-B2：图编译器与人工确认机制（📝 设计已修订、尚未实施）
+#### P2.1-B1 与 P2.1-B2：图编译器与人工确认机制
 
-- **P2.1-B1（工作流双向图编译器 — 待 P2.1-A 复验通过后启动）**：
-  - 采用单一平铺 `WorkflowGraphNode` 结构（避免 `config` 嵌套与平铺双口径），严格校验重名 ID、保留 ID 冲突、无效端口、悬空边、非法汇入、不可达节点、无上限回路；无法无损反编译时返回明确原因，禁止静默改写。
-  - 同时提交 `graph` 与 `steps` 时执行规范化语义一致性校验，冲突直接报错（400），保留仅传 `steps` 的旧接口兼容；更新携带 `expectedRevision`，过期返回 409。
-- **P2.1-B2（人工确认 `human_gate` 与重启恢复 — 待 B1 后启动）**：
+- **P2.1-B1（工作流双向图编译器 — ✅ 已完成 `91d4074`，待 Codex 独立验收）**：
+  - **单一平铺节点结构**（[src/types.ts](file:///I:/Antigravity/Antigravity%20Project/AI%20Combazation/src/types.ts)）：`WorkflowGraph`（`schemaVersion: 1`、`viewport?`、`nodes[]`、`edges[]`）；可执行节点采用与 `PipelineStep` 对齐的平铺字段（`work`/`audit`/`notify` 含 `agentId`、`bindingMode` 区分 `undefined`/`fixed`/`role`、`roleSlot`、`promptTemplate`、`modelOverride`、`reasoningEffortOverride`、`systemPromptOverride`、`timeoutSec`、`testCommand`、`readOnly`、`strictReadOnly`、`onFailure`、`approvePattern`、`rejectPattern`、`auditFormatRetryLimit`、`maxRounds`）。
+  - **合法端口与拓扑规则**（[src/workflow-graph.ts](file:///I:/Antigravity/Antigravity%20Project/AI%20Combazation/src/workflow-graph.ts)）：唯一 `start`（无入边、1 条 `out` 出边）、唯一 `end`（无出边、正向入度 1）、`work`/`notify`（仅 `out` 出口）、`audit`（仅 `approve` 必选 + 至多 1 条 `reject` 退回连线）；目标端口固定为 `'in'`；拒绝重名/保留 ID 冲突（Executable 禁止 `start`/`end`/`__start__`/`__end__`/`init`/`hub`/`human`/`system`/`auditor-fix`/`final-audit`）、悬空边、非法分支（`fan-out > 1`）、非法汇入（`fan-in > 1`）、不可达节点、正向死循环、向下游退回以及超过 1 组退回回路；`human_gate` 在编译、校验及 `startPipelineRun` 运行前一律返回 HTTP 400 明确拒绝，绝不静默跳过。
+  - **统一总轮次预算（`1..10`）**：含首轮在内总预算，由 `reject` 边 `maxRounds` 携带（`1`=仅首轮不返工、`2`=首轮+最多 1 次退回）；若同时指定节点 `maxRounds` 或模板 `defaultMaxRounds` 且不一致直接报错拒绝；单步异常重试（`continue_stage`）不消耗新轮次。
+  - **接口、语义一致性与并发版本控制**（[src/server.ts](file:///I:/Antigravity/Antigravity%20Project/AI%20Combazation/src/server.ts)）：新增 `POST /api/pipelines/compile-graph`、`POST /api/pipelines/decompile-graph`、`GET /api/pipelines/:id/graph`；保留仅传 `steps` 的旧创建/更新接口（且原有 `graph` 存在时自动同步坐标与结构）；`graph` 与 `steps` 同传时校验规范化语义等价，冲突返回 400 不改写原模板；通过 `graph` 执行 `PUT /api/pipelines/:id` 强制要求 `expectedRevision`（缺失 400、并发或陈旧值返回 409 且失败不改写）；纯布局修改（仅移动 `position`/`viewport`/`edge.label`）仅递增 `revision` 保持执行 `version` 不变（`layoutOnly: true`），语义变更同时递增 `version` 与 `revision`。
+  - **无损反编译保护**：支持 4 个内置模板及兼容的旧自定义线性模板 `steps → graph → steps` 无损往返与 `bindingMode: undefined` 保留；无法无损表达时（如 `work` 携带 `loopTargetStepId`、多回路或无界环）直接报错拒绝。
+- **P2.1-B2（人工确认 `human_gate` 与重启恢复 — 📝 设计已修订、待 B1 复验后启动）**：
   - **收尾不绕过下游节点**：审计官接管修复并独立终审通过后（或手动接管复审通过后），必须沿着工作流图的审计「通过出口」继续推进至下游 `human_gate` / `notify` / `end`，不得直接跳过而返回 `completed`；强制人工放行需显式记录授权轨迹且不得伪装成自动通过。
   - **释放锁后重校验成果**：等待 `human_gate` 期间释放工作区目录锁并记录基线引用、待确认时文件哈希状态、最新测试结果及审计对应版本；重新加锁后核验，若文件已发生外部变更则作废旧批准，要求重新审计或测试。
   - **单次决策幂等与游标输出分离**：每次进入门禁生成新 `gateId`，加锁/校验并持久化后再唤醒下游，并发重复提交幂等只推进一次，冲突动作/不同批注返回 409；区分 `gateId` 决策游标与稳定 `stepId` 模板输出，保留人工批注真实来源不伪造审计结论。

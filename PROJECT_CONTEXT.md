@@ -76,6 +76,7 @@ AI Combazation/
 │   ├── types.ts                 # 全量共享类型定义（Agent、Pipeline、Capabilities、Snapshot、NodeExecution、RunRecord、lastFailure）
 │   ├── errors.ts                # 领域错误定义（ValidationError）
 │   ├── role-resolution.ts       # P2.1-A 四级角色与成员解析器（task→workflow→project→global、只读/写入门禁、接管与总结成员解析）
+│   ├── workflow-graph.ts        # P2.1-B1 双向工作流图编译器（WorkflowGraph<->PipelineStep[] 无损往返、端口/拓扑/预算校验、语义等价与纯布局判定）
 │   ├── store.ts                 # 本地 JSON 持久化存储（config.json、v2→v3 备份迁移、projects、runs/*.json、回收站软删除与兼容迁移）
 │   ├── orchestrator.ts          # 协作编排核心引擎（startPipelineRun、executePipeline、门禁校验、审计官接管收尾、retryRun、pause/resume/control）
 │   ├── pipeline-engine.ts       # P2.0 工作流引擎（目的推导、能力计算、静态校验、按节点冻结快照、双花括号模板渲染）
@@ -115,7 +116,7 @@ AI Combazation/
 ├── bridge/                      # 浏览器桥接脚本与 Chrome 扩展清单
 ├── scripts/                     # 资源内嵌、esbuild 打包与 Node SEA 可执行文件生成脚本
 ├── tests/
-│   ├── integration.test.mjs     # 全量端到端集成回归测试（Scenarios 0–32 + Bonus + V2 EXE 冒烟与单实例唤醒）
+│   ├── integration.test.mjs     # 全量端到端集成回归测试（Scenarios 0–33 + Bonus + V2 EXE 冒烟与单实例唤醒）
 │   └── e2e-real-cli.test.mjs    # 本机真实 CLI 端到端验证脚本（需本机真实授权环境）
 └── dist/                        # 构建输出（Git 忽略：dist/ai-combazation-v2.exe 等）
 ```

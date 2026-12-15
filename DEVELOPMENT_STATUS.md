@@ -1,6 +1,6 @@
 # AI Combazation 开发状态报告（DEVELOPMENT_STATUS）
 
-> 更新时间：2026-12-16 | 当前分支：`feat/v2-p2-1` | 最新功能代码提交：`4bb00f7` | 所属基线：P2.0.4 (`fea9f96`, `feat/v2-p2-0`) → P2.1-A 第一轮修复（待 Codex 复验）
+> 更新时间：2026-12-16 | 当前分支：`feat/v2-p2-1` | 最新功能代码提交：`91d4074` | 所属基线：P2.0.4 (`fea9f96`) → P2.1-A (`4bb00f7`, ✅ 已验收) → Release-Gate 文档 (`684faea`) → P2.1-B1 (`91d4074`, 待 Codex 验收)
 
 ---
 
@@ -9,12 +9,13 @@
 | 项目 | 当前值 |
 |---|---|
 | **当前分支** | `feat/v2-p2-1`（基于已验收基线 `fea9f96` 创建，原 `feat/v2-p2-0` 完整保留；已推送至 `origin/feat/v2-p2-1`） |
-| **P2.1-A 初始功能提交** | `9f90a8f83cedd007d7d603d00ec9790990a655d0` (`feat(p2.1-a): decouple roles from vendors with 4-layer resolution and failure attribution`) |
-| **P2.1-A 第一轮修复提交** | `4bb00f779ff1b1d511bb3c5c9d571264c51c8580` (`fix(p2.1-a): safe migration backup, roundtable role resolution, clone fail-fast, and effort freeze`) |
-| **稳定前提基线** | `29db5ac` / `fea9f96`（P2.0.4 已通过 Codex 51/51 独立验收） |
-| **前期里程碑标签** | `v1.0.0` (`1f1db90`)、`v2.0-p1.6.2` (`2839c11`)（P2.1-A 暂未创建稳定标签，待 Codex 复验） |
+| **P2.1-A 功能提交** | `9f90a8f` → `4bb00f7`（✅ 已通过 Codex 独立验收） |
+| **Release-Gate 安全规划提交** | `684faea5ece2c76402d7715026a1feed4fc68094` (`docs(security): add pre-release BYOK credential security and release isolation gate`) |
+| **P2.1-B1 图编译器提交 SHA-1** | `91d40743a17842f58410a017e649ce11a95a6bab` (`feat(p2.1-b1): add deterministic bidirectional workflow graph compiler and concurrency guards`) |
+| **稳定前提基线** | `29db5ac` / `fea9f96`（P2.0.4）、`4bb00f7`（P2.1-A） |
+| **前期里程碑标签** | `v1.0.0` (`1f1db90`)、`v2.0-p1.6.2` (`2839c11`)（P2.0.2–P2.1 暂未创建稳定标签或公开发布，待 Release-Gate 与全阶段验收） |
 | **V2 单文件产物** | `dist/ai-combazation-v2.exe` |
-| **产物大小 / SHA-256** | `94,984,192` 字节（90.58 MB） / `858EDA3160581427CC916B66F7CB7BABDB39DA48D30F5C9D114EC3A79E0A90EA` |
+| **产物大小 / SHA-256** | `95,029,248` 字节（90.63 MB） / `58B433F9DCBDD42F619888C34E9CBE50010F9629D4F1FDC1C26FE31F4683694F` |
 | **本机 Hub 运行状态** | 未改动默认 `18765` Hub 与宿主 `--mcp-stdio` 进程；全部测试与浏览器验收均在独立 `--port` / `--data-dir` 隔离运行 |
 
 ---
@@ -34,7 +35,8 @@
 | **P2.0.2 连续恢复上下文持久化** | `4a075da` (✅ 已完成) | 持久化 `RunContinuationState`（按步骤/轮次保存上游与审计输出），支持任意次连续 `continue_stage`、重启恢复、旧任务有界 `sourceRunId` 追溯与循环/缺失阻断 |
 | **P2.0.3 审计退回游标与轮次配额修复** | `fd1e342` (✅ 已完成) | 在 `RunContinuationState` 持久化运行态游标（`currentRound`、`currentStepId`、`entryTransition`、`actualPrevStepId`、`stepRetryCount`），统一恢复审计退回后的实际前驱 `{{prev_output}}`、`{{last_audit}}` 与真实轮次上限，区分单步重试与返工轮次 |
 | **P2.0.4 执行状态与恢复上下文隔离** | `29db5ac` / `fea9f96` (✅ Codex 已验收放行) | 节点进入原子化持久化（`commitStepEntry` + `stepPhase`）、`executionScopeId` / `runOrigin` 隔离上下文与游标一致性校验 |
-| **P2.1-A 角色自由分配与厂商解耦** | `9f90a8f` → `4bb00f7` (**✅ 第一轮修复已完成，待 Codex 复验**) | 独立统筹师/架构师自由分配、互换与兼任；四级解析（`单步覆盖→任务→模板→项目→全局`）；内置圆桌主角色键优先与失效阻断；克隆失效 fail-fast 400；严格只读与传统模拟审计区分；冻结空提示词/未指定模型/未指定推理强度/真实能力；准备阶段失败精确归因（`lastFailure`）与换人弹窗修复；原子写删校验 v2→v3 备份防覆盖 |
+| **P2.1-A 角色自由分配与厂商解耦** | `4bb00f7` (✅ **Codex 正式验收通过**) | 独立统筹师/架构师自由分配、互换与兼任；四级解析（`单步覆盖→任务→模板→项目→全局`）；内置圆桌主角色键优先与失效阻断；克隆失效 fail-fast 400；严格只读与传统模拟审计区分；冻结空提示词/未指定模型/未指定推理强度/真实能力；准备阶段失败精确归因（`lastFailure`）与换人弹窗修复；原子写删校验 v2→v3 备份防覆盖 |
+| **P2.1-B1 双向工作流图编译器** | `91d4074` (**✅ 已完成，待 Codex 独立验收**) | 平铺 `WorkflowGraph` 结构与双向确定性编译/反编译（[src/workflow-graph.ts](file:///I:/Antigravity/Antigravity%20Project/AI%20Combazation/src/workflow-graph.ts)）；端口/保留 ID/悬空/分支/汇入/死循环/多回路/`1..10` 预算校验；`human_gate` 显式阻断禁跳过；`graph`+`steps` 语义一致性校验；`expectedRevision` 409 并发乐观锁与纯布局版本号策略；新增 **Scenario 33（33A–33E）** |
 
 ---
 
@@ -107,34 +109,22 @@
 
 ---
 
-## 8. 最新实测验证结果（对应 `4bb00f7` 与当前 V2 EXE `858EDA31...`）
+## 8. 最新实测验证结果（对应 `91d4074` 与当前 V2 EXE `58B433F9...`）
 
 | 验证项 | 命令 / 对象 | 结果 | 详情 |
 |---|---|---|---|
 | **TypeScript 类型检查** | `npx.cmd tsc --noEmit` | ✅ **0 错误** | 覆盖全部 `src/**/*.ts` |
 | **JS 语法检查** | `node --check web/app.js; node --check tests/integration.test.mjs` | ✅ **通过** | 无语法异常 |
-| **Codex P2.1-A 配置迁移** | `AI-Combazation-P21A-migration.mjs` | ✅ **2/2 通过 (`Mismatches: 0/2`)** | 对照升级 1 份备份 + 异常 EIO 时零改动原 v2 配置且抛出错误 |
-| **Codex P2.1-A 角色与克隆** | `AI-Combazation-P21A-roles.mjs` | ✅ **12/12 通过 (`Mismatches: 0/12`)** | 内置圆桌全局/任务/旧键/项目/实际执行、定制、失效阻断及克隆 400 均全绿 |
-| **Codex P2.1-A 参数冻结** | `AI-Combazation-P21A-freeze.mjs` | ✅ **4/4 通过 (`Mismatches: 0/4`)** | `continue_stage` 保持 `model-A` / 无系统提示词 / 无 `reasoning_effort` |
-| **Codex P2.1 成员归属预检** | `AI-Combazation-P21-identity.mjs` | ✅ **2/2 通过 (`Mismatches: 0/2`)** | 正向审计准备失败与退回开发准备失败均准确归因目标成员 |
-| **Codex 角色分配** | `AI-Combazation-role-check.mjs` | ✅ **4/4 通过** | 模板、交换、兼任、恢复默认 |
-| **Codex P203 成员校验恢复** | `AI-Combazation-P203-guard.mjs` | ✅ **4/4 通过** | 全绿 |
-| **Codex P203 上下文隔离** | `AI-Combazation-P203-lineage.mjs` | ✅ **3/3 通过** | 全绿 |
-| **Codex P202 审计退回恢复** | `AI-Combazation-P202-loop.mjs` | ✅ **12/12 通过** | 全绿 |
-| **Codex P201 连续恢复** | `AI-Combazation-P201-chain.mjs` | ✅ **3/3 通过** | 全绿 |
-| **Codex P20 边界测试** | `AI-Combazation-P20-edge.mjs` | ✅ **11/11 通过** | 全绿 |
-| **Codex P1.6 轮次控制** | `AI-Combazation-P16-rounds.mjs` | ✅ **8/8 通过** | 全绿 |
-| **Codex P1.6.1 恢复与暂停** | `AI-Combazation-P161-recovery.mjs` | ✅ **6/6 通过** | 12 份自动脚本合计 **71/71 全通过**（未修改任何脚本与断言） |
-| **Codex 浏览器圆桌实测** | `AI-Combazation-P21A-ui.mjs`（`http://127.0.0.1:62361/#/home`） | ✅ **1/1 通过 (`Mismatches: 0/1`, 0 控制台报错)** | 工作台三下拉默认显示 `qa-arch / qa-aud / qa-coord` 并实际按序完成 `run_d1048067b519` |
-| **项目集成回归测试** | `node tests/integration.test.mjs` | ✅ **Scenarios 0–32 + Bonus + EXE 冒烟与单实例全通过** | **Scenario 32（32A–32F）** 新增 **32F** 完整覆盖备份 EIO、圆桌角色优先级/互评不劫持/失效阻断、克隆 400 及空 `reasoningEffort` 恢复锁定 |
+| **Codex 全部独立脚本（13 份）** | `P21A-migration` (2/2) + `P21A-migration-commit` (3/3) + `P21A-roles` (12/12) + `P21A-freeze` (4/4) + `P21-identity` (2/2) + `role-check` (4/4) + `P203-guard` (4/4) + `P203-lineage` (3/3) + `P202-loop` (12/12) + `P201-chain` (3/3) + `P20-edge` (11/11) + `P16-rounds` (8/8) + `P161-recovery` (6/6) | ✅ **74/74 全通过** | 零修改任何 Codex 脚本与断言 |
+| **Codex 浏览器圆桌实测** | `AI-Combazation-P21A-ui.mjs`（`http://127.0.0.1:63350/#/home`） | ✅ **1/1 通过 (`Mismatches: 0/1`, 0 控制台报错)** | 工作台三下拉默认显示 `qa-arch / qa-aud / qa-coord` 并实际按序完成 `run_e047e64750cf` |
+| **项目集成回归测试** | `node tests/integration.test.mjs` | ✅ **Scenarios 0–33 + Bonus + EXE 冒烟与单实例全通过** | 新增 **Scenario 33（33A–33E）** 完整验证 4 个内置模板往返、Legacy/Fixed/Role 混合实际执行等价性、13 类负向结构与落盘 `human_gate` 运行阻断、`graph+steps` 冲突 400、`expectedRevision` 409 并发竞态与纯布局版本号、以及 `1/2` 轮次预算与 `continue_stage` 不增额 |
 
 ---
 
 ## 9. 已知限制与待开发边界
 
 - **尚未独立实测的范围**：
-  - Linux 宿主机真实编译打包与运行兼容性尚未在真实 Linux 环境下单独复跑。
-  - 本轮 P2.1-A 自动化及浏览器验收均在隔离模拟 CLI / 本地 HTTP Mock 环境下完成，未消耗真实付费远程模型推理额度。
+  - 真实 Linux 宿主机编译打包与运行、真实付费远程大模型及真实 Claude Desktop / Claude Code CLI 客户端尚未实测。
 - **暂缓与待启动模块**：
-  - **P2.1-B1（图双向编译）**、**P2.1-B2（人工确认 `human_gate` 与恢复）**、**P2.1-C（三栏可视化画布）**、**P2.1-D（完整端到端交付）** 及后续 **P2.1.1 – P2.4** 均未实施编码（`P2_ROADMAP.md` 已同步补充 Codex 审查后的 B1/B2 修订设计约束）。
-  - **当前严格暂停在 P2.1-A 等待 Codex 独立复验**，暂不启动 P2.1-B1，亦暂未创建稳定标签。
+  - **P2.1-B2（人工确认 `human_gate` 与恢复）**、**P2.1-C（三栏可视化画布）**、**P2.1-D（完整端到端交付）**、**P2.1.1（统一厂商适配、Claude 三接入与 MCP 中性身份）** 以及 **Release-Gate（全平台 BYOK、系统凭据安全存储、最小化子进程环境与发布隔离扫描，任何公开发布前强制门禁）** 均已完整规划但尚未实施编码。
+  - **当前严格暂停在 P2.1-B1 (`91d4074`) 等待 Codex 独立验收**，暂不启动 B2/C/Claude 适配，亦不创建稳定标签或公开发布。
