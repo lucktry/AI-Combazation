@@ -10,13 +10,13 @@
    - [PROJECT_CONTEXT.md](file:///I:/Antigravity/Antigravity%20Project/AI%20Combazation/PROJECT_CONTEXT.md)（架构、模块与安全边界）
    - [DEVELOPMENT_STATUS.md](file:///I:/Antigravity/Antigravity%20Project/AI%20Combazation/DEVELOPMENT_STATUS.md)（当前基线与 P2.0.1 验证结果）
    - [P2_ROADMAP.md](file:///I:/Antigravity/Antigravity%20Project/AI%20Combazation/P2_ROADMAP.md)（P2.1–P2.4 设计与验收要求）
-2. 检查工作区 Git 状态与当前分支（应位于 `feat/v2-p2-0`）：
+2. 检查工作区 Git 状态与当前分支（应位于 `feat/v2-p2-1`，`feat/v2-p2-0` 保留于 `fea9f96`）：
    ```powershell
    git status; git log --oneline -n 5
    ```
 3. **当前所处卡点说明**：
-   - **P2.0.4 执行状态与恢复上下文隔离修复已开发完成、测试全部通过并已提交推送**（功能提交 `29db5ac`，V2 EXE SHA-256 `3830905C5E9469393351A7698C479CA555BC984F63F7669A420810401170D198`）。
-   - **暂勿直接开工 P2.1，暂未创建 P2.0.2 – P2.0.4 标签**，等待用户通知 Codex 对 `29db5ac` 复验通过并下达进入 P2.1 的开发指令。
+   - **P2.1-A（角色自由分配、厂商解耦与准备阶段失败归属修复）已开发完成、全量测试与隔离浏览器验证全部通过**（`feat/v2-p2-1`，功能提交 `9f90a8f`，V2 EXE 大小 `94,978,560` 字节，SHA-256 `C8063A9C488CDC85F33149E789C3D885E98A5856E26AA6C2C84E4494D3B4DC3E`）。
+   - **暂勿直接开工 P2.1-B1，暂未创建稳定标签**，等待用户通知 Codex 对 `9f90a8f` 复验通过后再按 **P2.1-B1 → P2.1-B2 → P2.1-C → P2.1-D** 顺序推进。
 
 ---
 
@@ -24,12 +24,14 @@
 
 | 模块 / 文件 | 关注重点与关键函数 |
 |---|---|
-| [src/types.ts](file:///I:/Antigravity/Antigravity%20Project/AI%20Combazation/src/types.ts) | 核心数据模型：`AgentConfig`、`PipelineConfig`、`PipelineStep`、`PipelineCapabilities`、`SnapshotAgentBinding`、`PipelineRunSnapshot`、`NodeExecutionRecord`、`PersistedStepOutput`、`RunContinuationState`、`WorkflowGraph`、`RunRecord`、`FinalizationRoundRecord` |
-| [src/pipeline-engine.ts](file:///I:/Antigravity/Antigravity%20Project/AI%20Combazation/src/pipeline-engine.ts) | `inferPipelinePurpose`、`computePipelineCapabilities`、`normalizePipelineConfig`、`validatePipelineDefinition`、`buildPipelineRunSnapshot`（按节点冻结绑定与脱敏）、`renderTemplate`（`{{...}}` 双花括号与预览）、`getRunCapabilities` |
-| [src/orchestrator.ts](file:///I:/Antigravity/Antigravity%20Project/AI%20Combazation/src/orchestrator.ts) | `startPipelineRun`、`executePipeline`、`resolveEffectiveTestCommand`、`evaluateCompletionGate`、`resolveFrozenStepAgent`、`runFinalizationLoop`、`takeoverRun`、`retryRun`（由 `pipelineSnapshot` + `continuationState` / 有界 `sourceRunId` 追溯重建）、`pauseRun`/`resumeRun`/`controlRunRounds`、`formatRunAsMarkdown` |
-| [src/server.ts](file:///I:/Antigravity/Antigravity%20Project/AI%20Combazation/src/server.ts) | REST API & WebSocket 服务。**重要路由约定**：成员更新为 **`PUT /api/agents/:id`**，工作流更新为 **`PUT /api/pipelines/:id`**（并非 `PATCH`）；另有 `/api/models/*`、`/api/runs/*`、`/api/projects/*`、`/mcp`。所有面向客户端返回必须经 `sanitizeAgentForClient` 脱敏 |
-| [src/diagnostics.ts](file:///I:/Antigravity/Antigravity%20Project/AI%20Combazation/src/diagnostics.ts) | `evaluateAgentReadOnlyCapability`（判断 Codex沙箱 / API无文件系统 / 不支持只读）、`classifyRunError`（中文错误分类与建议操作，含 `test_failed`）、`getStageLabelChinese` |
-| [src/store.ts](file:///I:/Antigravity/Antigravity%20Project/AI%20Combazation/src/store.ts) | 本地 JSON 读写、`runs/` 持久化、回收站与软删除/恢复、历史格式向后兼容加载 |
+| [src/types.ts](file:///I:/Antigravity/Antigravity%20Project/AI%20Combazation/src/types.ts) | 核心数据模型：`AgentConfig`、`PipelineConfig`、`PipelineStep`、`PipelineCapabilities`、`SnapshotAgentBinding`、`RunLastFailure`、`PipelineRunSnapshot`、`NodeExecutionRecord`、`PersistedStepOutput`、`RunContinuationState`、`WorkflowGraph`、`RunRecord`、`FinalizationRoundRecord` |
+| [src/errors.ts](file:///I:/Antigravity/Antigravity%20Project/AI%20Combazation/src/errors.ts) | `ValidationError` 领域校验异常（400/409 状态区分） |
+| [src/role-resolution.ts](file:///I:/Antigravity/Antigravity%20Project/AI%20Combazation/src/role-resolution.ts) | **P2.1-A 核心**：四级解析（`单步覆盖→任务角色→模板→项目→全局`）、`legacy`/`fixed`/`role` 三绑定模式、`isStrictReadOnlyStep`、`resolveTakeoverAuditorId`、`assertTakeoverWriteCapable`、`resolveSummarizerAgentId` |
+| [src/pipeline-engine.ts](file:///I:/Antigravity/Antigravity%20Project/AI%20Combazation/src/pipeline-engine.ts) | `inferPipelinePurpose`、`computePipelineCapabilities`、`normalizePipelineConfig`（保留旧版 `bindingMode: undefined`）、`validatePipelineDefinition`、`buildPipelineRunSnapshot`（按节点冻结模型/空提示词/来源/能力并脱敏）、`renderTemplate`、`getRunCapabilities` |
+| [src/orchestrator.ts](file:///I:/Antigravity/Antigravity%20Project/AI%20Combazation/src/orchestrator.ts) | `startPipelineRun`（单次解析+冻结）、`executePipeline`（`commitStepEntry` + `recordLastFailure` + 按 `agentId::stepId::ro|rw` 隔离会话）、`resolveEffectiveTestCommand`、`evaluateCompletionGate`、`resolveFrozenStepAgent`、`runFinalizationLoop`、`takeoverRun`、`retryRun`、`summarizeRunCollaboration`、`formatRunAsMarkdown` |
+| [src/server.ts](file:///I:/Antigravity/Antigravity%20Project/AI%20Combazation/src/server.ts) | REST API & WebSocket 服务。含 `POST /api/pipelines/resolve-bindings`、兼容物化 `POST /api/pipelines/:id/clone`、成员/工作流 **`PUT`** 路由、`/mcp` 与脱敏 `sanitizeAgentForClient` |
+| [src/diagnostics.ts](file:///I:/Antigravity/Antigravity%20Project/AI%20Combazation/src/diagnostics.ts) | `evaluateAgentReadOnlyCapability`、`evaluateAgentWriteCapability`、`resolveAgentDisplay`（优先读取 `lastFailure` 精确归因）、`classifyRunError`、`getStageLabelChinese` |
+| [src/store.ts](file:///I:/Antigravity/Antigravity%20Project/AI%20Combazation/src/store.ts) | 本地 JSON 持久化、`config.v2.bak-*.json` 自动备份与 v2→v3 幂等迁移、`createDefaultRoleAssignments`、`runs/` 持久化、回收站与软删除 |
 | [src/hub.ts](file:///I:/Antigravity/Antigravity%20Project/AI%20Combazation/src/hub.ts) | 运行状态锁、工作区写入控制、暂停/恢复 Promise 队列、日志追加与事件广播 |
 | [src/adapters/cli.ts](file:///I:/Antigravity/Antigravity%20Project/AI%20Combazation/src/adapters/cli.ts) | DSH（通过临时 `--patch` YAML 传模型/Provider/推理等级）、Codex（`--sandbox read-only`/`workspace-write` 与 `-m` / `model_reasoning_effort`）、Custom CLI（环境变量 `AI_COMBAZATION_MODEL` / `AI_COMBAZATION_REASONING_EFFORT`） |
 | [src/model-discovery/index.ts](file:///I:/Antigravity/Antigravity%20Project/AI%20Combazation/src/model-discovery/index.ts) | 统一模型发现入口、缓存隔离读写与凭证保护（Codex / DSH / OpenAI Compatible / Gemini / Ollama / Generic） |
@@ -72,13 +74,14 @@ Start-Process -FilePath ".\dist\ai-combazation-v2.exe" -ArgumentList "--no-open"
 
 ### 3.3 全量回归测试与 Codex 独立验收脚本
 ```powershell
-# 1. 项目官方集成回归套件（Scenarios 0–31 + Bonus + V2 EXE 冒烟与单实例唤醒）
+# 1. 项目官方集成回归套件（Scenarios 0–32 + Bonus + V2 EXE 冒烟与单实例唤醒）
 node "tests\integration.test.mjs"
 
-# 2. Codex 独立边界回归脚本（只读执行，严禁修改其断言与逻辑，合计 51 项）
+# 2. Codex 独立边界回归脚本（只读执行，严禁修改其断言与逻辑，合计 53 项）
+node "I:\mklink\Codex Download\Chat with Codex\AI-Combazation-P21-identity.mjs"
+node "I:\mklink\Codex Download\Chat with Codex\AI-Combazation-role-check.mjs"
 node "I:\mklink\Codex Download\Chat with Codex\AI-Combazation-P203-guard.mjs"
 node "I:\mklink\Codex Download\Chat with Codex\AI-Combazation-P203-lineage.mjs"
-node "I:\mklink\Codex Download\Chat with Codex\AI-Combazation-role-check.mjs"
 node "I:\mklink\Codex Download\Chat with Codex\AI-Combazation-P202-loop.mjs"
 node "I:\mklink\Codex Download\Chat with Codex\AI-Combazation-P201-chain.mjs"
 node "I:\mklink\Codex Download\Chat with Codex\AI-Combazation-P20-edge.mjs"
@@ -102,12 +105,10 @@ node "I:\mklink\Codex Download\Chat with Codex\AI-Combazation-P161-recovery.mjs"
 
 ---
 
-## 5. 下一阶段衔接任务清单（P2.1 准备就绪）
+## 5. 下一阶段衔接任务清单（等待 P2.1-A 复验后按 B1 → B2 → C → D 推进）
 
-当 Codex 确认 `29db5ac`（P2.0.4）复验全部通过且用户指示开始 **P2.1** 时：
-1. 在 `src/types.ts` 与 `src/pipeline-engine.ts` 中补齐画布静态图校验器与 `WorkflowGraph -> PipelineStep[]` 编译/反编译（由现有 `steps` 生成画布坐标与连线）接口（按需暴露 REST/MCP 校验与编译端点）。
-2. 在「工作流」页实现三栏式原生 HTML/SVG 可视化节点拖拽与端口连线编辑器（支持 `start`、`work`、`audit`、`human_gate`、`notify`、`end`，支持放大/缩小/平移/自动布局/Undo-Redo/双花括号模板预览）。
-3. 补齐 `human_gate` 运行挂起（`waiting_input`）及人工补充后恢复放行/退回路径。
-4. 落地**角色自由分配与厂商解耦**：支持独立 `统筹师` 预设及全局/项目/模板/单次任务四级覆盖，解除 `store.ts` / `detector.ts` / `mcp/protocol.ts` / `web/app.js` 运行时隐式固定绑定（`gemini-hydrogen` 等仅作初始化默认参考），支持画布任意节点自由指派成员、角色、模型、推理等级与系统提示词。
-5. 继 P2.1 后规划 **P2.1.1 统一厂商适配机制与 Claude 原生接入**（见 P2_ROADMAP.md），并参考 PROJECT_CONTEXT.md 的运行时固定身份盘点清单。
-6. 为 P2.1 增加自动化回归测试与浏览器画布交互截图验收，打包验证后保持 P2.0.4 及先前全部测试（Codex 八份脚本合计 51/51、`integration.test.mjs` 0–31+）全绿。
+当 Codex 确认 P2.1-A 复验全部通过且用户指示继续 **P2.1-B1** 时（详见 [P2_ROADMAP.md](file:///I:/Antigravity/Antigravity%20Project/AI%20Combazation/P2_ROADMAP.md) 的修订约束）：
+1. **P2.1-B1（工作流双向图编译器）**：采用单一平铺 `WorkflowGraphNode` 结构，实现严格图静态校验、`WorkflowGraph <-> PipelineStep[]` 无损往返编译/反编译、传 `graph` + `steps` 一致性比对与 `expectedRevision` 409 乐观锁。
+2. **P2.1-B2（人工确认 `human_gate` 与恢复机制）**：实现 `waiting_input` 挂起、`gateId` 单次决策幂等与 `stepId` 输出分离；保证审计接管终审后沿通过出口推进而不跳过 `human_gate`/`notify`；等待释放锁后重新核验文件哈希与审计依据；实施统一总轮次预算（`1..10`）。
+3. **P2.1-C & P2.1-D（三栏可视化画布与完整交付）**：在 `web/` 实现三栏式原生 HTML/SVG 节点拖拽与端口连线编辑器（同步检查 [scripts/embed-assets.mjs](file:///I:/Antigravity/Antigravity%20Project/AI%20Combazation/scripts/embed-assets.mjs) 打包），完成离线单文件 EXE 全量回归与浏览器交互验收。
+4. 后续按路线图推进 **P2.1.1（统一厂商适配机制与 Claude 原生接入）→ P2.2 → P2.3 → P2.4**。

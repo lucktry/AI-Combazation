@@ -22,14 +22,12 @@ Gemini、Claude、Codex、DeepSeek 及本地模型均为平台中可自由替换
 - **四维独立配置模型**：**AI 成员**、**模型**、**角色**、**连接通道** 相互解耦；角色定义协作职责，工作流定义节点与流转关系，实际执行严格遵循用户指定的成员与模型，同时保留各通道真实的只读/写权限能力限制。
 - **角色不与厂商/客户端永久绑定**：架构师、统筹师、开发工程师、审计官、测试工程师等职责均不得写死绑定某特定厂商、模型或客户端。Gemini 可作为初始化默认统筹师，但用户必须能够自由更换为其他具备相应能力的 AI 成员；**架构师**与**统筹师**支持独立分配，也允许同一 AI 兼任多角色或同一角色配置多个 AI。
 - **角色与配置解析优先级**：**`本次任务指定 → 工作流节点指定 → 项目默认 → 全局默认`**。
-- **初始化默认值与运行时解耦盘点（作为 P2.1 解耦基线）**：
-  - `src/store.ts`：初始种子成员将 `gemini-hydrogen` 设为 `架构师 / 统筹者 (Antigravity)`，内置工作流默认绑定 `deepseek-fish` / `gpt-astra`（且默认审计提示词含有开发成员名称文案）。
-  - `src/detector.ts`：自动接入 Antigravity 时默认生成/匹配 `gemini-hydrogen`（`--agent gemini-hydrogen`），自动检测列表亦按固定默认 ID 映射 `deepseek-fish` / `gpt-astra`。
-  - `src/mcp/protocol.ts`：外部 MCP 工具调用未传 `callerAgentId` 时默认回退为 `gemini-hydrogen`。
-  - `web/app.js`：工作台默认角色选择器及角色预设中目前有 `架构师` 而缺少独立的 `统筹师` 预设，全局及项目级自由指定统筹 AI 的界面配置尚未完善。
-  - **Codex 补充盘点的运行时固定身份**：`src/orchestrator.ts` 中 `takeoverRun` 的 `'gpt-astra'` 回退与 `summarizeRunCollaboration` 优先选择 `'gpt-astra'` / `'deepseek-fish'`；`src/diagnostics.ts` 的默认成员归属与简称映射；`src/index.ts` 与 `src/server.ts` 中 MCP 启动参数的固定 `gemini-hydrogen` 身份；`src/store.ts` 中固定的开发者名称提示词。
-  - **解析规则**：区分「继承角色默认成员」与「固定成员绑定」；外部 MCP 调用者身份不等于工作流统筹师；显式选择的成员失效时必须清晰报错，禁止静默改派。
-  - **改造原则**：严格区分「首次初始化默认值」与「运行时强绑定」；P2.1 起可视化工作流与工作台/项目设置将解除隐式默认绑定，支持自由指派与切换。
+- **初始化默认值与运行时解耦（P2.1-A 已实施，待 Codex 复验）**：
+  - `src/store.ts`：`createDefaultRoleAssignments(agents)` 仅对实际存在的成员写入 canonical 角色（`coordinator` / `architect` / `developer` / `auditor` / `tester`）；`gemini-hydrogen` 身份描述已中性化；内置模板步骤使用 `bindingMode: 'role'` + `roleSlot` 继承角色，禁止对用户自定义旧模板擅自改写 `bindingMode`；v2→v3 幂等迁移前自动写入 `config.v2.bak-<ts>.json` 备份。
+  - `src/detector.ts` / `src/index.ts` / `src/mcp/protocol.ts`：外部 MCP 调用者与工作流统筹师彻底分离，未传 `callerAgentId` 时默认使用 `'mcp-caller'`，工作台/MCP 发起任务按四级优先级解析工作流节点角色。
+  - `src/orchestrator.ts` / `src/diagnostics.ts` / `src/role-resolution.ts`：`takeoverRun` 与 `summarizeRunCollaboration` 优先按显式指定、当前任务冻结绑定、项目/全局配置及真实写入能力解析，移除 `'gpt-astra'` / `'deepseek-fish'` 硬编码回退；准备阶段失败通过 `lastFailure` 精确归因到目标节点及对应成员，杜绝误报上游成员。
+  - `web/app.js`：工作台默认角色选择器与角色预设已补齐独立 `统筹师` / `架构师`，全局（设置页）、项目弹窗、工作流编辑器、工作台均支持独立分配与互换；工作台仅提交用户显式覆盖值。
+- **解析规则**：区分「继承角色（`bindingMode: 'role'`）」「固定成员（`bindingMode: 'fixed'`）」与「旧版兼容（`bindingMode: undefined`）」；外部 MCP 调用者身份不等于工作流统筹师；显式选择的成员失效时按 fail-fast 清晰报错，禁止静默改派。
 
 ### 执行状态转换与恢复作用域规则表（P2.0.4 基线）
 
@@ -75,8 +73,10 @@ AI Combazation/
 ├── src/
 │   ├── index.ts                 # CLI 入口、参数解析(--port/--data-dir/--mcp-stdio/--no-open)、单实例检测、Hub 启动
 │   ├── hub.ts                   # Hub 核心运行态管理（运行锁、暂停/恢复唤醒、SSE/WS 事件流、代理状态）
-│   ├── types.ts                 # 全量共享类型定义（Agent、Pipeline、Capabilities、Snapshot、NodeExecution、RunRecord）
-│   ├── store.ts                 # 本地 JSON 持久化存储（config.json、projects、runs/*.json、回收站软删除与兼容迁移）
+│   ├── types.ts                 # 全量共享类型定义（Agent、Pipeline、Capabilities、Snapshot、NodeExecution、RunRecord、lastFailure）
+│   ├── errors.ts                # 领域错误定义（ValidationError）
+│   ├── role-resolution.ts       # P2.1-A 四级角色与成员解析器（task→workflow→project→global、只读/写入门禁、接管与总结成员解析）
+│   ├── store.ts                 # 本地 JSON 持久化存储（config.json、v2→v3 备份迁移、projects、runs/*.json、回收站软删除与兼容迁移）
 │   ├── orchestrator.ts          # 协作编排核心引擎（startPipelineRun、executePipeline、门禁校验、审计官接管收尾、retryRun、pause/resume/control）
 │   ├── pipeline-engine.ts       # P2.0 工作流引擎（目的推导、能力计算、静态校验、按节点冻结快照、双花括号模板渲染）
 │   ├── server.ts                # HTTP + WebSocket 服务、静态资源分发、全量 REST API 与请求鉴权/脱敏拦截
@@ -115,7 +115,7 @@ AI Combazation/
 ├── bridge/                      # 浏览器桥接脚本与 Chrome 扩展清单
 ├── scripts/                     # 资源内嵌、esbuild 打包与 Node SEA 可执行文件生成脚本
 ├── tests/
-│   ├── integration.test.mjs     # 全量端到端集成回归测试（Scenarios 0–28 + Bonus + V2 EXE 冒烟与单实例唤醒）
+│   ├── integration.test.mjs     # 全量端到端集成回归测试（Scenarios 0–32 + Bonus + V2 EXE 冒烟与单实例唤醒）
 │   └── e2e-real-cli.test.mjs    # 本机真实 CLI 端到端验证脚本（需本机真实授权环境）
 └── dist/                        # 构建输出（Git 忽略：dist/ai-combazation-v2.exe 等）
 ```

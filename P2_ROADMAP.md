@@ -1,6 +1,6 @@
 # AI Combazation P2 演进路线图与设计规范（P2_ROADMAP）
 
-> 说明：P2 总体方案已经用户与 Codex 评审确认（对应提交基线 `2839c11` → P2.0 `149c0a3` → P2.0.1 `16c19cf` → P2.0.2 `4a075da` → P2.0.3 `fd1e342` → P2.0.4 `29db5ac`）。当前已完成 P2.0 – P2.0.4 执行底座加固，**等待 Codex 对 `29db5ac` 复验通过后，按以下 P2.1 → P2.1.1 → P2.2 → P2.3 → P2.4 顺序推进。**
+> 说明：P2 总体方案与分段节奏已根据 Codex 独立审查（`AI-Combazation-P21-review-fea9f96.md`）修订：P2.0.4 稳定基线保留于 `feat/v2-p2-0` (`fea9f96`)；P2.1 拆分为 **P2.1-A → P2.1-B1 → P2.1-B2 → P2.1-C → P2.1-D**，后续接 **P2.1.1 → P2.2 → P2.3 → P2.4**。**当前已完成 P2.1-A 并暂停，等待 Codex 独立复验后方可启动 P2.1-B1。**
 
 ---
 
@@ -18,9 +18,43 @@
 
 ## 2. 分阶段实施路线（P2.1 – P2.4）
 
-### 阶段 P2.1：可视化节点拖拽、连线编辑器与图编译执行
+### 阶段 P2.1：角色自由分配与可视化工作流（拆分为 P2.1-A → B1 → B2 → C → D）
 
-- **核心目标**：在保留首页「简洁工作台」不变的前提下，在「工作流」页落地三栏式可交互节点画布，并同步实现图→`PipelineStep[]` 编译器，使画布连出的工作流**当场即可保存并真实执行**。
+#### P2.1-A：角色自由分配、厂商解耦与身份归属修复（✅ 已完成，待 Codex 复验）
+
+- **已落地能力**：
+  - 独立 `统筹师`（`coordinator`）与 `架构师`（`architect`）自由分配、互换、一人多角与同角多 AI。
+  - 统一四级解析引擎（[src/role-resolution.ts](file:///I:/Antigravity/Antigravity%20Project/AI%20Combazation/src/role-resolution.ts)）：`单步覆盖 → 本次任务角色 → 工作流节点/模板 → 项目默认 → 全局默认`，`startPipelineRun` 一次解析并按节点冻结（包含空系统提示词 `""`、未指定模型 `""`、绑定来源及真实写/只读能力）。
+  - 准备阶段失败归因（`lastFailure`）精确锁定目标节点与冻结成员，修复「更换执行成员并重试」弹窗（禁止选择失效原成员、无有效候选禁用提交）。
+  - 解除 `orchestrator.ts`、`diagnostics.ts`、`store.ts`、`detector.ts`、`mcp/protocol.ts`、`web/app.js` 运行时对特定厂商/ID 的硬编码绑定；v2→v3 幂等配置迁移前写入 `config.v2.bak-*.json` 备份。
+
+##### P2.1-A 修订后兼容规则表
+
+| 主题 | 规则与实现约定 |
+|---|---|
+| **三种绑定模式兼容 (`legacy` / `fixed` / `role`)** | 1. **未声明 `bindingMode`（`legacy`）**：保留 P2.0 语义——`stepOverrides[step.id]` → `roleAssignments[step.id]` → 步骤固定 `step.agentId`；绝不在迁移时改写旧自定义模板为 `'fixed'`。<br>2. **显式 `'fixed'`**：仅接受 `stepOverrides[step.id]`，忽略 `roleAssignments` 与默认角色；原成员不存在时立即 fail-fast 报错。<br>3. **显式 `'role'`**：按 `stepOverrides[step.id]` → `roleAssignments`（按 `taskKeys` 与 `roleSlot`）→ `pipeline.defaultRoles[roleSlot]` → `project.defaultRoles[roleSlot]` → `settings.defaultRoles[roleSlot]` → 内置模板默认兜底，绝不让迁移残留 `agentId` 遮蔽项目/全局默认；工作台仅提交用户显式选择的覆盖项。 |
+| **旧模板克隆与步骤 ID 兼容** | `POST /api/pipelines/:id/clone` 复制内置 `role` 模板时，默认将各步骤物化为具体 `agentId`（`bindingMode: undefined`，保留 `roleSlot` 提示），保障依赖直接改 `step.agentId` 的 P2.0 客户端兼容；传 `preserveRoleBindings: true` 时保留 `bindingMode: 'role'`。步骤 ID 与角色同名（如 `coordinator`）或不同名均正确解析。 |
+| **只读保护 vs 传统/模拟审计兼容** | 角色职责、审计判定与受控只读能力分别建模：`isStrictReadOnlyStep` 对 `code_review`、`caps.readOnly`、`step.readOnly === true`、`step.strictReadOnly === true`、`readonly-review` 强制要求真实只读能力（禁止 `generic` CLI 等降级或事后文件对比充当沙箱）；普通 `custom` / `dev-audit-loop` 非强制审计保留对普通/模拟 CLI 的兼容并诚实标注「未强制只读」；`testCommand` 由 Hub 独立执行，不受审计成员只读限制。 |
+| **接管修复与群聊总结解耦** | `takeoverRun` 按 `explicit auditorAgentId → 任务冻结审计节点 → 项目/全局 auditor` 解析且强制检验 `assertTakeoverWriteCapable`（无写入能力如无 FS 的 API/只读通道拒绝标为可本地修复）；`summarizeRunCollaboration` 按 `summarizerAgentId → 任务冻结协调者/参与成员 → 项目/全局 coordinator → 首选在线成员` 解析。 |
+| **同成员多职责会话隔离** | 运行期按 `agentId::stepId::ro|rw` 隔离下游 CLI 会话，只读/审计步骤强制 `freshSession: true`，避免复用可写会话做审计。 |
+| **空值冻结与失败归因** | `PipelineRunSnapshot` 显式冻结 `hasExplicitModel`、`hasExplicitSystemPrompt`（允许 `""` 冻结为空，恢复时绝不回退成成员当前默认）。`commitStepEntry` 与 `recordLastFailure` 记录 `stepPhase`（`preparing`/`dispatched`/`completed`），准备失败取该步骤冻结成员，不借用上游成员。 |
+| **MCP / REST 入口兼容** | 保留 `role_assignments`、`step_overrides`、`initiator_agent`、`reviewer`/`single`/`participant_a`/`participant_b` 等历史键并补充归属测试；未指定外部调用者统一记为 `'mcp-caller'`，与工作流统筹师解耦；REST 入口统一支持 camelCase。 |
+| **v2→v3 迁移与回滚** | `loadOrSeedConfig` 首次升级前原子写入 `config.v2.bak-<ts>.json`；仅种子写入 5 个 canonical 角色到真实存在的成员；二次重启幂等不重复创建备份或覆盖用户修改；回退时可恢复备份副本且不破坏新版 `runs/*.json`。 |
+
+#### P2.1-B1 与 P2.1-B2：图编译器与人工确认机制（📝 设计已修订、尚未实施）
+
+- **P2.1-B1（工作流双向图编译器 — 待 P2.1-A 复验通过后启动）**：
+  - 采用单一平铺 `WorkflowGraphNode` 结构（避免 `config` 嵌套与平铺双口径），严格校验重名 ID、保留 ID 冲突、无效端口、悬空边、非法汇入、不可达节点、无上限回路；无法无损反编译时返回明确原因，禁止静默改写。
+  - 同时提交 `graph` 与 `steps` 时执行规范化语义一致性校验，冲突直接报错（400），保留仅传 `steps` 的旧接口兼容；更新携带 `expectedRevision`，过期返回 409。
+- **P2.1-B2（人工确认 `human_gate` 与重启恢复 — 待 B1 后启动）**：
+  - **收尾不绕过下游节点**：审计官接管修复并独立终审通过后（或手动接管复审通过后），必须沿着工作流图的审计「通过出口」继续推进至下游 `human_gate` / `notify` / `end`，不得直接跳过而返回 `completed`；强制人工放行需显式记录授权轨迹且不得伪装成自动通过。
+  - **释放锁后重校验成果**：等待 `human_gate` 期间释放工作区目录锁并记录基线引用、待确认时文件哈希状态、最新测试结果及审计对应版本；重新加锁后核验，若文件已发生外部变更则作废旧批准，要求重新审计或测试。
+  - **单次决策幂等与游标输出分离**：每次进入门禁生成新 `gateId`，加锁/校验并持久化后再唤醒下游，并发重复提交幂等只推进一次，冲突动作/不同批注返回 409；区分 `gateId` 决策游标与稳定 `stepId` 模板输出，保留人工批注真实来源不伪造审计结论。
+  - **统一总轮次预算**：首阶段仅启用单任务总轮次上限（`1` = 仅首轮不返工、`2` = 最多退回 1 次、`1..10` 封顶），审计退回与人工退回共享配额，异常重试不耗额度，冲突回边直接拒绝保存；纯人工退回不得自动授予审计官写入接管权。
+
+#### P2.1-C & P2.1-D：三栏可视化画布与完整交付（📝 已规划、尚未实施）
+
+- **核心目标**：在保留首页「简洁工作台」不变的前提下，在「工作流」页落地三栏式可交互节点画布，配合服务端图编译与人工确认节点实现**所连即所跑**，并在 D 阶段完成离线单文件 EXE 全量端到端与浏览器交付。
 - **前端界面布局**：
   - **顶部工具栏**：模板切换、名称与版本号（`vN`）、静态校验徽标（通过 / N 个错误定位）、缩放（50%–200% / 适应画布）、自动排列、撤销/重做（Undo/Redo）、保存、另存为模板、**在工作台使用**。
   - **左侧节点库**：支持拖拽/点击添加首版节点：
