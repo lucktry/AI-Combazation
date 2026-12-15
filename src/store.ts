@@ -440,141 +440,165 @@ export class Store {
 
   private loadOrSeedConfig(detectedClients: DetectedClientInfo[]): AppConfig {
     if (fs.existsSync(this.configPath)) {
+      let raw: string;
+      let parsed: Partial<AppConfig>;
       try {
-        const raw = fs.readFileSync(this.configPath, 'utf8');
-        const parsed = JSON.parse(raw) as Partial<AppConfig>;
-        const rawVersion = parsed.version ?? 1;
-        const loadedAgents =
-          Array.isArray(parsed.agents) && parsed.agents.length > 0
-            ? parsed.agents
-            : createDefaultAgents(this.dataDir, detectedClients);
-        const seeded: AppConfig = {
-          version: rawVersion,
-          agents: loadedAgents,
-          pipelines:
-            Array.isArray(parsed.pipelines) && parsed.pipelines.length > 0
-              ? parsed.pipelines
-              : createDefaultPipelines(),
-          projects: Array.isArray(parsed.projects) ? parsed.projects : [],
-          settings: {
-            ...createDefaultSettings(rawVersion < 3 ? loadedAgents : []),
-            ...(parsed.settings ?? {}),
-          },
-        };
-
-        // Ensure new built-in code-review-only pipeline is available and migrate pipelines to P2 schema non-destructively
-        const hasCodeReview = seeded.pipelines.some((p) => p.id === 'code-review-only');
-        let configDirty = false;
-        if (!hasCodeReview) {
-          const builtInReview = createDefaultPipelines().find((p) => p.id === 'code-review-only');
-          if (builtInReview) {
-            seeded.pipelines.push(builtInReview);
-            configDirty = true;
-          }
+        raw = fs.readFileSync(this.configPath, 'utf8');
+        parsed = JSON.parse(raw) as Partial<AppConfig>;
+        if (!parsed || typeof parsed !== 'object') {
+          throw new Error('config.json root must be a JSON object');
         }
+      } catch (err) {
+        console.error('[store] Failed to read or parse existing config.json; preserving original file:', err);
+        throw err instanceof Error ? err : new Error(String(err));
+      }
+
+      const rawVersion = parsed.version ?? 1;
+      const loadedAgents =
+        Array.isArray(parsed.agents) && parsed.agents.length > 0
+          ? parsed.agents
+          : createDefaultAgents(this.dataDir, detectedClients);
+      const seeded: AppConfig = {
+        version: rawVersion,
+        agents: loadedAgents,
+        pipelines:
+          Array.isArray(parsed.pipelines) && parsed.pipelines.length > 0
+            ? parsed.pipelines
+            : createDefaultPipelines(),
+        projects: Array.isArray(parsed.projects) ? parsed.projects : [],
+        settings: {
+          ...createDefaultSettings(rawVersion < 3 ? loadedAgents : []),
+          ...(parsed.settings ?? {}),
+        },
+      };
+
+      // Ensure new built-in code-review-only pipeline is available and migrate pipelines to P2 schema non-destructively
+      const hasCodeReview = seeded.pipelines.some((p) => p.id === 'code-review-only');
+      let configDirty = false;
+      if (!hasCodeReview) {
+        const builtInReview = createDefaultPipelines().find((p) => p.id === 'code-review-only');
+        if (builtInReview) {
+          seeded.pipelines.push(builtInReview);
+          configDirty = true;
+        }
+      }
+      seeded.pipelines = seeded.pipelines.map((pl) => {
+        const needsNorm =
+          !pl.capabilities ||
+          pl.schemaVersion !== 2 ||
+          typeof pl.isBuiltin !== 'boolean' ||
+          typeof pl.version !== 'number' ||
+          typeof pl.revision !== 'number';
+        if (needsNorm) configDirty = true;
+        return normalizePipelineConfig(pl);
+      });
+
+      // Migrate v1 clipboard_relay default configs to detected native CLI
+      if (rawVersion < 2) {
+        const dshClient = detectedClients.find((c) => c.id === 'deepseek-harness');
+        const codexClient = detectedClients.find((c) => c.id === 'codex');
+
+        const fish = seeded.agents.find((a) => a.id === 'deepseek-fish');
+        if (fish && fish.adapter === 'clipboard_relay' && dshClient?.installed && dshClient.entryPath) {
+          fish.adapter = 'cli';
+          fish.config = {
+            ...fish.config,
+            cliPreset: 'dsh',
+            nodePath: dshClient.nodePath,
+            dshBinPath: dshClient.entryPath,
+            dshProvider: dshClient.defaultProvider || 'deepseek-account',
+            cliModel: dshClient.defaultModel || 'deepseek-flash',
+            dshReasoningEffort: fish.config.dshReasoningEffort || 'high',
+            cliUseJsonEvents: true,
+            cliTimeoutSec: fish.config.cliTimeoutSec || 900,
+          };
+        }
+
+        const astra = seeded.agents.find((a) => a.id === 'gpt-astra');
+        if (astra && astra.adapter === 'clipboard_relay' && codexClient?.installed && codexClient.executablePath) {
+          astra.adapter = 'cli';
+          astra.config = {
+            ...astra.config,
+            cliPreset: 'codex',
+            cliCommand: codexClient.executablePath,
+            codexSandbox: astra.config.codexSandbox || 'read-only',
+            cliModel: codexClient.defaultModel || '',
+            cliUseJsonEvents: true,
+            cliTimeoutSec: astra.config.cliTimeoutSec || 900,
+          };
+        }
+
+        seeded.version = 2;
+        configDirty = true;
+      }
+
+      // Migrate v2 -> v3 safely: write & verify backup to temp file, atomically commit backup, ONLY THEN commit v3.
+      if (rawVersion < 3) {
+        const ts = Date.now();
+        const tmpBackupPath = path.join(this.dataDir, `config.v${rawVersion}.bak-${ts}.tmp.json`);
+        const backupPath = path.join(this.dataDir, `config.v${rawVersion}.bak-${ts}.json`);
+        try {
+          fs.writeFileSync(tmpBackupPath, raw, 'utf8');
+          const verified = fs.readFileSync(tmpBackupPath, 'utf8');
+          if (verified !== raw) {
+            throw new Error('Config backup content verification mismatch');
+          }
+          fs.renameSync(tmpBackupPath, backupPath);
+        } catch (bakErr) {
+          try {
+            if (fs.existsSync(tmpBackupPath)) fs.unlinkSync(tmpBackupPath);
+          } catch {
+            // Best-effort cleanup of temp backup
+          }
+          console.error(
+            `[store] Aborting config v${rawVersion}->v3 migration: failed to create backup; original config preserved:`,
+            bakErr
+          );
+          throw bakErr instanceof Error ? bakErr : new Error(String(bakErr));
+        }
+
+        const fallbackRoles = createDefaultRoleAssignments(seeded.agents);
+        const mergedRoles: Record<string, string> = { ...(parsed.settings?.defaultRoles ?? {}) };
+        for (const [k, v] of Object.entries(fallbackRoles)) {
+          if (!mergedRoles[k]) mergedRoles[k] = v;
+        }
+        seeded.settings.defaultRoles = mergedRoles;
+
         seeded.pipelines = seeded.pipelines.map((pl) => {
-          const needsNorm =
-            !pl.capabilities ||
-            pl.schemaVersion !== 2 ||
-            typeof pl.isBuiltin !== 'boolean' ||
-            typeof pl.version !== 'number' ||
-            typeof pl.revision !== 'number';
-          if (needsNorm) configDirty = true;
-          return normalizePipelineConfig(pl);
+          if (!pl.isBuiltin) return pl;
+          return {
+            ...pl,
+            steps: pl.steps.map((st) => {
+              const info = getBuiltinStepRoleInfo(st.id);
+              const next = { ...st };
+              if (!next.bindingMode && info) {
+                next.bindingMode = 'role';
+                next.roleSlot = next.roleSlot || info.slot;
+              }
+              if (
+                pl.id === 'dev-audit-loop' &&
+                next.id === 'audit' &&
+                typeof next.promptTemplate === 'string'
+              ) {
+                next.promptTemplate = next.promptTemplate.replace(
+                  '## 本轮开发者的变更说明（来自大肥鱼 DeepSeek-V4.1-Flash）',
+                  '## 本轮开发者的变更说明'
+                );
+              }
+              return next;
+            }),
+          };
         });
 
-        // Migrate v1 clipboard_relay default configs to detected native CLI
-        if (rawVersion < 2) {
-          const dshClient = detectedClients.find((c) => c.id === 'deepseek-harness');
-          const codexClient = detectedClients.find((c) => c.id === 'codex');
-
-          const fish = seeded.agents.find((a) => a.id === 'deepseek-fish');
-          if (fish && fish.adapter === 'clipboard_relay' && dshClient?.installed && dshClient.entryPath) {
-            fish.adapter = 'cli';
-            fish.config = {
-              ...fish.config,
-              cliPreset: 'dsh',
-              nodePath: dshClient.nodePath,
-              dshBinPath: dshClient.entryPath,
-              dshProvider: dshClient.defaultProvider || 'deepseek-account',
-              cliModel: dshClient.defaultModel || 'deepseek-flash',
-              dshReasoningEffort: fish.config.dshReasoningEffort || 'high',
-              cliUseJsonEvents: true,
-              cliTimeoutSec: fish.config.cliTimeoutSec || 900,
-            };
-          }
-
-          const astra = seeded.agents.find((a) => a.id === 'gpt-astra');
-          if (astra && astra.adapter === 'clipboard_relay' && codexClient?.installed && codexClient.executablePath) {
-            astra.adapter = 'cli';
-            astra.config = {
-              ...astra.config,
-              cliPreset: 'codex',
-              cliCommand: codexClient.executablePath,
-              codexSandbox: astra.config.codexSandbox || 'read-only',
-              cliModel: codexClient.defaultModel || '',
-              cliUseJsonEvents: true,
-              cliTimeoutSec: astra.config.cliTimeoutSec || 900,
-            };
-          }
-
-          seeded.version = 2;
-          configDirty = true;
-        }
-
-        // Migrate v2 -> v3 safely (backup before writing, fill missing defaultRoles, decouple built-in templates only, NEVER rewrite user custom steps)
-        if (rawVersion < 3) {
-          const backupPath = path.join(
-            this.dataDir,
-            `config.v${rawVersion}.bak-${Date.now()}.json`
-          );
-          fs.writeFileSync(backupPath, raw, 'utf8');
-
-          const fallbackRoles = createDefaultRoleAssignments(seeded.agents);
-          const mergedRoles: Record<string, string> = { ...(parsed.settings?.defaultRoles ?? {}) };
-          for (const [k, v] of Object.entries(fallbackRoles)) {
-            if (!mergedRoles[k]) mergedRoles[k] = v;
-          }
-          seeded.settings.defaultRoles = mergedRoles;
-
-          seeded.pipelines = seeded.pipelines.map((pl) => {
-            if (!pl.isBuiltin) return pl;
-            return {
-              ...pl,
-              steps: pl.steps.map((st) => {
-                const info = getBuiltinStepRoleInfo(st.id);
-                const next = { ...st };
-                if (!next.bindingMode && info) {
-                  next.bindingMode = 'role';
-                  next.roleSlot = next.roleSlot || info.slot;
-                }
-                if (
-                  pl.id === 'dev-audit-loop' &&
-                  next.id === 'audit' &&
-                  typeof next.promptTemplate === 'string'
-                ) {
-                  next.promptTemplate = next.promptTemplate.replace(
-                    '## 本轮开发者的变更说明（来自大肥鱼 DeepSeek-V4.1-Flash）',
-                    '## 本轮开发者的变更说明'
-                  );
-                }
-                return next;
-              }),
-            };
-          });
-
-          seeded.version = 3;
-          configDirty = true;
-        }
-
-        if (configDirty) {
-          atomicWriteJson(this.configPath, seeded);
-        }
-
-        return seeded;
-      } catch (err) {
-        console.error('[store] Failed to parse config.json, recreating defaults:', err);
+        seeded.version = 3;
+        configDirty = true;
       }
+
+      if (configDirty) {
+        atomicWriteJson(this.configPath, seeded);
+      }
+
+      return seeded;
     }
 
     const initialAgents = createDefaultAgents(this.dataDir, detectedClients);

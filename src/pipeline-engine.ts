@@ -644,6 +644,7 @@ export function buildPipelineRunSnapshot(params: {
       bindingSource: resolved?.bindingSource,
       modelSourceLayer,
       hasExplicitModel: Boolean(effectiveModel),
+      hasExplicitReasoningEffort: Boolean(effectiveReasoningEffort),
       hasExplicitSystemPrompt: true,
       readOnlyEnforced: resolved ? resolved.strictReadOnly : undefined,
       canWriteWorkspace: wr.canWriteWorkspace,

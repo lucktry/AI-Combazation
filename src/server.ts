@@ -1246,6 +1246,7 @@ export async function startServer(
           name?: string;
           description?: string;
           preserveRoleBindings?: boolean;
+          projectId?: string;
         }>(req);
         const targetId =
           body.id?.trim() ||
@@ -1259,26 +1260,38 @@ export async function startServer(
         const now = new Date().toISOString();
         const rawClone = structuredClone(source);
         // When cloning a built-in role-mode template for P2.0 compatibility, materialize concrete agentIds as legacy steps
-        // unless caller explicitly asks to preserve role-inheriting bindings.
+        // unless caller explicitly asks to preserve role-inheriting bindings. Fail fast if any binding is missing/stale/invalid.
         if (isBuiltinPipeline(source) && body.preserveRoleBindings !== true) {
           const allAgents = hub.store.listAgents();
-          let resolvedMap = new Map<string, string>();
+          const project = body.projectId?.trim() ? hub.store.getProject(body.projectId.trim()) : undefined;
+          let resolvedMap: Map<string, string>;
           try {
             const bindings = resolvePipelineStepBindings({
               pipeline: source,
               agents: allAgents,
+              project,
               settings: hub.store.getSettings(),
               caps: computePipelineCapabilities(source),
             });
             resolvedMap = new Map(bindings.map((b) => [b.stepId, b.agentId]));
-          } catch {
-            // Fall back to each step's seed agentId if global default role was cleared
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            const code = err instanceof ValidationError ? err.statusCode : 400;
+            return sendJson(res, code, {
+              error: `无法复制内置工作流「${source.name}」：${msg}`,
+              errors: [msg],
+              warnings: [],
+            });
           }
           rawClone.steps = rawClone.steps.map((s) => ({
             ...s,
             bindingMode: undefined,
-            agentId: resolvedMap.get(s.id) || s.agentId || allAgents[0]?.id || '',
+            agentId: resolvedMap.get(s.id) || '',
           }));
+        } else if (isBuiltinPipeline(source) && body.preserveRoleBindings === true) {
+          rawClone.steps = rawClone.steps.map((s) =>
+            s.bindingMode === 'role' ? { ...s, agentId: '' } : s
+          );
         }
         const cloned = normalizePipelineConfig({
           ...rawClone,

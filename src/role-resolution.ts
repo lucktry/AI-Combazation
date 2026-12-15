@@ -39,42 +39,68 @@ export const BINDING_SOURCE_LABELS: Record<BindingResolutionSource, string> = {
 };
 
 /**
- * Built-in template compatibility table. Keys are consulted (in order) in task-level
- * roleAssignments and in every default layer (template / project / global).
+ * Built-in template compatibility table.
+ * Primary keys (explicit formal roles and mode keys) are checked across ALL layers before
+ * optional legacy fallbackKeys are consulted (and only if all primary layers are empty).
  */
 const BUILTIN_STEP_ROLES: Record<
   string,
-  { slot: string; keys: string[]; layerKeys: string[] }
+  {
+    slot: string;
+    primaryTaskKeys: string[];
+    primaryLayerKeys: string[];
+    fallbackKeys?: string[];
+  }
 > = {
-  implement: { slot: 'developer', keys: ['developer'], layerKeys: ['developer'] },
-  audit: { slot: 'auditor', keys: ['auditor'], layerKeys: ['auditor'] },
-  'readonly-review': { slot: 'auditor', keys: ['reviewer', 'auditor'], layerKeys: ['reviewer', 'auditor'] },
+  implement: {
+    slot: 'developer',
+    primaryTaskKeys: ['developer'],
+    primaryLayerKeys: ['developer'],
+  },
+  audit: {
+    slot: 'auditor',
+    primaryTaskKeys: ['auditor'],
+    primaryLayerKeys: ['auditor'],
+  },
+  'readonly-review': {
+    slot: 'auditor',
+    primaryTaskKeys: ['reviewer', 'auditor'],
+    primaryLayerKeys: ['reviewer', 'auditor'],
+  },
   'turn-a': {
     slot: 'architect',
-    keys: ['participant_a', 'architect', 'developer'],
-    layerKeys: ['participant_a', 'developer', 'architect'],
+    primaryTaskKeys: ['participant_a', 'architect'],
+    primaryLayerKeys: ['architect', 'participant_a'],
+    fallbackKeys: ['developer'],
   },
-  'turn-b': { slot: 'auditor', keys: ['participant_b', 'auditor'], layerKeys: ['participant_b', 'auditor'] },
-  // Task-level coordinator wins immediately; default layers keep the historical participant_b/auditor chain first
-  // so an out-of-the-box install never redirects the summary step to a non-CLI coordinator.
+  'turn-b': {
+    slot: 'auditor',
+    primaryTaskKeys: ['participant_b', 'auditor'],
+    primaryLayerKeys: ['auditor', 'participant_b'],
+  },
   'roundtable-summary': {
     slot: 'coordinator',
-    keys: ['coordinator', 'participant_b', 'auditor'],
-    layerKeys: ['participant_b', 'auditor', 'coordinator'],
+    primaryTaskKeys: ['coordinator'],
+    primaryLayerKeys: ['coordinator'],
+    fallbackKeys: ['participant_b', 'auditor'],
   },
-  relay: { slot: 'developer', keys: ['single', 'developer'], layerKeys: ['single', 'developer'] },
+  relay: {
+    slot: 'developer',
+    primaryTaskKeys: ['single', 'developer'],
+    primaryLayerKeys: ['developer', 'single'],
+  },
 };
 
 function pickTaskRoleKey(
   roles: Record<string, string>,
-  info: { keys: string[] },
+  keys: string[],
   stepId: string,
   pipeline: PipelineConfig,
   targetAgentOverride: string | undefined
 ): { agentId: string; key: string } | undefined {
   const target = clean(targetAgentOverride);
   const useTarget = stepId === 'relay' && pipeline.steps.length === 1 && Boolean(target);
-  for (const k of info.keys) {
+  for (const k of keys) {
     if (useTarget && k === 'developer') {
       return { agentId: target, key: 'targetAgentOverride' };
     }
@@ -86,7 +112,8 @@ function pickTaskRoleKey(
 }
 
 export function getBuiltinStepRoleInfo(stepId: string): { slot: string; keys: string[] } | undefined {
-  return BUILTIN_STEP_ROLES[stepId];
+  const info = BUILTIN_STEP_ROLES[stepId];
+  return info ? { slot: info.slot, keys: info.primaryTaskKeys } : undefined;
 }
 
 export interface ResolvedStepBinding {
@@ -221,8 +248,8 @@ export function resolveStepBinding(params: ResolveBindingsParams, step: Pipeline
     if (builtin) {
       const info = BUILTIN_STEP_ROLES[step.id];
       if (info) {
-        const hit = pickTaskRoleKey(roles, info, step.id, pipeline, params.targetAgentOverride);
-        if (hit) return finish(hit.agentId, 'task_role_override', `roleAssignments.${hit.key}`, info.slot);
+        const hit = pickTaskRoleKey(roles, info.primaryTaskKeys, step.id, pipeline, params.targetAgentOverride);
+        if (hit) return finish(hit.agentId, 'task_role_override', hit.key === 'targetAgentOverride' ? 'targetAgentOverride' : `roleAssignments.${hit.key}`, info.slot);
       }
     }
     const legacyAgent = clean(step.agentId);
@@ -230,35 +257,58 @@ export function resolveStepBinding(params: ResolveBindingsParams, step: Pipeline
     if (builtin) {
       const info = BUILTIN_STEP_ROLES[step.id];
       if (info) {
-        const p = pickFromMap(project?.defaultRoles, info.layerKeys);
+        const p = pickFromMap(project?.defaultRoles, info.primaryLayerKeys);
         if (p) return finish(p.agentId, 'project_default_role', `project.defaultRoles.${p.key}`, info.slot);
-        const g = pickFromMap(settings.defaultRoles, info.layerKeys);
+        const g = pickFromMap(settings.defaultRoles, info.primaryLayerKeys);
         if (g) return finish(g.agentId, 'global_default_role', `settings.defaultRoles.${g.key}`, info.slot);
+        if (info.fallbackKeys?.length) {
+          const ft = pickFromMap(roles, info.fallbackKeys);
+          if (ft) return finish(ft.agentId, 'task_role_override', `roleAssignments.${ft.key}`, info.slot);
+          const fp = pickFromMap(project?.defaultRoles, info.fallbackKeys);
+          if (fp) return finish(fp.agentId, 'project_default_role', `project.defaultRoles.${fp.key}`, info.slot);
+          const fg = pickFromMap(settings.defaultRoles, info.fallbackKeys);
+          if (fg) return finish(fg.agentId, 'global_default_role', `settings.defaultRoles.${fg.key}`, info.slot);
+        }
       }
     }
     throw new ValidationError(`节点「${step.name || step.id}」未指定执行成员。`, 400);
   }
 
-  // role mode
-  const roleSlot = clean(step.roleSlot) || step.id;
+  // role mode: Pass 1 checks primary keys across task -> template -> project -> global;
+  // Pass 2 checks legacy fallbackKeys across the layers ONLY if all primary layers are unset.
   const builtinInfo = builtin ? BUILTIN_STEP_ROLES[step.id] : undefined;
-  const layerKeys: string[] = builtinInfo
-    ? Array.from(new Set([...builtinInfo.layerKeys, roleSlot]))
+  const roleSlot = clean(step.roleSlot) || builtinInfo?.slot || step.id;
+  const primaryTaskKeys = builtinInfo
+    ? Array.from(new Set([step.id, ...builtinInfo.primaryTaskKeys]))
+    : [roleSlot];
+  const primaryLayerKeys = builtinInfo
+    ? Array.from(new Set([...builtinInfo.primaryLayerKeys, roleSlot]))
     : [roleSlot];
 
   if (stepOverrideAgent) return finish(stepOverrideAgent, 'task_step_override', `stepOverrides.${step.id}.agentId`, roleSlot);
-  const stepKeyHit = builtinInfo && clean(roles[step.id]) ? { agentId: clean(roles[step.id]), key: step.id } : undefined;
-  const t = stepKeyHit
-    || (builtinInfo
-      ? pickTaskRoleKey(roles, builtinInfo, step.id, pipeline, params.targetAgentOverride)
-      : pickFromMap(roles, [roleSlot]));
+  const t = builtinInfo
+    ? pickTaskRoleKey(roles, primaryTaskKeys, step.id, pipeline, params.targetAgentOverride)
+    : pickFromMap(roles, [roleSlot]);
   if (t) return finish(t.agentId, 'task_role_override', t.key === 'targetAgentOverride' ? 'targetAgentOverride' : `roleAssignments.${t.key}`, roleSlot);
-  const tpl = pickFromMap(pipeline.defaultRoles, layerKeys);
+  const tpl = pickFromMap(pipeline.defaultRoles, primaryLayerKeys);
   if (tpl) return finish(tpl.agentId, 'workflow_template_role', `pipeline.defaultRoles.${tpl.key}`, roleSlot);
-  const p = pickFromMap(project?.defaultRoles, layerKeys);
+  const p = pickFromMap(project?.defaultRoles, primaryLayerKeys);
   if (p) return finish(p.agentId, 'project_default_role', `project.defaultRoles.${p.key}`, roleSlot);
-  const g = pickFromMap(settings.defaultRoles, layerKeys);
+  const g = pickFromMap(settings.defaultRoles, primaryLayerKeys);
   if (g) return finish(g.agentId, 'global_default_role', `settings.defaultRoles.${g.key}`, roleSlot);
+
+  if (builtinInfo?.fallbackKeys?.length) {
+    const fbKeys = builtinInfo.fallbackKeys;
+    const ft = pickFromMap(roles, fbKeys);
+    if (ft) return finish(ft.agentId, 'task_role_override', `roleAssignments.${ft.key}`, roleSlot);
+    const ftpl = pickFromMap(pipeline.defaultRoles, fbKeys);
+    if (ftpl) return finish(ftpl.agentId, 'workflow_template_role', `pipeline.defaultRoles.${ftpl.key}`, roleSlot);
+    const fp = pickFromMap(project?.defaultRoles, fbKeys);
+    if (fp) return finish(fp.agentId, 'project_default_role', `project.defaultRoles.${fp.key}`, roleSlot);
+    const fg = pickFromMap(settings.defaultRoles, fbKeys);
+    if (fg) return finish(fg.agentId, 'global_default_role', `settings.defaultRoles.${fg.key}`, roleSlot);
+  }
+
   throw new ValidationError(
     `节点「${step.name || step.id}」绑定的角色「${roleLabel(roleSlot)}」尚未指派 AI 成员，请在本次任务、工作流模板、项目或全局角色默认中完成配置。`,
     400

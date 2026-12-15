@@ -339,6 +339,8 @@ export interface SnapshotAgentBinding {
   modelSourceLayer?: ModelResolutionSource;
   /** true when the frozen binding explicitly carries a model (false = frozen as unspecified). */
   hasExplicitModel?: boolean;
+  /** true when the frozen binding explicitly carries a reasoningEffort (false = frozen as unspecified). */
+  hasExplicitReasoningEffort?: boolean;
   /** true when effectiveSystemPrompt is authoritative even if empty. */
   hasExplicitSystemPrompt?: boolean;
   readOnlyEnforced?: boolean;

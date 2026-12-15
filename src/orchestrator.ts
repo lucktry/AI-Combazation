@@ -1581,6 +1581,11 @@ function resolveFrozenStepAgent(
     cloned.config.reasoningEffort = frozenEffort;
     cloned.config.codexReasoningEffort = frozenEffort;
     cloned.config.dshReasoningEffort = frozenEffort;
+  } else if (binding?.hasExplicitReasoningEffort === false && binding.agentId === liveAgent.id) {
+    // Frozen as "unspecified reasoning effort": effort added to the live member later must not drift into this run
+    cloned.config.reasoningEffort = '';
+    cloned.config.codexReasoningEffort = '';
+    cloned.config.dshReasoningEffort = '';
   }
   const frozenSysPrompt =
     step.systemPromptOverride?.trim() || binding?.effectiveSystemPrompt?.trim();
@@ -3759,6 +3764,11 @@ export function retryRun(
         .listAgents()
         .map((a) => a.config.apiKey)
         .filter((k): k is string => Boolean(k && k.trim()));
+      const repEffort =
+        replacement.config.reasoningEffort?.trim() ||
+        replacement.config.codexReasoningEffort?.trim() ||
+        replacement.config.dshReasoningEffort?.trim() ||
+        undefined;
       const newBinding: SnapshotAgentBinding = {
         stepId: targetStep.id,
         stepName: targetStep.name,
@@ -3772,11 +3782,7 @@ export function retryRun(
           replacement.config.dshProvider ||
           replacement.config.apiFormat,
         effectiveModel: repModel,
-        effectiveReasoningEffort:
-          replacement.config.reasoningEffort?.trim() ||
-          replacement.config.codexReasoningEffort?.trim() ||
-          replacement.config.dshReasoningEffort?.trim() ||
-          undefined,
+        effectiveReasoningEffort: repEffort,
         effectiveSystemPrompt: replacement.systemPrompt?.trim()
           ? redactSecrets(replacement.systemPrompt.trim(), knownSecrets)
           : undefined,
@@ -3787,6 +3793,7 @@ export function retryRun(
         bindingSource: 'task_step_override',
         modelSourceLayer: repModel ? 'agent_config' : 'unspecified',
         hasExplicitModel: Boolean(repModel),
+        hasExplicitReasoningEffort: Boolean(repEffort),
         hasExplicitSystemPrompt: true,
         readOnlyEnforced: Boolean(caps.readOnly || targetStep.readOnly === true || targetStep.strictReadOnly === true),
         canWriteWorkspace: wrCap.canWriteWorkspace,

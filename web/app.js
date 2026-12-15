@@ -588,13 +588,13 @@
   };
 
   const BUILTIN_ROLE_KEYS = {
-    implement: { slot: 'developer', keys: ['developer'], layerKeys: ['developer'] },
-    audit: { slot: 'auditor', keys: ['auditor'], layerKeys: ['auditor'] },
-    'readonly-review': { slot: 'auditor', keys: ['reviewer', 'auditor'], layerKeys: ['reviewer', 'auditor'] },
-    'turn-a': { slot: 'architect', keys: ['participant_a', 'architect', 'developer'], layerKeys: ['participant_a', 'developer', 'architect'] },
-    'turn-b': { slot: 'auditor', keys: ['participant_b', 'auditor'], layerKeys: ['participant_b', 'auditor'] },
-    'roundtable-summary': { slot: 'coordinator', keys: ['coordinator', 'participant_b', 'auditor'], layerKeys: ['participant_b', 'auditor', 'coordinator'] },
-    relay: { slot: 'developer', keys: ['single', 'developer'], layerKeys: ['single', 'developer'] },
+    implement: { slot: 'developer', primaryTaskKeys: ['developer'], primaryLayerKeys: ['developer'] },
+    audit: { slot: 'auditor', primaryTaskKeys: ['auditor'], primaryLayerKeys: ['auditor'] },
+    'readonly-review': { slot: 'auditor', primaryTaskKeys: ['reviewer', 'auditor'], primaryLayerKeys: ['reviewer', 'auditor'] },
+    'turn-a': { slot: 'architect', primaryTaskKeys: ['participant_a', 'architect'], primaryLayerKeys: ['architect', 'participant_a'], fallbackKeys: ['developer'] },
+    'turn-b': { slot: 'auditor', primaryTaskKeys: ['participant_b', 'auditor'], primaryLayerKeys: ['auditor', 'participant_b'] },
+    'roundtable-summary': { slot: 'coordinator', primaryTaskKeys: ['coordinator'], primaryLayerKeys: ['coordinator'], fallbackKeys: ['participant_b', 'auditor'] },
+    relay: { slot: 'developer', primaryTaskKeys: ['single', 'developer'], primaryLayerKeys: ['developer', 'single'] },
   };
 
   function pickRoleFromMap(map, keys) {
@@ -625,29 +625,47 @@
       if (ovrAgent) { agentId = ovrAgent; source = 'task_step_override'; }
       else if (draftRoles?.[step.id]?.trim()) { agentId = draftRoles[step.id].trim(); source = 'task_step_override_legacy'; }
       else {
-        const taskHit = bInfo ? pickRoleFromMap(draftRoles, bInfo.keys) : null;
+        const taskHit = bInfo ? pickRoleFromMap(draftRoles, bInfo.primaryTaskKeys) : null;
         if (taskHit) { agentId = taskHit; source = 'task_role_override'; }
         else if ((step.agentId || '').trim()) { agentId = step.agentId.trim(); source = 'workflow_step_legacy'; }
         else if (bInfo) {
-          const pHit = pickRoleFromMap(pRoles, bInfo.layerKeys);
-          const gHit = pickRoleFromMap(gRoles, bInfo.layerKeys);
+          const pHit = pickRoleFromMap(pRoles, bInfo.primaryLayerKeys);
+          const gHit = pickRoleFromMap(gRoles, bInfo.primaryLayerKeys);
           if (pHit) { agentId = pHit; source = 'project_default_role'; }
           else if (gHit) { agentId = gHit; source = 'global_default_role'; }
+          else if (bInfo.fallbackKeys?.length) {
+            const ft = pickRoleFromMap(draftRoles, bInfo.fallbackKeys);
+            const fp = pickRoleFromMap(pRoles, bInfo.fallbackKeys);
+            const fg = pickRoleFromMap(gRoles, bInfo.fallbackKeys);
+            if (ft) { agentId = ft; source = 'task_role_override'; }
+            else if (fp) { agentId = fp; source = 'project_default_role'; }
+            else if (fg) { agentId = fg; source = 'global_default_role'; }
+          }
         }
       }
     } else {
-      const taskKeys = bInfo ? [step.id, ...bInfo.keys] : [roleSlot];
-      const layerKeys = bInfo ? Array.from(new Set([...bInfo.layerKeys, roleSlot])) : [roleSlot];
+      const primaryTaskKeys = bInfo ? Array.from(new Set([step.id, ...bInfo.primaryTaskKeys])) : [roleSlot];
+      const primaryLayerKeys = bInfo ? Array.from(new Set([...bInfo.primaryLayerKeys, roleSlot])) : [roleSlot];
       if (ovrAgent) { agentId = ovrAgent; source = 'task_step_override'; }
       else {
-        const tHit = pickRoleFromMap(draftRoles, taskKeys);
-        const tplHit = pickRoleFromMap(tplRoles, layerKeys);
-        const pHit = pickRoleFromMap(pRoles, layerKeys);
-        const gHit = pickRoleFromMap(gRoles, layerKeys);
+        const tHit = pickRoleFromMap(draftRoles, primaryTaskKeys);
+        const tplHit = pickRoleFromMap(tplRoles, primaryLayerKeys);
+        const pHit = pickRoleFromMap(pRoles, primaryLayerKeys);
+        const gHit = pickRoleFromMap(gRoles, primaryLayerKeys);
         if (tHit) { agentId = tHit; source = 'task_role_override'; }
         else if (tplHit) { agentId = tplHit; source = 'workflow_template_role'; }
         else if (pHit) { agentId = pHit; source = 'project_default_role'; }
         else if (gHit) { agentId = gHit; source = 'global_default_role'; }
+        else if (bInfo?.fallbackKeys?.length) {
+          const ft = pickRoleFromMap(draftRoles, bInfo.fallbackKeys);
+          const ftpl = pickRoleFromMap(tplRoles, bInfo.fallbackKeys);
+          const fp = pickRoleFromMap(pRoles, bInfo.fallbackKeys);
+          const fg = pickRoleFromMap(gRoles, bInfo.fallbackKeys);
+          if (ft) { agentId = ft; source = 'task_role_override'; }
+          else if (ftpl) { agentId = ftpl; source = 'workflow_template_role'; }
+          else if (fp) { agentId = fp; source = 'project_default_role'; }
+          else if (fg) { agentId = fg; source = 'global_default_role'; }
+        }
       }
     }
 
@@ -672,23 +690,36 @@
     };
   }
 
-  function resolveRolePreviewClient(slotKey, builtinPipelineId, project) {
+  function resolveRolePreviewClient(slotKey, pipelineId, project) {
+    const pl = pipelineId ? state.pipelines.find((p) => p.id === pipelineId) : null;
+    const builtinStepMap = {
+      'dev-audit-loop': { developer: 'implement', auditor: 'audit' },
+      'code-review-only': { reviewer: 'readonly-review', auditor: 'readonly-review' },
+      'two-ai-dialogue': { participant_a: 'turn-a', participant_b: 'turn-b', coordinator: 'roundtable-summary' },
+      'direct-relay': { single: 'relay', developer: 'relay' },
+    };
+    const mappedStepId = pl?.isBuiltin ? builtinStepMap[pl.id]?.[slotKey] : null;
+    const mappedStep = mappedStepId ? (pl.steps || []).find((s) => s.id === mappedStepId) : null;
+    if (mappedStep) {
+      const bound = resolveStepBindingClient(pl, mappedStep, project, {}, {});
+      const shortLabels = {
+        workflow_template_role: '工作流模板默认',
+        project_default_role: '项目默认',
+        global_default_role: '全局默认',
+        workflow_node_fixed: '节点固定',
+        workflow_step_legacy: '步骤默认',
+      };
+      return {
+        agentId: bound.agentId,
+        agent: bound.agent,
+        sourceLabel: shortLabels[bound.source] || bound.sourceLabel || '未指派',
+      };
+    }
+
     const pRoles = project?.defaultRoles || {};
     const gRoles = state.settings?.defaultRoles || {};
-    const pl = builtinPipelineId ? state.pipelines.find((p) => p.id === builtinPipelineId) : null;
     const tplRoles = pl?.defaultRoles || {};
-    const keysBySlot = {
-      developer: ['developer'],
-      auditor: ['auditor'],
-      reviewer: ['reviewer', 'auditor'],
-      participant_a: ['participant_a', 'developer', 'architect'],
-      participant_b: ['participant_b', 'auditor'],
-      coordinator: ['coordinator', 'auditor'],
-      architect: ['architect', 'coordinator'],
-      single: ['single', 'developer'],
-      tester: ['tester', 'auditor'],
-    };
-    const keys = keysBySlot[slotKey] || [slotKey];
+    const keys = [slotKey];
     const tplHit = pickRoleFromMap(tplRoles, keys);
     if (tplHit) return { agentId: tplHit, agent: getAgent(tplHit), sourceLabel: '工作流模板默认' };
     const pHit = pickRoleFromMap(pRoles, keys);
@@ -5725,8 +5756,16 @@
         d.workspaceMode === 'selected' && d.workspacePath
           ? state.projects.find((p) => p.path.toLowerCase() === d.workspacePath.toLowerCase())
           : null;
+      const activeBuiltinRoleKeys = {
+        auto_dev_audit: new Set(['developer', 'auditor']),
+        code_review: new Set(['reviewer']),
+        roundtable: new Set(['participant_a', 'participant_b', 'coordinator']),
+        single_ai: new Set(['single']),
+      };
+      const allowedBuiltinKeys = isCustom ? null : activeBuiltinRoleKeys[d.collabMode] || null;
       const explicitRoleAssignments = {};
       for (const [k, v] of Object.entries(d.roles || {})) {
+        if (allowedBuiltinKeys && !allowedBuiltinKeys.has(k)) continue;
         if (typeof v === 'string' && v.trim()) {
           explicitRoleAssignments[k] = v.trim();
         }

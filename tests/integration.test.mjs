@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
+import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
@@ -4880,6 +4881,248 @@ if (stepTag === 'AUDIT1') {
         } catch {
           // Ignore cleanup errors
         }
+      }
+
+      // 32F: Round-1 P2.1-A Fixes (Backup EIO preserves original v2 config + Builtin Roundtable role precedence + Clone stale rejection + Unspecified reasoningEffort freeze)
+      // 32F-1 (P0): Backup write EIO aborts v2->v3 migration, keeps original v2 config intact, and succeeds on retry
+      const bakFaultDir = makeTempDir('combazation-p32f-bak-');
+      try {
+        const reqMod = createRequire(path.join(rootDir, 'package.json'));
+        const storeBundle = path.join(bakFaultDir, 'store.cjs');
+        reqMod('esbuild').buildSync({
+          entryPoints: [path.join(rootDir, 'src', 'store.ts')],
+          platform: 'node',
+          format: 'cjs',
+          bundle: true,
+          outfile: storeBundle,
+        });
+        const { Store } = reqMod(storeBundle);
+        const seedDir = path.join(bakFaultDir, 'seed');
+        new Store(seedDir);
+        const baseV2 = JSON.parse(fs.readFileSync(path.join(seedDir, 'config.json'), 'utf8'));
+        baseV2.version = 2;
+        baseV2.agents.push({ id: 'p32f-marker', name: 'Marker', role: 'Marker', adapter: 'cli', config: { cliPreset: 'generic' } });
+        baseV2.projects = [{ id: 'p32f-proj', name: 'P32F Proj', path: bakFaultDir }];
+        const origRaw = JSON.stringify(baseV2, null, 2);
+        const targetDir = path.join(bakFaultDir, 'target');
+        fs.mkdirSync(targetDir, { recursive: true });
+        const targetCfg = path.join(targetDir, 'config.json');
+        fs.writeFileSync(targetCfg, origRaw, 'utf8');
+
+        const origWriteSync = fs.writeFileSync;
+        let injected = false;
+        let threw = false;
+        try {
+          fs.writeFileSync = function (f, ...args) {
+            if (!injected && path.dirname(String(f)) === targetDir && /^config\.v2\.bak-.*\.json$/.test(path.basename(String(f)))) {
+              injected = true;
+              throw Object.assign(new Error('Simulated backup EIO'), { code: 'EIO' });
+            }
+            return origWriteSync.call(this, f, ...args);
+          };
+          new Store(targetDir);
+        } catch {
+          threw = true;
+        } finally {
+          fs.writeFileSync = origWriteSync;
+        }
+        assert.equal(injected, true, 'Fault injection must intercept temp/final backup write');
+        assert.equal(threw, true, 'Store constructor must throw on backup failure rather than recreating defaults');
+        assert.equal(fs.readFileSync(targetCfg, 'utf8'), origRaw, 'Original v2 config.json must stay byte-for-byte intact on backup EIO');
+        assert.equal(fs.readdirSync(targetDir).filter((f) => f.includes('.bak-')).length, 0, 'Zero partial backup files should remain');
+
+        // Retry after I/O recovers -> migrates cleanly to v3 with 1 backup & preserves marker/project
+        new Store(targetDir);
+        const retriedCfg = JSON.parse(fs.readFileSync(targetCfg, 'utf8'));
+        assert.equal(retriedCfg.version, 3);
+        assert.ok(retriedCfg.agents.some((a) => a.id === 'p32f-marker'), 'Custom marker agent preserved after retry');
+        assert.ok(retriedCfg.projects.some((p) => p.id === 'p32f-proj'), 'Project record preserved after retry');
+        assert.equal(fs.readdirSync(targetDir).filter((f) => f.includes('.bak-')).length, 1);
+      } finally {
+        try { fs.rmSync(bakFaultDir, { recursive: true, force: true }); } catch {}
+      }
+
+      // 32F-2 & 32F-3 (P1): Built-in two-ai-dialogue role precedence & clone fail-fast on stale bindings
+      const ws32f = makeTempDir('combazation-p32f-ws-');
+      const rtLog = path.join(ws32f, 'rt-calls.log');
+      const rtRoles = {
+        architect: 'p32f-arch',
+        auditor: 'p32f-aud',
+        coordinator: 'p32f-coord',
+        developer: 'p32f-dev',
+        tester: 'p32f-test',
+      };
+      for (const agId of Object.values(rtRoles)) {
+        await setMockCliAgent(
+          baseUrl,
+          agId,
+          agId,
+          agId,
+          `require('fs').readFileSync(0,'utf8');require('fs').appendFileSync(${JSON.stringify(rtLog)},${JSON.stringify(agId + '\n')});console.log('[VERDICT: APPROVE] ${agId}');`
+        );
+      }
+      await apiJson(baseUrl, '/api/settings', { method: 'PUT', body: JSON.stringify({ defaultRoles: rtRoles }) });
+
+      const rtGlobalPrev = await apiJson(baseUrl, '/api/pipelines/resolve-bindings', {
+        method: 'POST',
+        body: JSON.stringify({ pipelineId: 'two-ai-dialogue' }),
+      });
+      assert.equal(
+        rtGlobalPrev.data.bindings.map((b) => b.agentId).join('/'),
+        'p32f-arch/p32f-aud/p32f-coord',
+        'two-ai-dialogue global preview must resolve architect / auditor / coordinator'
+      );
+
+      // Task changing ONLY participant_b leaves summary bound to coordinator (NOT hijacked to participant_b)
+      const rtPartialTask = await apiJson(baseUrl, '/api/pipelines/resolve-bindings', {
+        method: 'POST',
+        body: JSON.stringify({
+          pipelineId: 'two-ai-dialogue',
+          roleAssignments: { participant_b: 'p32f-test' },
+        }),
+      });
+      assert.equal(
+        rtPartialTask.data.bindings.map((b) => b.agentId).join('/'),
+        'p32f-arch/p32f-test/p32f-coord',
+        'Changing only participant_b must keep summary on global coordinator'
+      );
+
+      const rtProj = (
+        await apiJson(baseUrl, '/api/projects', {
+          method: 'POST',
+          body: JSON.stringify({
+            name: 'P32F RT Proj',
+            path: ws32f,
+            defaultRoles: { ...rtRoles, architect: 'p32f-coord', coordinator: 'p32f-arch' },
+          }),
+        })
+      ).data.project;
+      const rtProjPrev = await apiJson(baseUrl, '/api/pipelines/resolve-bindings', {
+        method: 'POST',
+        body: JSON.stringify({ pipelineId: 'two-ai-dialogue', projectId: rtProj.id }),
+      });
+      assert.equal(
+        rtProjPrev.data.bindings.map((b) => b.agentId).join('/'),
+        'p32f-coord/p32f-aud/p32f-arch',
+        'two-ai-dialogue project preview must respect swapped architect / coordinator'
+      );
+
+      const rtRunDir = path.join(ws32f, 'run-dir');
+      fs.mkdirSync(rtRunDir, { recursive: true });
+      const rtLaunch = await apiJson(baseUrl, '/api/runs', {
+        method: 'POST',
+        body: JSON.stringify({ pipelineId: 'two-ai-dialogue', input: '32F圆桌执行顺序测试', workspaceDir: rtRunDir }),
+      });
+      assert.equal(rtLaunch.status, 201);
+      const rtDone = await waitForRunEnd(baseUrl, rtLaunch.data.run.id);
+      assert.equal(rtDone.status, 'completed');
+      assert.equal(
+        fs.readFileSync(rtLog, 'utf8').trim().split(/\r?\n/).join('/'),
+        'p32f-arch/p32f-aud/p32f-coord',
+        'Actual execution order of two-ai-dialogue must match architect / auditor / coordinator'
+      );
+
+      // Stale architect/coordinator fails fast (NEVER silently bypassed to developer/auditor)
+      await apiJson(baseUrl, '/api/settings', {
+        method: 'PUT',
+        body: JSON.stringify({ defaultRoles: { ...rtRoles, architect: 'p32f-missing', coordinator: 'p32f-missing' } }),
+      });
+      const rtStalePrev = await apiJson(baseUrl, '/api/pipelines/resolve-bindings', {
+        method: 'POST',
+        body: JSON.stringify({ pipelineId: 'two-ai-dialogue' }),
+      });
+      assert.ok(rtStalePrev.data.bindings[0].error && rtStalePrev.data.bindings[2].error, 'Stale architect & coordinator must report errors instead of falling back');
+
+      // Stale developer fails clone cleanly with HTTP 400 (NEVER silently binds preset seed agents)
+      await apiJson(baseUrl, '/api/settings', {
+        method: 'PUT',
+        body: JSON.stringify({ defaultRoles: { ...rtRoles, developer: 'p32f-missing' } }),
+      });
+      const badCloneRelay = await apiJson(baseUrl, '/api/pipelines/direct-relay/clone', {
+        method: 'POST',
+        body: JSON.stringify({ id: 'p32f-bad-relay' }),
+      });
+      assert.equal(badCloneRelay.status, 400, 'Cloning direct-relay with stale developer must return 400');
+      const badCloneLoop = await apiJson(baseUrl, '/api/pipelines/dev-audit-loop/clone', {
+        method: 'POST',
+        body: JSON.stringify({ id: 'p32f-bad-loop' }),
+      });
+      assert.equal(badCloneLoop.status, 400, 'Cloning dev-audit-loop with stale developer must return 400');
+
+      // Restoring valid global roles allows clean clone & preserveRoleBindings=true stays pending until preview
+      await apiJson(baseUrl, '/api/settings', { method: 'PUT', body: JSON.stringify({ defaultRoles: rtRoles }) });
+      const okCloneRelay = await apiJson(baseUrl, '/api/pipelines/direct-relay/clone', {
+        method: 'POST',
+        body: JSON.stringify({ id: 'p32f-ok-relay' }),
+      });
+      assert.equal(okCloneRelay.status, 201);
+      assert.equal(okCloneRelay.data.pipeline.steps[0].agentId, 'p32f-dev');
+
+      // 32F-4 (P2): Unspecified reasoningEffort stays frozen across continue_stage without drifting to later live default
+      const fHits = [];
+      const fSrv = http.createServer(async (req, res) => {
+        let body = '';
+        for await (const chunk of req) body += chunk;
+        const msg = JSON.parse(body);
+        fHits.push({
+          model: msg.model,
+          effort: msg.reasoning_effort ?? null,
+          sys: msg.messages.find((m) => m.role === 'system')?.content ?? null,
+        });
+        res.writeHead(fHits.length === 1 ? 400 : 200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(fHits.length === 1 ? { error: 'simulated first failure' } : { choices: [{ message: { content: '32F_API_OK' } }] }));
+      });
+      await new Promise((r) => fSrv.listen(0, '127.0.0.1', r));
+      try {
+        const fPort = fSrv.address().port;
+        const fAgentId = 'p32f-freeze-api';
+        const setFAgent = (model, systemPrompt, reasoningEffort) =>
+          apiJson(baseUrl, '/api/agents', {
+            method: 'POST',
+            body: JSON.stringify({
+              id: fAgentId,
+              name: fAgentId,
+              role: '架构师',
+              adapter: 'api',
+              systemPrompt,
+              config: { apiFormat: 'openai', apiBaseUrl: `http://127.0.0.1:${fPort}/v1`, apiKey: 'local-32f', model, reasoningEffort },
+            }),
+          });
+        await setFAgent('model-A', '', '');
+        await apiJson(baseUrl, '/api/pipelines', {
+          method: 'POST',
+          body: JSON.stringify({
+            id: 'p32f-freeze-wf',
+            name: 'P32F Freeze WF',
+            purpose: 'custom',
+            steps: [{ id: 'solo', name: 'Solo', agentId: fAgentId, bindingMode: 'fixed', stepType: 'work', promptTemplate: '{{input}}' }],
+          }),
+        });
+        const fFirst = await waitForRunEnd(
+          baseUrl,
+          (await apiJson(baseUrl, '/api/runs', { method: 'POST', body: JSON.stringify({ pipelineId: 'p32f-freeze-wf', input: 'freeze check' }) })).data.run.id
+        );
+        assert.equal(fFirst.status, 'failed');
+        await setFAgent('model-B', 'NEW_PROMPT_32F', 'high');
+        const fCont = await waitForRunEnd(
+          baseUrl,
+          (await apiJson(baseUrl, `/api/runs/${fFirst.id}/retry`, { method: 'POST', body: JSON.stringify({ mode: 'continue_stage' }) })).data.run.id
+        );
+        assert.equal(fCont.status, 'completed');
+        const fFresh = await waitForRunEnd(
+          baseUrl,
+          (await apiJson(baseUrl, '/api/runs', { method: 'POST', body: JSON.stringify({ pipelineId: 'p32f-freeze-wf', input: 'fresh check' }) })).data.run.id
+        );
+        assert.equal(fFresh.status, 'completed');
+        assert.equal(fHits[1].model, 'model-A');
+        assert.equal(fHits[1].sys, null);
+        assert.equal(fHits[1].effort, null, 'continue_stage must preserve unspecified reasoningEffort rather than drifting to live high');
+        assert.equal(fHits[2].model, 'model-B');
+        assert.equal(fHits[2].sys, 'NEW_PROMPT_32F');
+        assert.equal(fHits[2].effort, 'high');
+      } finally {
+        fSrv.close();
+        try { fs.rmSync(ws32f, { recursive: true, force: true }); } catch {}
       }
 
       console.log('[test] PASS Scenario 32: P2.1-A Free Roles, 4-Layer Precedence, Compatibility, Permissions, MCP/Summarize Decoupling & v3 Migration');
