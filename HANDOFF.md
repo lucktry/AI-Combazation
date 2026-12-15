@@ -115,4 +115,4 @@ node "I:\mklink\Codex Download\Chat with Codex\AI-Combazation-P161-recovery.mjs"
 1. **P2.1-B1（工作流双向图编译器）**：采用单一平铺 `WorkflowGraphNode` 结构，实现严格图静态校验、`WorkflowGraph <-> PipelineStep[]` 无损往返编译/反编译、传 `graph` + `steps` 一致性比对与 `expectedRevision` 409 乐观锁。
 2. **P2.1-B2（人工确认 `human_gate` 与恢复机制）**：实现 `waiting_input` 挂起、`gateId` 单次决策幂等与 `stepId` 输出分离；保证审计接管终审后沿通过出口推进而不跳过 `human_gate`/`notify`；等待释放锁后重新核验文件哈希与审计依据；实施统一总轮次预算（`1..10`）。
 3. **P2.1-C & P2.1-D（三栏可视化画布与完整交付）**：在 `web/` 实现三栏式原生 HTML/SVG 节点拖拽与端口连线编辑器（同步检查 [scripts/embed-assets.mjs](file:///I:/Antigravity/Antigravity%20Project/AI%20Combazation/scripts/embed-assets.mjs) 打包），完成离线单文件 EXE 全量回归与浏览器交互验收。
-4. 后续按路线图推进 **P2.1.1（统一厂商适配机制与 Claude 原生接入）→ P2.2 → P2.3 → P2.4**。
+4. 后续按路线图推进 **P2.1.1（统一厂商适配机制、MCP 去 Antigravity/Gemini 4 身份绑定与 Claude Code Desktop MCP / CLI / API 三种独立接入）→ P2.2 → P2.3 → P2.4**（其中 MCP 去厂商化、中性通道名、`src/hub.ts`/`src/model-discovery/generic.ts`/`web/app.js` 修正与 Claude 三模式合规/BYOK 约束详见 [P2_ROADMAP.md](file:///I:/Antigravity/Antigravity%20Project/AI%20Combazation/P2_ROADMAP.md#L86-L101)，**当前严格停留在 P2.1-A `4bb00f7` 等待 Codex 独立复验，暂不实施 P2.1-B1 或 P2.1.1**）。

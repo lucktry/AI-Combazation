@@ -83,11 +83,22 @@
 
 ---
 
-### 阶段 P2.1.1：统一厂商适配机制与 Claude 原生接入（建议新增）
+### 阶段 P2.1.1：统一厂商适配机制与 Claude Code 原生接入（📝 已规划、尚未实施）
 
-- **核心目标**：建立统一的厂商适配接口，新增厂商尽量只需增加适配器，避免反复修改核心编排逻辑；并提供 Claude 原生接入。
-- **要求**：权限、登录状态、模型可用性与执行结果如实呈现；不抽取或展示外部客户端的原始登录凭证；保持冻结快照与只读能力判定。
-- **验收标准**：以模拟适配器验证新增厂商无需改动编排核心；Claude 接入后可与其他成员自由组合角色与工作流。
+- **核心目标**：建立统一的厂商适配机制，使各 AI 客户端独立管理官方认证并平等协作（Hub 负责调度、上下文传递与汇总），并原生支持 **Claude 的三种独立接入方式**。
+- **三种独立 Claude 接入方式（用户自由选择、BYOK & 厂商无关）**：
+  1. **Claude Code Desktop + MCP**：复用本机已登录的 Claude 桌面版 Code 标签页，通过 `.mcp.json` 接入 Hub 主动领取与回传任务（Codex 已使用 `858EDA31...` 隔离 EXE 完成初始化/工具发现/独立身份/架构师接单/结果回传 **4/4** 模拟验证）。
+  2. **Claude Code CLI（平台主动派发）**：新增官方非交互 CLI 适配，支持版本与能力检测、启动参数与非交互输入、模型选择、结构化响应、超时中止、权限控制、会话隔离、子进程环境最小化以及防止递归调用本 Hub。
+  3. **Claude API（Anthropic Messages API）**：用户自备个人 API Key 或受支持云凭据直接调用，严格遵守 BYOK 原则，禁止默认回退使用开发者凭据。
+- **MCP 通道全面去厂商化（A 阶段通过后独立跟进 / P2.1.1 首项）**：
+  - 全面解除 [src/hub.ts](file:///I:/Antigravity/Antigravity%20Project/AI%20Combazation/src/hub.ts)（`mcp` 状态借用 Antigravity 与 `Gemini 4` 默认值）、[src/model-discovery/generic.ts](file:///I:/Antigravity/Antigravity%20Project/AI%20Combazation/src/model-discovery/generic.ts) 与 [web/app.js](file:///I:/Antigravity/Antigravity%20Project/AI%20Combazation/web/app.js)（通道名绑定 `Antigravity`）的硬编码，改为中性 MCP 通道名称。
+  - 修复 Claude 等第三方 MCP 成员仍被显示为 `Gemini 4` 的问题：未显式上报模型时如实显示「外部客户端控制 / 未知」，不得将 MCP 心跳当作模型认证；保留成员 ID 作为路由标识。
+  - 增加 Claude Code 客户端检测与连接引导，支持生成仅含本机可信 EXE 路径、Hub 地址与成员 ID（带 `--no-auto-start-hub`）的独立 `.mcp.json` 示例（不含个人凭据）。
+- **角色自由与合规红线**：
+  - Claude 可自由担任统筹师、架构师、开发者、审计师及测试员，不与任何角色绑定。
+  - **严禁读取、提取、复制、保存或转发 Claude 客户端的登录 Token、Cookie 或个人凭据**。
+  - 遵循 Anthropic 官方授权与商业使用规则（不将个人订阅额度承诺为平台自动化调用额度保证）；正式开工前确认发布方式与条款，真实账号/费用调用由用户决定。
+- **验收标准**：以模拟适配器与协议客户端验证新增厂商无需改动核心编排逻辑；三种 Claude 接入路径合规可用、状态与模型诚实呈现，且可与 Codex / DeepSeek / Gemini 自由组合协作。
 
 ---
 

@@ -15,7 +15,7 @@
 
 ### 长期产品定位：厂商无关的多 AI 协作平台
 
-Gemini、Claude、Codex、DeepSeek 及本地模型均为平台中可自由替换的成员，用户拥有最终的团队配置权和调度权。七大核心架构原则：**厂商自由、角色自由、模型自由、通道自由、工作流自由、能力真实、可扩展性**（新增厂商尽量只增加适配器，避免反复修改核心编排逻辑）。
+Gemini、Claude、Codex、DeepSeek 及本地模型均为平台中可自由替换的成员，用户拥有最终的团队配置权和调度权。各客户端（Antigravity MCP、Codex CLI、Claude Code MCP/CLI、DeepSeek CLI/API 等）各自独立管理官方登录认证与授权，Hub 专注任务调度、上下文传递与结果汇总（P2.1.1 将落地统一厂商适配与 Claude Code Desktop MCP / Claude Code CLI / Claude API BYOK 三种独立接入，彻底去除 MCP 通道对 Antigravity / Gemini 4 的身份绑定，严禁读取或代理客户端个人登录 Token）。七大核心架构原则：**厂商自由、角色自由、模型自由、通道自由、工作流自由、能力真实、可扩展性**（新增厂商尽量只增加适配器，避免反复修改核心编排逻辑）。
 
 ### 角色自由分配与厂商/通道解耦架构原则
 
