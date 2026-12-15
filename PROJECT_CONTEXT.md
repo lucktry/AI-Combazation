@@ -13,6 +13,10 @@
 核心产品原则：
 > **简单的功能一步完成，复杂的功能按需展开，专业的功能随时可用。**
 
+### 长期产品定位：厂商无关的多 AI 协作平台
+
+Gemini、Claude、Codex、DeepSeek 及本地模型均为平台中可自由替换的成员，用户拥有最终的团队配置权和调度权。七大核心架构原则：**厂商自由、角色自由、模型自由、通道自由、工作流自由、能力真实、可扩展性**（新增厂商尽量只增加适配器，避免反复修改核心编排逻辑）。
+
 ### 角色自由分配与厂商/通道解耦架构原则
 
 - **四维独立配置模型**：**AI 成员**、**模型**、**角色**、**连接通道** 相互解耦；角色定义协作职责，工作流定义节点与流转关系，实际执行严格遵循用户指定的成员与模型，同时保留各通道真实的只读/写权限能力限制。
@@ -23,7 +27,23 @@
   - `src/detector.ts`：自动接入 Antigravity 时默认生成/匹配 `gemini-hydrogen`（`--agent gemini-hydrogen`），自动检测列表亦按固定默认 ID 映射 `deepseek-fish` / `gpt-astra`。
   - `src/mcp/protocol.ts`：外部 MCP 工具调用未传 `callerAgentId` 时默认回退为 `gemini-hydrogen`。
   - `web/app.js`：工作台默认角色选择器及角色预设中目前有 `架构师` 而缺少独立的 `统筹师` 预设，全局及项目级自由指定统筹 AI 的界面配置尚未完善。
+  - **Codex 补充盘点的运行时固定身份**：`src/orchestrator.ts` 中 `takeoverRun` 的 `'gpt-astra'` 回退与 `summarizeRunCollaboration` 优先选择 `'gpt-astra'` / `'deepseek-fish'`；`src/diagnostics.ts` 的默认成员归属与简称映射；`src/index.ts` 与 `src/server.ts` 中 MCP 启动参数的固定 `gemini-hydrogen` 身份；`src/store.ts` 中固定的开发者名称提示词。
+  - **解析规则**：区分「继承角色默认成员」与「固定成员绑定」；外部 MCP 调用者身份不等于工作流统筹师；显式选择的成员失效时必须清晰报错，禁止静默改派。
   - **改造原则**：严格区分「首次初始化默认值」与「运行时强绑定」；P2.1 起可视化工作流与工作台/项目设置将解除隐式默认绑定，支持自由指派与切换。
+
+### 执行状态转换与恢复作用域规则表（P2.0.4 基线）
+
+| 操作 | `runOrigin` | `executionScopeId` | 可继承的执行上下文 |
+|---|---|---|---|
+| 新建任务 | `fresh` | 新任务自身 ID | 无 |
+| 复制为新任务 `duplicate` | `duplicate` | 新任务自身 ID | 无（`sourceRunId` 仅用于展示来源） |
+| 保留改动重新执行 `keep_changes` | `keep_changes` | 新任务自身 ID | 无 |
+| 延长超时重试 `extend_timeout` | `extend_timeout` | 新任务自身 ID | 无 |
+| 从失败阶段继续 `continue_stage` | `continue_stage` | 沿用原任务的执行范围 | 仅范围内的步骤输出、审计意见、轮次、实际前驱 |
+
+- **原子进入节点**：`commitStepEntry` 在成员校验、检查点、证据采集等可能失败的操作之前，同步持久化目标节点、轮次、入口方式（`start` / `linear` / `loop_back`）、实际前驱与重试计数，并标记 `stepPhase = 'preparing'`；发起模型调用时为 `dispatched`，节点输出落盘后为 `completed`。准备阶段失败后恢复不增加 `stepRetryCount`。
+- **游标一致性**：`continue_stage` 校验任务当前节点、轮次与执行游标一致，且节点存在于冻结步骤中，否则返回 HTTP 400，不静默回退到首节点。
+- **祖先追溯边界**：遇到 `fresh` / `duplicate` / `keep_changes` / `extend_timeout` 范围根或跨 `executionScopeId` 时停止；旧版无范围字段的记录仍按有界（最多 32 层）防环的 `sourceRunId` 追溯兼容。
 
 ---
 
