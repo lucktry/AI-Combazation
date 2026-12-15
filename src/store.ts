@@ -2,7 +2,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { classifyRunError, generateConciseTitle, inferCollabMode } from './diagnostics';
-import { computePipelineCapabilities, normalizePipelineConfig } from './pipeline-engine';
+import { computePipelineCapabilities, normalizePipelineConfig, sanitizeRoleMap } from './pipeline-engine';
+import { getBuiltinStepRoleInfo } from './role-resolution';
 import type {
   AgentConfig,
   AppConfig,
@@ -39,12 +40,12 @@ export function createDefaultAgents(
     {
       id: 'gemini-hydrogen',
       name: 'Gemini 4 Neon',
-      role: '架构师 / 统筹者 (Antigravity)',
+      role: 'MCP 外部协同端 (Antigravity)',
       color: '#38bdf8',
       avatar: 'G4',
       adapter: 'mcp',
       systemPrompt:
-        '你是聪明的架构师和统筹者 Gemini 4 Neon，驻留在 Antigravity 中，负责拆解需求、协调其他 AI 成员完成开发并审查最终交付。',
+        '你是接入 Antigravity 的 AI 协同成员 Gemini 4 Neon，可根据工作流或团队指派独立担任统筹师、架构师或其他协同角色，并审查最终交付。',
       config: {
         folderDir: defaultFolderDir,
       },
@@ -110,7 +111,7 @@ export function createDefaultPipelines(): PipelineConfig[] {
       id: 'dev-audit-loop',
       name: '开发 → 审计自动返工闭环',
       description:
-        '大肥鱼 DeepSeek-V4.1-Flash 原生 CLI 自动开发实现，GPT 6.3 Astra 在只读沙箱审计真实变更与测试结果；收到 [VERDICT: REJECT] 自动带意见返工，直到明确 [VERDICT: APPROVE] 或标为 review_failed 等待人工处理。',
+        '由开发角色执行代码实现并自检，审计角色核查真实变更与测试结果；收到 [VERDICT: REJECT] 自动带意见返工，直到明确 [VERDICT: APPROVE] 或标为 review_failed 等待人工处理。',
       schemaVersion: 2,
       version: 1,
       revision: 1,
@@ -126,6 +127,8 @@ export function createDefaultPipelines(): PipelineConfig[] {
           id: 'implement',
           name: '开发实现 / 返工修复',
           agentId: 'deepseek-fish',
+          bindingMode: 'role',
+          roleSlot: 'developer',
           stepType: 'work',
           promptTemplate: [
             '【来自 {{initiator}} 的开发任务（第 {{round}}/{{max_rounds}} 轮）】',
@@ -153,6 +156,8 @@ export function createDefaultPipelines(): PipelineConfig[] {
           id: 'audit',
           name: '严肃代码审计',
           agentId: 'gpt-astra',
+          bindingMode: 'role',
+          roleSlot: 'auditor',
           stepType: 'audit',
           rejectPattern: '^\\s*\\[VERDICT:\\s*REJECT\\]',
           approvePattern: '^\\s*\\[VERDICT:\\s*APPROVE\\]',
@@ -168,7 +173,7 @@ export function createDefaultPipelines(): PipelineConfig[] {
             '{{#if context}}## 附带工作区上下文',
             '{{context}}',
             '{{/if}}',
-            '## 本轮开发者的变更说明（来自大肥鱼 DeepSeek-V4.1-Flash）',
+            '## 本轮开发者的变更说明',
             '{{prev_output}}',
             '',
             '{{#if changed_files}}## 实时检测到的变更文件',
@@ -210,6 +215,8 @@ export function createDefaultPipelines(): PipelineConfig[] {
           id: 'turn-a',
           name: '主发言 / 方案阐述',
           agentId: 'deepseek-fish',
+          bindingMode: 'role',
+          roleSlot: 'architect',
           stepType: 'work',
           promptTemplate: [
             '【多 AI 圆桌讨论（第 {{round}}/{{max_rounds}} 轮 · 方案阐述）】',
@@ -227,6 +234,8 @@ export function createDefaultPipelines(): PipelineConfig[] {
           id: 'turn-b',
           name: '交叉互评与补充',
           agentId: 'gpt-astra',
+          bindingMode: 'role',
+          roleSlot: 'auditor',
           stepType: 'audit',
           approvePattern: '^\\s*\\[VERDICT:\\s*APPROVE\\]',
           rejectPattern: '^\\s*\\[VERDICT:\\s*REJECT\\]',
@@ -247,6 +256,8 @@ export function createDefaultPipelines(): PipelineConfig[] {
           id: 'roundtable-summary',
           name: '汇总协作结论',
           agentId: 'gpt-astra',
+          bindingMode: 'role',
+          roleSlot: 'coordinator',
           stepType: 'work',
           promptTemplate: [
             '【多 AI 圆桌讨论 · 最终协作总结】',
@@ -282,6 +293,8 @@ export function createDefaultPipelines(): PipelineConfig[] {
           id: 'relay',
           name: '点对点执行',
           agentId: 'deepseek-fish',
+          bindingMode: 'role',
+          roleSlot: 'developer',
           stepType: 'work',
           promptTemplate: [
             '【来自 {{initiator}} 的消息】',
@@ -314,6 +327,8 @@ export function createDefaultPipelines(): PipelineConfig[] {
           id: 'readonly-review',
           name: '只读代码审查',
           agentId: 'gpt-astra',
+          bindingMode: 'role',
+          roleSlot: 'auditor',
           stepType: 'work',
           readOnly: true,
           promptTemplate: [
@@ -361,7 +376,24 @@ export function buildProjectContextPrompt(project: ProjectRecord): string {
   return `### 项目级上下文（仅限项目「${project.name}」，已与其他项目严格隔离）\n${parts.join('\n')}`;
 }
 
-export function createDefaultSettings(): AppSettings {
+export function createDefaultRoleAssignments(agents: AgentConfig[] = []): Record<string, string> {
+  const ids = new Set(agents.map((a) => a.id));
+  const out: Record<string, string> = {};
+  if (ids.has('gemini-hydrogen')) {
+    out.coordinator = 'gemini-hydrogen';
+    out.architect = 'gemini-hydrogen';
+  }
+  if (ids.has('deepseek-fish')) {
+    out.developer = 'deepseek-fish';
+  }
+  if (ids.has('gpt-astra')) {
+    out.auditor = 'gpt-astra';
+    out.tester = 'gpt-astra';
+  }
+  return out;
+}
+
+export function createDefaultSettings(agents: AgentConfig[] = []): AppSettings {
   return {
     clipboardWatcherEnabled: true,
     defaultWorkspaceDir: '',
@@ -375,6 +407,7 @@ export function createDefaultSettings(): AppSettings {
     autoFinalFixByAuditor: true,
     defaultMaxFinalFixRounds: 2,
     defaultFinalReviewerId: '',
+    defaultRoles: createDefaultRoleAssignments(agents),
     recentWorkspaceDirs: [],
     favoriteWorkspaceDirs: [],
   };
@@ -411,19 +444,20 @@ export class Store {
         const raw = fs.readFileSync(this.configPath, 'utf8');
         const parsed = JSON.parse(raw) as Partial<AppConfig>;
         const rawVersion = parsed.version ?? 1;
+        const loadedAgents =
+          Array.isArray(parsed.agents) && parsed.agents.length > 0
+            ? parsed.agents
+            : createDefaultAgents(this.dataDir, detectedClients);
         const seeded: AppConfig = {
           version: rawVersion,
-          agents:
-            Array.isArray(parsed.agents) && parsed.agents.length > 0
-              ? parsed.agents
-              : createDefaultAgents(this.dataDir, detectedClients),
+          agents: loadedAgents,
           pipelines:
             Array.isArray(parsed.pipelines) && parsed.pipelines.length > 0
               ? parsed.pipelines
               : createDefaultPipelines(),
           projects: Array.isArray(parsed.projects) ? parsed.projects : [],
           settings: {
-            ...createDefaultSettings(),
+            ...createDefaultSettings(rawVersion < 3 ? loadedAgents : []),
             ...(parsed.settings ?? {}),
           },
         };
@@ -488,6 +522,51 @@ export class Store {
           configDirty = true;
         }
 
+        // Migrate v2 -> v3 safely (backup before writing, fill missing defaultRoles, decouple built-in templates only, NEVER rewrite user custom steps)
+        if (rawVersion < 3) {
+          const backupPath = path.join(
+            this.dataDir,
+            `config.v${rawVersion}.bak-${Date.now()}.json`
+          );
+          fs.writeFileSync(backupPath, raw, 'utf8');
+
+          const fallbackRoles = createDefaultRoleAssignments(seeded.agents);
+          const mergedRoles: Record<string, string> = { ...(parsed.settings?.defaultRoles ?? {}) };
+          for (const [k, v] of Object.entries(fallbackRoles)) {
+            if (!mergedRoles[k]) mergedRoles[k] = v;
+          }
+          seeded.settings.defaultRoles = mergedRoles;
+
+          seeded.pipelines = seeded.pipelines.map((pl) => {
+            if (!pl.isBuiltin) return pl;
+            return {
+              ...pl,
+              steps: pl.steps.map((st) => {
+                const info = getBuiltinStepRoleInfo(st.id);
+                const next = { ...st };
+                if (!next.bindingMode && info) {
+                  next.bindingMode = 'role';
+                  next.roleSlot = next.roleSlot || info.slot;
+                }
+                if (
+                  pl.id === 'dev-audit-loop' &&
+                  next.id === 'audit' &&
+                  typeof next.promptTemplate === 'string'
+                ) {
+                  next.promptTemplate = next.promptTemplate.replace(
+                    '## 本轮开发者的变更说明（来自大肥鱼 DeepSeek-V4.1-Flash）',
+                    '## 本轮开发者的变更说明'
+                  );
+                }
+                return next;
+              }),
+            };
+          });
+
+          seeded.version = 3;
+          configDirty = true;
+        }
+
         if (configDirty) {
           atomicWriteJson(this.configPath, seeded);
         }
@@ -498,12 +577,13 @@ export class Store {
       }
     }
 
+    const initialAgents = createDefaultAgents(this.dataDir, detectedClients);
     const initial: AppConfig = {
-      version: 2,
-      agents: createDefaultAgents(this.dataDir, detectedClients),
+      version: 3,
+      agents: initialAgents,
       pipelines: createDefaultPipelines(),
       projects: [],
-      settings: createDefaultSettings(),
+      settings: createDefaultSettings(initialAgents),
     };
     atomicWriteJson(this.configPath, initial);
     return initial;
@@ -541,9 +621,13 @@ export class Store {
   }
 
   updateSettings(patch: Partial<AppSettings>): AppSettings {
+    const nextPatch = { ...patch };
+    if (Object.prototype.hasOwnProperty.call(nextPatch, 'defaultRoles')) {
+      nextPatch.defaultRoles = sanitizeRoleMap(nextPatch.defaultRoles) ?? {};
+    }
     this.config.settings = {
       ...this.config.settings,
-      ...patch,
+      ...nextPatch,
     };
     this.saveConfig();
     return this.getSettings();
@@ -677,6 +761,9 @@ export class Store {
       this.config.projects = [];
     }
     const copy = structuredClone(project);
+    if (copy.defaultRoles !== undefined) {
+      copy.defaultRoles = sanitizeRoleMap(copy.defaultRoles) ?? {};
+    }
     const idx = this.config.projects.findIndex((p) => p.id === copy.id);
     if (idx >= 0) {
       this.config.projects[idx] = copy;

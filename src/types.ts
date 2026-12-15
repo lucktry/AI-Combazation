@@ -222,6 +222,27 @@ export interface AgentConfig {
 
 export type StepType = 'work' | 'audit' | 'notify';
 
+export type StandardRoleId = 'coordinator' | 'architect' | 'developer' | 'auditor' | 'tester';
+
+export type StepBindingMode = 'role' | 'fixed';
+
+export type BindingResolutionSource =
+  | 'task_step_override'
+  | 'task_step_override_legacy'
+  | 'task_role_override'
+  | 'workflow_node_fixed'
+  | 'workflow_step_legacy'
+  | 'workflow_template_role'
+  | 'project_default_role'
+  | 'global_default_role'
+  | 'builtin_template_agent';
+
+export type ModelResolutionSource =
+  | 'task_step_override'
+  | 'workflow_node'
+  | 'agent_config'
+  | 'unspecified';
+
 export type PipelinePurpose =
   | 'code_dev'
   | 'roundtable'
@@ -265,6 +286,11 @@ export interface PipelineStep {
   timeoutSec?: number;
   testCommand?: string;
   readOnly?: boolean;
+  /** P2.1-A: require a physically enforceable read-only channel for this node. */
+  strictReadOnly?: boolean;
+  /** P2.1-A: undefined = legacy semantics (step-id keyed overrides, step.agentId). */
+  bindingMode?: StepBindingMode;
+  roleSlot?: StandardRoleId | string;
   onFailure?: 'fail' | 'review_failed' | 'continue';
 }
 
@@ -287,6 +313,7 @@ export interface PipelineConfig {
   defaultFinalReviewerId?: string;
   defaultTimeoutSec?: number;
   defaultTestCommand?: string;
+  defaultRoles?: Record<string, string>;
   capabilities?: PipelineCapabilities;
   createdAt?: string;
   updatedAt?: string;
@@ -306,6 +333,29 @@ export interface SnapshotAgentBinding {
   effectiveSystemPrompt?: string;
   readOnlyCapability?: ReadOnlyCapability;
   credentialRef?: string;
+  bindingMode?: StepBindingMode | 'legacy';
+  roleSlot?: string;
+  bindingSource?: BindingResolutionSource;
+  modelSourceLayer?: ModelResolutionSource;
+  /** true when the frozen binding explicitly carries a model (false = frozen as unspecified). */
+  hasExplicitModel?: boolean;
+  /** true when effectiveSystemPrompt is authoritative even if empty. */
+  hasExplicitSystemPrompt?: boolean;
+  readOnlyEnforced?: boolean;
+  canWriteWorkspace?: boolean;
+}
+
+export interface RunLastFailure {
+  stepId: string;
+  stepName?: string;
+  round: number;
+  attempt?: number;
+  executionId?: string;
+  stepPhase: 'preparing' | 'dispatched' | 'completed';
+  agentId?: string;
+  agentName?: string;
+  bindingSource?: string;
+  recordedAt: string;
 }
 
 export interface PipelineRunSnapshot {
@@ -555,6 +605,8 @@ export interface RunRecord {
   pipelineSnapshot?: PipelineRunSnapshot;
   nodeExecutions?: NodeExecutionRecord[];
   continuationState?: RunContinuationState;
+  lastFailure?: RunLastFailure;
+  callerIdentity?: string;
   isLegacyCompat?: boolean;
   initiatorAgentId: string;
   input: string;
@@ -591,6 +643,7 @@ export interface AppSettings {
   autoFinalFixByAuditor?: boolean;
   defaultMaxFinalFixRounds?: number;
   defaultFinalReviewerId?: string;
+  defaultRoles?: Record<string, string>;
   recentWorkspaceDirs?: string[];
   favoriteWorkspaceDirs?: string[];
 }

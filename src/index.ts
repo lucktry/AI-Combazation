@@ -25,7 +25,7 @@ function parseArgs(argv: string[]): CliArgs {
     noOpen: false,
     mcpStdio: false,
     hubUrl: 'http://127.0.0.1:18765',
-    agentId: 'gemini-hydrogen',
+    agentId: 'mcp-caller',
     autoStartHub: true,
     help: false,
     version: false,
@@ -141,7 +141,7 @@ Options:
   --no-open               Do not automatically open the Web Dashboard in browser
   --mcp-stdio             Run in MCP stdio proxy mode (for Antigravity / Cursor / Claude)
   --hub <url>             Hub URL for --mcp-stdio mode (default: http://127.0.0.1:18765)
-  --agent <id>            Caller agent ID in --mcp-stdio mode (default: gemini-hydrogen)
+  --agent <id>            Caller identity ID in --mcp-stdio mode (default: mcp-caller)
   --no-auto-start-hub     Do not auto-start Hub when running --mcp-stdio
   --version, -v           Show version
   --help, -h              Show this help

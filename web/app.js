@@ -104,9 +104,6 @@
 
   function agentMonogram(agent) {
     if (!agent) return 'AI';
-    if (agent.id === 'gemini-hydrogen') return 'G4';
-    if (agent.id === 'deepseek-fish') return 'DS';
-    if (agent.id === 'gpt-astra') return 'CX';
     const raw = (agent.avatar || agent.name || 'AI').replace(/[^\w\u4e00-\u9fa5]/g, '');
     return (raw.slice(0, 2) || 'AI').toUpperCase();
   }
@@ -570,19 +567,162 @@
     }
   }
 
-  function ensureDefaultRoleDrafts() {
-    if (state.agents.length === 0) return;
-    const findId = (preferred, fallbackIdx = 0) =>
-      state.agents.some((a) => a.id === preferred)
-        ? preferred
-        : state.agents[fallbackIdx]?.id || state.agents[0].id;
+  const STANDARD_ROLES = [
+    { id: 'coordinator', label: '统筹师' },
+    { id: 'architect', label: '架构师' },
+    { id: 'developer', label: '开发工程师' },
+    { id: 'auditor', label: '审计官' },
+    { id: 'tester', label: '测试工程师' },
+  ];
 
-    if (!state.draft.roles.developer) state.draft.roles.developer = findId('deepseek-fish', 0);
-    if (!state.draft.roles.auditor) state.draft.roles.auditor = findId('gpt-astra', state.agents.length - 1);
-    if (!state.draft.roles.reviewer) state.draft.roles.reviewer = findId('gpt-astra', state.agents.length - 1);
-    if (!state.draft.roles.single) state.draft.roles.single = findId('deepseek-fish', 0);
-    if (!state.draft.roles.participant_a) state.draft.roles.participant_a = findId('deepseek-fish', 0);
-    if (!state.draft.roles.participant_b) state.draft.roles.participant_b = findId('gpt-astra', state.agents.length - 1);
+  const BINDING_SOURCE_LABELS = {
+    task_step_override: '本次任务·节点指定',
+    task_step_override_legacy: '本次任务·按步骤指定',
+    task_role_override: '本次任务·角色指定',
+    workflow_node_fixed: '工作流节点固定',
+    workflow_step_legacy: '工作流步骤成员',
+    workflow_template_role: '工作流模板默认',
+    project_default_role: '项目默认角色',
+    global_default_role: '全局默认角色',
+    builtin_template_agent: '内置模板默认',
+  };
+
+  const BUILTIN_ROLE_KEYS = {
+    implement: { slot: 'developer', keys: ['developer'], layerKeys: ['developer'] },
+    audit: { slot: 'auditor', keys: ['auditor'], layerKeys: ['auditor'] },
+    'readonly-review': { slot: 'auditor', keys: ['reviewer', 'auditor'], layerKeys: ['reviewer', 'auditor'] },
+    'turn-a': { slot: 'architect', keys: ['participant_a', 'architect', 'developer'], layerKeys: ['participant_a', 'developer', 'architect'] },
+    'turn-b': { slot: 'auditor', keys: ['participant_b', 'auditor'], layerKeys: ['participant_b', 'auditor'] },
+    'roundtable-summary': { slot: 'coordinator', keys: ['coordinator', 'participant_b', 'auditor'], layerKeys: ['participant_b', 'auditor', 'coordinator'] },
+    relay: { slot: 'developer', keys: ['single', 'developer'], layerKeys: ['single', 'developer'] },
+  };
+
+  function pickRoleFromMap(map, keys) {
+    if (!map) return null;
+    for (const k of keys) {
+      const v = typeof map[k] === 'string' ? map[k].trim() : '';
+      if (v) return v;
+    }
+    return null;
+  }
+
+  function resolveStepBindingClient(pipeline, step, project, draftRoles, stepOverrides) {
+    const mode = step.bindingMode === 'role' ? 'role' : step.bindingMode === 'fixed' ? 'fixed' : 'legacy';
+    const ovrAgent = stepOverrides?.[step.id]?.agentId?.trim();
+    const gRoles = state.settings?.defaultRoles || {};
+    const pRoles = project?.defaultRoles || {};
+    const tplRoles = pipeline?.defaultRoles || {};
+    const builtin = Boolean(pipeline?.isBuiltin);
+    const bInfo = builtin ? BUILTIN_ROLE_KEYS[step.id] : null;
+    const roleSlot = (step.roleSlot || '').trim() || bInfo?.slot || step.id;
+
+    let agentId = '';
+    let source = '';
+    if (mode === 'fixed') {
+      if (ovrAgent) { agentId = ovrAgent; source = 'task_step_override'; }
+      else { agentId = (step.agentId || '').trim(); source = 'workflow_node_fixed'; }
+    } else if (mode === 'legacy') {
+      if (ovrAgent) { agentId = ovrAgent; source = 'task_step_override'; }
+      else if (draftRoles?.[step.id]?.trim()) { agentId = draftRoles[step.id].trim(); source = 'task_step_override_legacy'; }
+      else {
+        const taskHit = bInfo ? pickRoleFromMap(draftRoles, bInfo.keys) : null;
+        if (taskHit) { agentId = taskHit; source = 'task_role_override'; }
+        else if ((step.agentId || '').trim()) { agentId = step.agentId.trim(); source = 'workflow_step_legacy'; }
+        else if (bInfo) {
+          const pHit = pickRoleFromMap(pRoles, bInfo.layerKeys);
+          const gHit = pickRoleFromMap(gRoles, bInfo.layerKeys);
+          if (pHit) { agentId = pHit; source = 'project_default_role'; }
+          else if (gHit) { agentId = gHit; source = 'global_default_role'; }
+        }
+      }
+    } else {
+      const taskKeys = bInfo ? [step.id, ...bInfo.keys] : [roleSlot];
+      const layerKeys = bInfo ? Array.from(new Set([...bInfo.layerKeys, roleSlot])) : [roleSlot];
+      if (ovrAgent) { agentId = ovrAgent; source = 'task_step_override'; }
+      else {
+        const tHit = pickRoleFromMap(draftRoles, taskKeys);
+        const tplHit = pickRoleFromMap(tplRoles, layerKeys);
+        const pHit = pickRoleFromMap(pRoles, layerKeys);
+        const gHit = pickRoleFromMap(gRoles, layerKeys);
+        if (tHit) { agentId = tHit; source = 'task_role_override'; }
+        else if (tplHit) { agentId = tplHit; source = 'workflow_template_role'; }
+        else if (pHit) { agentId = pHit; source = 'project_default_role'; }
+        else if (gHit) { agentId = gHit; source = 'global_default_role'; }
+      }
+    }
+
+    const agent = agentId ? getAgent(agentId) : null;
+    const strictReadOnly = Boolean(
+      getPipelineCaps(pipeline).readOnly ||
+      step.readOnly === true ||
+      step.strictReadOnly === true ||
+      (builtin && step.id === 'readonly-review')
+    );
+    const missing = Boolean(agentId && !agent);
+    return {
+      stepId: step.id,
+      bindingMode: mode,
+      roleSlot,
+      agentId,
+      agent,
+      missing,
+      source,
+      sourceLabel: BINDING_SOURCE_LABELS[source] || (agentId ? '默认' : '未指派'),
+      strictReadOnly,
+    };
+  }
+
+  function resolveRolePreviewClient(slotKey, builtinPipelineId, project) {
+    const pRoles = project?.defaultRoles || {};
+    const gRoles = state.settings?.defaultRoles || {};
+    const pl = builtinPipelineId ? state.pipelines.find((p) => p.id === builtinPipelineId) : null;
+    const tplRoles = pl?.defaultRoles || {};
+    const keysBySlot = {
+      developer: ['developer'],
+      auditor: ['auditor'],
+      reviewer: ['reviewer', 'auditor'],
+      participant_a: ['participant_a', 'developer', 'architect'],
+      participant_b: ['participant_b', 'auditor'],
+      coordinator: ['coordinator', 'auditor'],
+      architect: ['architect', 'coordinator'],
+      single: ['single', 'developer'],
+      tester: ['tester', 'auditor'],
+    };
+    const keys = keysBySlot[slotKey] || [slotKey];
+    const tplHit = pickRoleFromMap(tplRoles, keys);
+    if (tplHit) return { agentId: tplHit, agent: getAgent(tplHit), sourceLabel: '工作流模板默认' };
+    const pHit = pickRoleFromMap(pRoles, keys);
+    if (pHit) return { agentId: pHit, agent: getAgent(pHit), sourceLabel: '项目默认' };
+    const gHit = pickRoleFromMap(gRoles, keys);
+    if (gHit) return { agentId: gHit, agent: getAgent(gHit), sourceLabel: '全局默认' };
+    return { agentId: '', agent: null, sourceLabel: '未指派' };
+  }
+
+  function renderFollowDefaultOptions(slotKey, explicitId, opts = {}) {
+    const def = resolveRolePreviewClient(slotKey, opts.pipelineId, opts.project);
+    const defLabel = def.agent
+      ? `${def.agent.name} · ${def.sourceLabel}`
+      : def.agentId
+        ? `${def.agentId}（已失效！）· ${def.sourceLabel}`
+        : '未配置默认';
+    const head = `<option value="" ${!explicitId ? 'selected' : ''}>跟随默认（${escapeHtml(defLabel)}）</option>`;
+    const items = state.agents
+      .map((a) => {
+        const ro = opts.showReadOnly ? getAgentReadOnlyInfo(a.id) : null;
+        const suffix = ro && !ro.canEnforce ? '（无只读沙箱）' : '';
+        return `<option value="${escapeHtml(a.id)}" ${a.id === explicitId ? 'selected' : ''}>${escapeHtml(a.name)}${suffix}</option>`;
+      })
+      .join('');
+    return head + items;
+  }
+
+  function ensureDefaultRoleDrafts() {
+    // Do NOT pre-fill state.draft.roles with global defaults: empty means "follow default" so template/project/global defaults work cleanly.
+    const clean = {};
+    for (const [k, v] of Object.entries(state.draft.roles || {})) {
+      if (typeof v === 'string' && v.trim()) clean[k] = v.trim();
+    }
+    state.draft.roles = clean;
   }
 
   // ------------------------------------------------------------------------
@@ -1164,26 +1304,56 @@
       { id: 'single_ai', name: '单 AI 执行', desc: '指定一位成员独立完成当前任务。' },
       { id: 'custom_workflow', name: '自定义工作流', desc: '按你定制的工作流模板、成员分工、节点模型与轮次规则真实执行。' },
     ];
+    const matchedProject =
+      d.workspaceMode === 'selected' && d.workspacePath
+        ? state.projects.find((p) => p.path.toLowerCase() === d.workspacePath.toLowerCase())
+        : null;
+    const matchedProjHasContext = Boolean(
+      matchedProject &&
+        (matchedProject.requirements ||
+          matchedProject.techStack ||
+          matchedProject.conventions ||
+          matchedProject.decisions ||
+          matchedProject.knownIssues ||
+          matchedProject.preferences)
+    );
+
     const activeModeObj = modes.find((m) => m.id === d.collabMode) || modes[0];
-    const reviewerRo = d.collabMode === 'code_review' ? getAgentReadOnlyInfo(d.roles.reviewer) : null;
-    const customRoViolations =
-      isCustom && customCaps?.readOnly && selectedCustomPipeline
-        ? (selectedCustomPipeline.steps || []).filter((s) => !getAgentReadOnlyInfo(s.agentId).canEnforce)
+    const effReviewerId =
+      d.roles.reviewer ||
+      resolveRolePreviewClient('reviewer', 'code-review-only', matchedProject).agentId;
+    const reviewerRo = d.collabMode === 'code_review' && effReviewerId ? getAgentReadOnlyInfo(effReviewerId) : null;
+    const customStepBindings =
+      isCustom && selectedCustomPipeline
+        ? (selectedCustomPipeline.steps || []).map((st) =>
+            resolveStepBindingClient(
+              selectedCustomPipeline,
+              st,
+              matchedProject,
+              d.roles,
+              d.customOverrides?.stepOverrides
+            )
+          )
         : [];
+    const customRoViolations = customStepBindings.filter(
+      (b) => b.strictReadOnly && (!b.agentId || b.missing || !getAgentReadOnlyInfo(b.agentId).canEnforce)
+    );
+    const customMissingBindings = customStepBindings.filter((b) => !b.agentId || b.missing);
     const reviewBlocked =
-      (d.collabMode === 'code_review' && Boolean(reviewerRo && !reviewerRo.canEnforce)) ||
-      customRoViolations.length > 0;
+      (d.collabMode === 'code_review' && (!effReviewerId || Boolean(reviewerRo && !reviewerRo.canEnforce))) ||
+      customRoViolations.length > 0 ||
+      customMissingBindings.length > 0;
 
     let roleBarHtml = '';
     if (d.collabMode === 'auto_dev_audit') {
       roleBarHtml = `
         <div class="role-assign-bar">
           <label class="role-assign-item"><span class="muted">开发：</span>
-            <select class="role-select" onchange="window.appUI.setRole('developer', this.value)">${renderAgentOptions(d.roles.developer)}</select>
+            <select class="role-select" onchange="window.appUI.setRole('developer', this.value, true)">${renderFollowDefaultOptions('developer', d.roles.developer || '', { pipelineId: 'dev-audit-loop', project: matchedProject })}</select>
           </label>
-          <span class="subtle">|</span>
+          <button type="button" class="btn btn-ghost btn-xs" title="互换开发与审计成员" onclick="window.appUI.swapDraftRoles('developer', 'auditor', 'dev-audit-loop')">⇄</button>
           <label class="role-assign-item"><span class="muted">审计：</span>
-            <select class="role-select" onchange="window.appUI.setRole('auditor', this.value)">${renderAgentOptions(d.roles.auditor)}</select>
+            <select class="role-select" onchange="window.appUI.setRole('auditor', this.value, true)">${renderFollowDefaultOptions('auditor', d.roles.auditor || '', { pipelineId: 'dev-audit-loop', project: matchedProject })}</select>
           </label>
         </div>
       `;
@@ -1192,13 +1362,7 @@
         <div class="role-assign-bar">
           <label class="role-assign-item"><span class="muted">审查成员：</span>
             <select class="role-select" onchange="window.appUI.setRole('reviewer', this.value, true)">
-              ${state.agents
-                .map((a) => {
-                  const ro = getAgentReadOnlyInfo(a.id);
-                  const suffix = ro.canEnforce ? '' : '（无只读沙箱）';
-                  return `<option value="${escapeHtml(a.id)}" ${a.id === d.roles.reviewer ? 'selected' : ''}>${escapeHtml(a.name)}${suffix}</option>`;
-                })
-                .join('')}
+              ${renderFollowDefaultOptions('reviewer', d.roles.reviewer || '', { pipelineId: 'code-review-only', project: matchedProject, showReadOnly: true })}
             </select>
           </label>
         </div>
@@ -1207,11 +1371,15 @@
       roleBarHtml = `
         <div class="role-assign-bar">
           <label class="role-assign-item"><span class="muted">主发言：</span>
-            <select class="role-select" onchange="window.appUI.setRole('participant_a', this.value)">${renderAgentOptions(d.roles.participant_a)}</select>
+            <select class="role-select" onchange="window.appUI.setRole('participant_a', this.value, true)">${renderFollowDefaultOptions('participant_a', d.roles.participant_a || '', { pipelineId: 'two-ai-dialogue', project: matchedProject })}</select>
+          </label>
+          <button type="button" class="btn btn-ghost btn-xs" title="互换主发言与互评" onclick="window.appUI.swapDraftRoles('participant_a', 'participant_b', 'two-ai-dialogue')">⇄</button>
+          <label class="role-assign-item"><span class="muted">互评：</span>
+            <select class="role-select" onchange="window.appUI.setRole('participant_b', this.value, true)">${renderFollowDefaultOptions('participant_b', d.roles.participant_b || '', { pipelineId: 'two-ai-dialogue', project: matchedProject })}</select>
           </label>
           <span class="subtle">|</span>
-          <label class="role-assign-item"><span class="muted">互评总结：</span>
-            <select class="role-select" onchange="window.appUI.setRole('participant_b', this.value)">${renderAgentOptions(d.roles.participant_b)}</select>
+          <label class="role-assign-item"><span class="muted">统筹汇总：</span>
+            <select class="role-select" onchange="window.appUI.setRole('coordinator', this.value, true)">${renderFollowDefaultOptions('coordinator', d.roles.coordinator || '', { pipelineId: 'two-ai-dialogue', project: matchedProject })}</select>
           </label>
         </div>
       `;
@@ -1219,7 +1387,7 @@
       roleBarHtml = `
         <div class="role-assign-bar">
           <label class="role-assign-item"><span class="muted">执行成员：</span>
-            <select class="role-select" onchange="window.appUI.setRole('single', this.value)">${renderAgentOptions(d.roles.single)}</select>
+            <select class="role-select" onchange="window.appUI.setRole('single', this.value, true)">${renderFollowDefaultOptions('single', d.roles.single || '', { pipelineId: 'direct-relay', project: matchedProject })}</select>
           </label>
         </div>
       `;
@@ -1247,20 +1415,6 @@
       d.workspacePath && favDirs.some((f) => String(f).toLowerCase() === d.workspacePath.toLowerCase())
     );
     const readOnlyCapAgents = state.agents.filter((a) => getAgentReadOnlyInfo(a.id).canEnforce);
-
-    const matchedProject =
-      d.workspaceMode === 'selected' && d.workspacePath
-        ? state.projects.find((p) => p.path.toLowerCase() === d.workspacePath.toLowerCase())
-        : null;
-    const matchedProjHasContext = Boolean(
-      matchedProject &&
-        (matchedProject.requirements ||
-          matchedProject.techStack ||
-          matchedProject.conventions ||
-          matchedProject.decisions ||
-          matchedProject.knownIssues ||
-          matchedProject.preferences)
-    );
 
     const safeDevRounds = Math.min(10, Math.max(1, Number(d.maxRounds) || 3));
     const safeFinalRounds = d.finalFixByAuditor ? Math.min(5, Math.max(1, Number(d.finalFixMaxRounds) || 2)) : 0;
@@ -1468,22 +1622,60 @@
                   <span><strong>保存位置：</strong>${escapeHtml(saveLocationText)}</span>
                 </div>
 
+                ${(() => {
+                  const usedSlots = Array.from(
+                    new Set(
+                      (selectedCustomPipeline.steps || [])
+                        .filter((st) => st.bindingMode === 'role')
+                        .map((st) => (st.roleSlot || st.id || '').trim())
+                        .filter(Boolean)
+                    )
+                  );
+                  if (usedSlots.length === 0) return '';
+                  return `
+                    <div class="role-assign-bar" style="flex-wrap:wrap;padding:6px 8px;background:var(--surface);border:1px solid var(--border);border-radius:var(--radius-md);">
+                      ${usedSlots
+                        .map((slot) => {
+                          const sLabel = STANDARD_ROLES.find((r) => r.id === slot)?.label || slot;
+                          return `
+                            <label class="role-assign-item"><span class="muted">${escapeHtml(sLabel)}：</span>
+                              <select class="role-select" onchange="window.appUI.setRole(${jsArg(slot)}, this.value, true)">
+                                ${renderFollowDefaultOptions(slot, d.roles[slot] || '', { pipelineId: selectedCustomPipeline.id, project: matchedProject })}
+                              </select>
+                            </label>
+                          `;
+                        })
+                        .join('')}
+                      ${
+                        usedSlots.includes('coordinator') && usedSlots.includes('architect')
+                          ? `<button type="button" class="btn btn-ghost btn-xs" onclick="window.appUI.swapDraftRoles('coordinator', 'architect', ${jsArg(selectedCustomPipeline.id)})">⇄ 互换统筹与架构</button>`
+                          : ''
+                      }
+                    </div>
+                  `;
+                })()}
+
                 <div class="custom-wf-summary-grid">
                   ${(selectedCustomPipeline.steps || [])
                     .map((st, idx) => {
                       const stepOvr = (customOverridesObj.stepOverrides || {})[st.id] || {};
-                      const effAgentId = stepOvr.agentId || st.agentId;
-                      const ag = getAgent(effAgentId);
+                      const rb = customStepBindings[idx] || resolveStepBindingClient(selectedCustomPipeline, st, matchedProject, d.roles, customOverridesObj.stepOverrides);
+                      const ag = rb.agent;
+                      const roInfo = rb.agentId && !rb.missing ? getAgentReadOnlyInfo(rb.agentId) : null;
+                      const roLabel = rb.strictReadOnly
+                        ? (roInfo?.canEnforce ? (roInfo.capability === 'sandbox' ? '强制只读沙箱' : '纯文本只读') : '⚠ 通道不支持只读')
+                        : '未强制只读';
+                      const modeText = rb.bindingMode === 'role' ? `角色:${STANDARD_ROLES.find((r) => r.id === rb.roleSlot)?.label || rb.roleSlot}` : rb.bindingMode === 'fixed' ? '固定成员' : '旧版步骤';
                       const effModel = stepOvr.modelOverride || st.modelOverride || ag?.config?.model || ag?.config?.cliModel || '默认模型';
                       const effEffort = stepOvr.reasoningEffortOverride || st.reasoningEffortOverride || ag?.config?.reasoningEffort || ag?.config?.codexReasoningEffort || ag?.config?.dshReasoningEffort || '';
                       return `
                         <div class="custom-wf-step-chip">
                           <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
                             <strong>${idx + 1}. ${escapeHtml(st.name)}</strong>
-                            <span class="badge badge-muted" style="font-size:10.5px;">${st.stepType === 'audit' ? '审计' : st.stepType === 'notify' ? '通知' : '执行'}</span>
+                            <span class="badge badge-muted" style="font-size:10.5px;">${st.stepType === 'audit' ? '审计' : st.stepType === 'notify' ? '通知' : '执行'} · ${escapeHtml(modeText)}</span>
                           </div>
-                          <div class="muted">成员：${escapeHtml(ag?.name || effAgentId)}</div>
-                          <div class="subtle mono" style="font-size:11.5px;">模型：${escapeHtml(effModel)}${effEffort ? ` · ${escapeHtml(effEffort)}` : ''}${stepOvr.modelOverride || stepOvr.agentId ? '（本次临时覆盖）' : ''}</div>
+                          <div class="muted" style="${rb.missing || !rb.agentId ? 'color:var(--error);' : ''}">成员：${escapeHtml(ag?.name || (rb.agentId ? `${rb.agentId}（已失效）` : '未指派'))} <span class="badge badge-muted" style="font-size:10px;">${escapeHtml(rb.sourceLabel)}</span></div>
+                          <div class="subtle mono" style="font-size:11.5px;">模型：${escapeHtml(effModel)}${effEffort ? ` · ${escapeHtml(effEffort)}` : ''} · ${escapeHtml(roLabel)}${stepOvr.modelOverride || stepOvr.agentId ? '（本次覆盖）' : ''}</div>
                         </div>
                       `;
                     })
@@ -2157,16 +2349,48 @@
         : Date.parse(run.updatedAt || run.createdAt || '');
     const elapsedText = formatDuration(Math.max(0, endMs - createdMs));
 
-    const activeDispatch = [...(run.messages || [])]
+    const currentStepId = run.currentStepId;
+    const stepPhase = run.continuationState?.stepPhase;
+    const snap = run.pipelineSnapshot;
+    const findFrozenForStep = () => {
+      if (!snap) return null;
+      const findAuditBinding = () =>
+        (snap.agentBindings || []).find((b) =>
+          (snap.steps || []).some((s) => s.id === b.stepId && s.stepType === 'audit')
+        );
+      if (currentStepId === 'final-audit') return snap.finalReviewerBinding || findAuditBinding();
+      if (currentStepId === 'auditor-fix') return findAuditBinding();
+      return (snap.agentBindings || []).find((b) => b.stepId === currentStepId) || null;
+    };
+    const sameStepExec = [...(run.nodeExecutions || [])]
       .reverse()
-      .find((m) => m.role === 'system' && m.metadata?.kind === 'dispatch');
+      .find((e) => e.stepId === currentStepId && e.round === run.round && e.agentId);
+    const sameStepDispatch = [...(run.messages || [])]
+      .reverse()
+      .find(
+        (m) =>
+          m.role === 'system' &&
+          m.metadata?.kind === 'dispatch' &&
+          m.toAgentId &&
+          m.stepId === currentStepId &&
+          m.round === run.round
+      );
+    const frozenStepBinding = findFrozenForStep();
     const currentAgentId =
-      run.errorInfo?.failedAgentId ||
-      activeDispatch?.toAgentId ||
-      (run.currentStepId === 'audit' || run.currentStepId === 'readonly-review'
-        ? run.roleAssignments?.auditor || run.roleAssignments?.reviewer || 'gpt-astra'
-        : run.roleAssignments?.developer || 'deepseek-fish');
-    const currentAgent = getAgent(currentAgentId);
+      (run.errorInfo?.failedAgentId) ||
+      (run.lastFailure?.stepId === currentStepId && run.lastFailure?.round === run.round
+        ? run.lastFailure?.agentId
+        : '') ||
+      (stepPhase === 'preparing'
+        ? frozenStepBinding?.agentId ||
+          (snap?.steps || []).find((s) => s.id === currentStepId)?.agentId ||
+          ''
+        : sameStepExec?.agentId ||
+          sameStepDispatch?.toAgentId ||
+          frozenStepBinding?.agentId ||
+          (snap?.steps || []).find((s) => s.id === currentStepId)?.agentId ||
+          '');
+    const currentAgent = currentAgentId ? getAgent(currentAgentId) : null;
 
     const stages = buildDynamicStages(run);
     const stageStateLabel = {
@@ -2478,11 +2702,16 @@
                 const wsInfo = state.workspaceCache.get(run.id);
                 let primaryActionHtml = '';
                 if (run.status === 'review_failed') {
+                  const snapAudit = (run.pipelineSnapshot?.agentBindings || []).find((b) =>
+                    (run.pipelineSnapshot?.steps || []).some((s) => s.id === b.stepId && s.stepType === 'audit')
+                  );
                   const lastAuditAgentId =
+                    snapAudit?.agentId ||
                     [...(run.messages || [])].reverse().find((m) => m.role === 'audit')?.fromAgentId ||
                     run.roleAssignments?.auditor ||
-                    'gpt-astra';
-                  const auditorName = getAgent(lastAuditAgentId)?.name || '审计官';
+                    state.settings?.defaultRoles?.auditor ||
+                    '';
+                  const auditorName = (lastAuditAgentId ? getAgent(lastAuditAgentId)?.name : '') || snapAudit?.agentName || '审计官';
                   const remainingRounds = Math.max(0, (run.maxRounds || 1) - (run.round || 1));
                   const atMaxCap = (run.maxRounds || 1) >= 10 && remainingRounds === 0;
                   const continueBtnLabel =
@@ -3411,7 +3640,7 @@
   }
 
   function renderTeamView() {
-    const presetRoles = ['架构师', '开发工程师', '代码审计员', '测试工程师', '产品经理'];
+    const presetRoles = ['统筹师', '架构师', '开发工程师', '代码审计员', '测试工程师', '产品经理'];
     if (!state.modelsLoaded) {
       void fetchModelsOverview(false);
     }
@@ -4150,6 +4379,34 @@
           </div>
         </div>
 
+        <!-- Global Default Team Roles (Vendor-Agnostic 4-Layer Base) -->
+        <div class="card" style="display:flex;flex-direction:column;gap:14px;">
+          <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
+            <div>
+              <h3 style="margin:0;font-size:16px;">全局默认团队角色（各工作流角色未在任务/模板/项目层面指定时生效）</h3>
+              <div class="muted" style="font-size:13px;">统筹师与架构师可独立指派、自由互换，也允许由同一位 AI 成员兼任多个角色。</div>
+            </div>
+            <button type="button" class="btn btn-secondary btn-xs" onclick="window.appUI.swapSettingDefaultRoles('coordinator', 'architect')">⇄ 互换统筹与架构</button>
+          </div>
+          <div class="advanced-grid" style="border-top:none;padding-top:0;">
+            ${STANDARD_ROLES.map((r) => {
+              const curVal = s.defaultRoles?.[r.id] || '';
+              return `
+                <div class="field-group">
+                  <label class="field-label">${escapeHtml(r.label)}（<code>${escapeHtml(r.id)}</code>）</label>
+                  <select id="setDefaultRole_${escapeHtml(r.id)}" class="select select-sm">
+                    <option value="" ${!curVal ? 'selected' : ''}>未指派（留空）</option>
+                    ${renderAgentOptions(curVal)}
+                  </select>
+                </div>
+              `;
+            }).join('')}
+          </div>
+          <div>
+            <button class="btn btn-primary btn-sm" onclick="window.appUI.saveGeneralSettings()">保存全局角色与系统设置</button>
+          </div>
+        </div>
+
         <!-- Default Execution Settings -->
         <div class="card" style="display:flex;flex-direction:column;gap:14px;">
           <h3 style="margin:0;font-size:16px;">默认执行与剪贴板设置</h3>
@@ -4524,7 +4781,7 @@
     const f = state.agentForm;
     if (!f) return;
 
-    const presetRoles = ['架构师', '开发工程师', '代码审计员', '测试工程师', '产品经理'];
+    const presetRoles = ['统筹师', '架构师', '开发工程师', '代码审计员', '测试工程师', '产品经理'];
     const codexClient = state.detectedClients.find((c) => c.id === 'codex');
     const dshClient = state.detectedClients.find((c) => c.id === 'deepseek-harness');
     const agClient = state.detectedClients.find((c) => c.id === 'antigravity');
@@ -5116,9 +5373,54 @@
     },
 
     setRole(roleKey, agentId, rerender = false) {
-      state.draft.roles[roleKey] = agentId;
+      const cleaned = typeof agentId === 'string' ? agentId.trim() : '';
+      if (cleaned) {
+        state.draft.roles[roleKey] = cleaned;
+      } else {
+        delete state.draft.roles[roleKey];
+      }
       writeStorage(LS.lastRoles, JSON.stringify(state.draft.roles));
       if (rerender) renderCurrentPage();
+    },
+
+    swapDraftRoles(keyA, keyB, pipelineId = null) {
+      const matchedProj =
+        state.draft.workspaceMode === 'selected' && state.draft.workspacePath
+          ? state.projects.find((p) => p.path.toLowerCase() === state.draft.workspacePath.toLowerCase())
+          : null;
+      const effA =
+        state.draft.roles[keyA] ||
+        resolveRolePreviewClient(keyA, pipelineId, matchedProj).agentId ||
+        '';
+      const effB =
+        state.draft.roles[keyB] ||
+        resolveRolePreviewClient(keyB, pipelineId, matchedProj).agentId ||
+        '';
+      if (effB) state.draft.roles[keyA] = effB;
+      else delete state.draft.roles[keyA];
+      if (effA) state.draft.roles[keyB] = effA;
+      else delete state.draft.roles[keyB];
+      writeStorage(LS.lastRoles, JSON.stringify(state.draft.roles));
+      renderCurrentPage();
+      showToast('已互换两个角色的执行成员', 'info');
+    },
+
+    swapSettingDefaultRoles(keyA, keyB) {
+      const elA = document.getElementById(`setDefaultRole_${keyA}`);
+      const elB = document.getElementById(`setDefaultRole_${keyB}`);
+      if (!elA || !elB) return;
+      const valA = elA.value;
+      elA.value = elB.value;
+      elB.value = valA;
+    },
+
+    swapProjectDefaultRoles(keyA, keyB) {
+      const elA = document.getElementById(`projDefaultRole_${keyA}`);
+      const elB = document.getElementById(`projDefaultRole_${keyB}`);
+      if (!elA || !elB) return;
+      const valA = elA.value;
+      elA.value = elB.value;
+      elB.value = valA;
     },
 
     toggleFilesInput() {
@@ -5423,6 +5725,14 @@
         d.workspaceMode === 'selected' && d.workspacePath
           ? state.projects.find((p) => p.path.toLowerCase() === d.workspacePath.toLowerCase())
           : null;
+      const explicitRoleAssignments = {};
+      for (const [k, v] of Object.entries(d.roles || {})) {
+        if (typeof v === 'string' && v.trim()) {
+          explicitRoleAssignments[k] = v.trim();
+        }
+      }
+      const roleAssignmentsPayload =
+        Object.keys(explicitRoleAssignments).length > 0 ? explicitRoleAssignments : undefined;
       const btn = document.getElementById('startTaskBtn');
       if (btn) btn.disabled = true;
       try {
@@ -5452,6 +5762,7 @@
               typeof ovr.timeoutMin === 'number' && ovr.timeoutMin > 0
                 ? Math.max(60, ovr.timeoutMin * 60)
                 : undefined,
+            roleAssignments: roleAssignmentsPayload,
             stepOverrides:
               ovr.stepOverrides && Object.keys(ovr.stepOverrides).length > 0
                 ? ovr.stepOverrides
@@ -5480,8 +5791,11 @@
             testCommand: d.testCommand.trim() || undefined,
             maxRoundsOverride: d.collabMode === 'code_review' ? 1 : d.maxRounds,
             timeoutSec: Math.max(60, (Number(d.timeoutMin) || 15) * 60),
-            roleAssignments: d.roles,
-            targetAgentOverride: d.collabMode === 'single_ai' ? d.roles.single : undefined,
+            roleAssignments: roleAssignmentsPayload,
+            targetAgentOverride:
+              d.collabMode === 'single_ai' && explicitRoleAssignments.single
+                ? explicitRoleAssignments.single
+                : undefined,
             finalFixByAuditor: d.collabMode === 'auto_dev_audit' ? Boolean(d.finalFixByAuditor) : undefined,
             maxFinalFixRoundsOverride:
               d.collabMode === 'auto_dev_audit' && d.finalFixByAuditor
@@ -5841,17 +6155,44 @@
               <label class="field-label">用户偏好</label>
               <input id="projCtxPref" class="input" value="${escapeHtml(p.preferences || '')}" placeholder="例如：界面默认简洁中文、优先原生零依赖方案" />
             </div>
+            <div style="border-top:1px solid var(--border);padding-top:10px;margin-top:4px;">
+              <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;gap:8px;flex-wrap:wrap;">
+                <strong style="font-size:13px;">项目默认团队角色（留空则继承全局默认）</strong>
+                <button type="button" class="btn btn-secondary btn-xs" onclick="window.appUI.swapProjectDefaultRoles('coordinator', 'architect')">⇄ 互换统筹与架构</button>
+              </div>
+              <div class="advanced-grid" style="border-top:none;padding-top:0;">
+                ${STANDARD_ROLES.map((r) => {
+                  const curVal = p.defaultRoles?.[r.id] || '';
+                  const gVal = state.settings?.defaultRoles?.[r.id] || '';
+                  const gAgent = gVal ? getAgent(gVal) : null;
+                  return `
+                    <div class="field-group">
+                      <label class="field-label">${escapeHtml(r.label)}</label>
+                      <select id="projDefaultRole_${escapeHtml(r.id)}" class="select select-sm">
+                        <option value="" ${!curVal ? 'selected' : ''}>继承全局（${escapeHtml(gAgent ? gAgent.name : '未配置')}）</option>
+                        ${renderAgentOptions(curVal)}
+                      </select>
+                    </div>
+                  `;
+                }).join('')}
+              </div>
+            </div>
           </div>
         `,
         `
           <button class="btn btn-danger btn-sm" style="margin-right:auto;" onclick="window.appUI.clearProjectContext(${jsArg(p.id)})">清空上下文</button>
           <button class="btn btn-secondary btn-sm" onclick="window.appUI.closeModal()">取消</button>
-          <button class="btn btn-primary btn-sm" onclick="window.appUI.saveProjectContext(${jsArg(p.id)})">保存项目上下文</button>
+          <button class="btn btn-primary btn-sm" onclick="window.appUI.saveProjectContext(${jsArg(p.id)})">保存项目配置</button>
         `
       );
     },
 
     async saveProjectContext(projectId) {
+      const defaultRoles = {};
+      for (const r of STANDARD_ROLES) {
+        const val = document.getElementById(`projDefaultRole_${r.id}`)?.value?.trim() || '';
+        if (val) defaultRoles[r.id] = val;
+      }
       try {
         await api(`/api/projects/${encodeURIComponent(projectId)}`, {
           method: 'PUT',
@@ -5862,11 +6203,12 @@
             decisions: document.getElementById('projCtxDec')?.value?.trim() || '',
             knownIssues: document.getElementById('projCtxIssues')?.value?.trim() || '',
             preferences: document.getElementById('projCtxPref')?.value?.trim() || '',
+            defaultRoles,
           }),
         });
         closeModal();
         await refreshStateSilent();
-        showToast('已保存项目级上下文', 'success');
+        showToast('已保存项目配置与默认角色', 'success');
       } catch (err) {
         showToast(err.message, 'error');
       }
@@ -6022,17 +6364,60 @@
       }
 
       if (actionId === 'switch_agent') {
+        const failedId =
+          run.errorInfo?.failedAgentId ||
+          (run.lastFailure?.stepId === run.currentStepId ? run.lastFailure?.agentId : '') ||
+          '';
+        const failedName =
+          run.errorInfo?.failedAgentName ||
+          (failedId ? getAgent(failedId)?.name || failedId : '未指定');
+        const snapStep = (run.pipelineSnapshot?.steps || []).find((s) => s.id === run.currentStepId);
+        const snapBind = (run.pipelineSnapshot?.agentBindings || []).find((b) => b.stepId === run.currentStepId);
+        const strictRoRequired = Boolean(
+          run.pipelineSnapshot?.capabilities?.readOnly ||
+          snapStep?.readOnly === true ||
+          snapStep?.strictReadOnly === true ||
+          snapBind?.readOnlyEnforced === true
+        );
+        const candidates = state.agents.filter(
+          (a) => a.id !== failedId && (!strictRoRequired || getAgentReadOnlyInfo(a.id).canEnforce)
+        );
+        const optionsHtml = [
+          `<option value="" disabled selected>-- 请选择新的执行成员 --</option>`,
+          ...state.agents.map((a) => {
+            const isOrig = a.id === failedId;
+            const ro = getAgentReadOnlyInfo(a.id);
+            const roBlocked = strictRoRequired && !ro.canEnforce;
+            const disabled = isOrig || roBlocked;
+            const tag = isOrig
+              ? '（原失败成员，请另选他人）'
+              : roBlocked
+                ? '（不支持强制只读，不可选）'
+                : strictRoRequired
+                  ? `（${ro.capability === 'sandbox' ? '只读沙箱' : '纯文本只读'}）`
+                  : '';
+            return `<option value="${escapeHtml(a.id)}" ${disabled ? 'disabled' : ''}>${escapeHtml(a.name)} (${escapeHtml(a.id)})${escapeHtml(tag)}</option>`;
+          }),
+        ].join('');
         openModal(
           '更换执行成员并重试',
           `
-            <div class="field-group">
-              <label class="field-label">为当前失败阶段（${escapeHtml(run.errorInfo?.failedStageLabel || run.currentStepId)}）选择新的执行成员</label>
-              <select id="switchAgentSelect" class="select">${renderAgentOptions(run.errorInfo?.failedAgentId || '')}</select>
+            <div style="display:flex;flex-direction:column;gap:10px;">
+              <div class="card-subtle" style="font-size:12.5px;">
+                <div><strong>目标失败阶段：</strong>${escapeHtml(run.errorInfo?.failedStageLabel || snapStep?.name || run.currentStepId)}</div>
+                <div style="margin-top:4px;"><strong>原绑定成员：</strong>${escapeHtml(failedName)}${failedId ? ` (<span class="mono">${escapeHtml(failedId)}</span>)` : ''}</div>
+                ${strictRoRequired ? `<div class="muted" style="margin-top:4px;">该节点要求<strong>强制只读保护</strong>，仅具备只读沙箱或纯文本能力的候选成员可选。</div>` : ''}
+              </div>
+              <div class="field-group">
+                <label class="field-label">选择新的替代执行成员</label>
+                <select id="switchAgentSelect" class="select" onchange="window.appUI.onSwitchAgentSelectChange()">${optionsHtml}</select>
+              </div>
+              ${candidates.length === 0 ? `<div style="color:var(--error);font-size:12.5px;">当前没有其他满足节点能力要求的候选成员，请先在「AI 团队」中新增合格成员后再更换。</div>` : ''}
             </div>
           `,
           `
             <button class="btn btn-secondary btn-sm" onclick="window.appUI.closeModal()">取消</button>
-            <button class="btn btn-primary btn-sm" onclick="window.appUI.confirmSwitchAgentRetry(${jsArg(run.id)})">确认更换并重试</button>
+            <button id="confirmSwitchAgentBtn" class="btn btn-primary btn-sm" disabled onclick="window.appUI.confirmSwitchAgentRetry(${jsArg(run.id)})">确认更换并重试</button>
           `
         );
         return;
@@ -6057,9 +6442,18 @@
       }
     },
 
+    onSwitchAgentSelectChange() {
+      const sel = document.getElementById('switchAgentSelect');
+      const btn = document.getElementById('confirmSwitchAgentBtn');
+      if (btn) btn.disabled = !(sel && sel.value && sel.value.trim());
+    },
+
     async confirmSwitchAgentRetry(runId) {
-      const nextAgent = document.getElementById('switchAgentSelect')?.value;
-      if (!nextAgent) return;
+      const nextAgent = document.getElementById('switchAgentSelect')?.value?.trim();
+      if (!nextAgent) {
+        showToast('请先选择新的执行成员', 'error');
+        return;
+      }
       try {
         const res = await api(`/api/runs/${encodeURIComponent(runId)}/retry`, {
           method: 'POST',
@@ -6178,11 +6572,11 @@
             </p>
             <div class="field-group">
               <label class="field-label">指派开发 AI</label>
-              <select id="handoffDevAgent" class="select">${renderAgentOptions(state.draft.roles.developer)}</select>
+              <select id="handoffDevAgent" class="select">${renderAgentOptions(state.draft.roles.developer || state.settings?.defaultRoles?.developer || state.agents[0]?.id || '')}</select>
             </div>
             <div class="field-group">
               <label class="field-label">指派复审审计 AI</label>
-              <select id="handoffAuditAgent" class="select">${renderAgentOptions(state.draft.roles.auditor)}</select>
+              <select id="handoffAuditAgent" class="select">${renderAgentOptions(state.draft.roles.auditor || state.settings?.defaultRoles?.auditor || state.agents[state.agents.length - 1]?.id || '')}</select>
             </div>
           </div>
         `,
@@ -7238,7 +7632,7 @@
         void this.clonePipeline(existing.id);
         return;
       }
-      const firstAgentId = state.agents[0]?.id || 'deepseek-fish';
+      const firstAgentId = state.agents[0]?.id || '';
       const secondAgentId = state.agents[1]?.id || firstAgentId;
       state.pipelineEditor = existing
         ? {
@@ -7255,6 +7649,7 @@
             defaultMaxFinalFixRounds: existing.defaultMaxFinalFixRounds ?? 2,
             defaultTimeoutSec: existing.defaultTimeoutSec || 900,
             defaultTestCommand: existing.defaultTestCommand || '',
+            defaultRoles: { ...(existing.defaultRoles || {}) },
             steps: (existing.steps || []).map((s) => ({ ...s })),
             error: '',
             saving: false,
@@ -7273,11 +7668,14 @@
             defaultMaxFinalFixRounds: 2,
             defaultTimeoutSec: 900,
             defaultTestCommand: '',
+            defaultRoles: {},
             steps: [
               {
                 id: 'step-1',
                 name: 'AI 执行',
                 agentId: firstAgentId,
+                bindingMode: 'role',
+                roleSlot: 'developer',
                 stepType: 'work',
                 promptTemplate: '【任务需求（第 {{round}}/{{max_rounds}} 轮）】\n{{input}}\n\n{{#if last_audit}}## 返工意见\n{{last_audit}}\n{{/if}}',
               },
@@ -7285,6 +7683,8 @@
                 id: 'step-2',
                 name: '代码审计',
                 agentId: secondAgentId,
+                bindingMode: 'role',
+                roleSlot: 'auditor',
                 stepType: 'audit',
                 loopTargetStepId: 'step-1',
                 maxRounds: 3,
@@ -7334,10 +7734,23 @@
       if (rerender) this.renderPipelineEditorModal();
     },
 
+    setPipelineEditorDefaultRole(slot, agentId) {
+      const ed = state.pipelineEditor;
+      if (!ed) return;
+      if (!ed.defaultRoles) ed.defaultRoles = {};
+      const cleaned = typeof agentId === 'string' ? agentId.trim() : '';
+      if (cleaned) ed.defaultRoles[slot] = cleaned;
+      else delete ed.defaultRoles[slot];
+    },
+
     setPipelineStepField(idx, key, val, rerender = false) {
       const ed = state.pipelineEditor;
       if (!ed || !ed.steps[idx]) return;
       ed.steps[idx][key] = val;
+      if (key === 'bindingMode' && val === 'role' && !ed.steps[idx].roleSlot) {
+        ed.steps[idx].roleSlot =
+          ed.steps[idx].stepType === 'audit' ? 'auditor' : 'developer';
+      }
       if (key === 'stepType' && val === 'audit') {
         if (!ed.steps[idx].maxRounds) ed.steps[idx].maxRounds = ed.defaultMaxRounds || 3;
         if (ed.steps[idx].auditFormatRetryLimit === undefined) ed.steps[idx].auditFormatRetryLimit = 2;
@@ -7356,7 +7769,9 @@
       ed.steps.push({
         id: sid,
         name: `步骤 ${nextNum}`,
-        agentId: state.agents[0]?.id || 'deepseek-fish',
+        agentId: state.agents[0]?.id || '',
+        bindingMode: 'role',
+        roleSlot: 'developer',
         stepType: 'work',
         promptTemplate: '【任务】\n{{input}}\n\n【上一步输出】\n{{prev_output}}',
       });
@@ -7517,6 +7932,24 @@
             </div>
           </div>
 
+          <details class="collapsible-tech">
+            <summary>工作流模板级默认角色映射（可选，优先级低于任务指派、高于项目与全局默认）</summary>
+            <div class="advanced-grid" style="margin-top:8px;border-top:none;padding-top:0;">
+              ${STANDARD_ROLES.map((r) => {
+                const curVal = ed.defaultRoles?.[r.id] || '';
+                return `
+                  <div class="field-group">
+                    <label class="field-label">${escapeHtml(r.label)}</label>
+                    <select class="select select-sm" onchange="window.appUI.setPipelineEditorDefaultRole(${jsArg(r.id)}, this.value)">
+                      <option value="" ${!curVal ? 'selected' : ''}>留空（继承项目/全局）</option>
+                      ${renderAgentOptions(curVal)}
+                    </select>
+                  </div>
+                `;
+              }).join('')}
+            </div>
+          </details>
+
           <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
             <strong style="font-size:13.5px;">执行步骤编排（${ed.steps.length} 步）</strong>
             <button type="button" class="btn btn-secondary btn-xs" onclick="window.appUI.addPipelineEditorStep()">+ 添加步骤</button>
@@ -7554,17 +7987,38 @@
 
                     <div class="advanced-grid">
                       <div class="field-group">
-                        <label class="field-label">指派 AI 成员</label>
-                        <select id="wfStepAgent_${idx}" class="select select-sm" onchange="window.appUI.setPipelineStepField(${idx}, 'agentId', this.value)">
-                          ${state.agents
-                            .map((a) => {
-                              const ro = getAgentReadOnlyInfo(a.id);
-                              const warn = isReadOnly && !ro.canEnforce ? '（不支持只读）' : '';
-                              return `<option value="${escapeHtml(a.id)}" ${st.agentId === a.id ? 'selected' : ''}>${escapeHtml(a.name)}${warn}</option>`;
-                            })
-                            .join('')}
+                        <label class="field-label">成员指派方式</label>
+                        <select class="select select-sm" onchange="window.appUI.setPipelineStepField(${idx}, 'bindingMode', this.value || undefined, true)">
+                          <option value="role" ${st.bindingMode === 'role' ? 'selected' : ''}>继承角色默认（按四级优先级）</option>
+                          <option value="fixed" ${st.bindingMode === 'fixed' ? 'selected' : ''}>固定指定成员（仅节点覆盖有效）</option>
+                          <option value="" ${!st.bindingMode ? 'selected' : ''}>旧版步骤兼容（按步骤/默认）</option>
                         </select>
                       </div>
+                      ${
+                        st.bindingMode === 'role'
+                          ? `
+                        <div class="field-group">
+                          <label class="field-label">绑定角色槽位</label>
+                          <select class="select select-sm" onchange="window.appUI.setPipelineStepField(${idx}, 'roleSlot', this.value)">
+                            ${STANDARD_ROLES.map((r) => `<option value="${escapeHtml(r.id)}" ${(st.roleSlot || 'developer') === r.id ? 'selected' : ''}>${escapeHtml(r.label)} (${escapeHtml(r.id)})</option>`).join('')}
+                          </select>
+                        </div>
+                      `
+                          : `
+                        <div class="field-group">
+                          <label class="field-label">指派 AI 成员</label>
+                          <select id="wfStepAgent_${idx}" class="select select-sm" onchange="window.appUI.setPipelineStepField(${idx}, 'agentId', this.value)">
+                            ${state.agents
+                              .map((a) => {
+                                const ro = getAgentReadOnlyInfo(a.id);
+                                const warn = (isReadOnly || st.strictReadOnly) && !ro.canEnforce ? '（不支持只读）' : '';
+                                return `<option value="${escapeHtml(a.id)}" ${st.agentId === a.id ? 'selected' : ''}>${escapeHtml(a.name)}${warn}</option>`;
+                              })
+                              .join('')}
+                          </select>
+                        </div>
+                      `
+                      }
                       <div class="field-group">
                         <label class="field-label">节点模型覆盖（留空=成员默认）</label>
                         <input id="wfStepModel_${idx}" type="text" class="input input-sm mono" value="${escapeHtml(st.modelOverride || '')}" placeholder="例如：gpt-6.2-sol 或 deepseek-v4-pro" oninput="window.appUI.setPipelineStepField(${idx}, 'modelOverride', this.value)" />
@@ -7601,6 +8055,12 @@
                       }
                     </div>
 
+                    <div style="margin-top:6px;display:flex;gap:14px;flex-wrap:wrap;font-size:12px;">
+                      <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;">
+                        <input type="checkbox" ${st.strictReadOnly ? 'checked' : ''} onchange="window.appUI.setPipelineStepField(${idx}, 'strictReadOnly', this.checked, true)" />
+                        <span>强制只读保护（要求成员通道支持只读沙箱或纯文本无写入）</span>
+                      </label>
+                    </div>
                     <div class="field-group">
                       <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
                         <label class="field-label">提示词模板（双花括号变量语法）</label>
@@ -7665,11 +8125,16 @@
           : 0,
         defaultTimeoutSec: Number(ed.defaultTimeoutSec) || 900,
         defaultTestCommand: (ed.defaultTestCommand || '').trim() || undefined,
+        defaultRoles: ed.defaultRoles && Object.keys(ed.defaultRoles).length > 0 ? ed.defaultRoles : undefined,
         expectedRevision: ed.isEdit ? ed.expectedRevision : undefined,
         steps: ed.steps.map((s) => ({
           ...s,
           id: (s.id || '').trim(),
           name: (s.name || '').trim(),
+          bindingMode: s.bindingMode === 'role' || s.bindingMode === 'fixed' ? s.bindingMode : undefined,
+          roleSlot: s.bindingMode === 'role' ? (s.roleSlot || 'developer') : undefined,
+          agentId: s.bindingMode === 'role' ? '' : (s.agentId || '').trim(),
+          strictReadOnly: s.strictReadOnly === true ? true : undefined,
           modelOverride: (s.modelOverride || '').trim() || undefined,
           reasoningEffortOverride: (s.reasoningEffortOverride || '').trim() || undefined,
           loopTargetStepId: (s.loopTargetStepId || '').trim() || undefined,
@@ -8088,13 +8553,25 @@
       const defaultWorkspaceDir = document.getElementById('setDefaultWs')?.value?.trim() || '';
       const defaultTimeoutSec = Math.max(30, Number(document.getElementById('setDefaultTimeout')?.value) || 900);
       const clipboardWatcherEnabled = Boolean(document.getElementById('setClipboardEnabled')?.checked);
+      const defaultRoles = {};
+      for (const r of STANDARD_ROLES) {
+        const el = document.getElementById(`setDefaultRole_${r.id}`);
+        if (el) {
+          const v = el.value.trim();
+          if (v) defaultRoles[r.id] = v;
+        }
+      }
+      const patch = { defaultWorkspaceDir, defaultTimeoutSec, clipboardWatcherEnabled };
+      if (document.getElementById('setDefaultRole_coordinator')) {
+        patch.defaultRoles = defaultRoles;
+      }
       try {
         await api('/api/settings', {
           method: 'PUT',
-          body: JSON.stringify({ defaultWorkspaceDir, defaultTimeoutSec, clipboardWatcherEnabled }),
+          body: JSON.stringify(patch),
         });
         await refreshStateSilent();
-        showToast('系统设置已保存', 'success');
+        showToast('全局角色与系统设置已保存', 'success');
       } catch (err) {
         showToast(err.message, 'error');
       }

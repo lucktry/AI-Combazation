@@ -40,6 +40,16 @@ export function evaluateAgentReadOnlyCapability(agent: AgentConfig): {
   };
 }
 
+export function evaluateAgentWriteCapability(agent: AgentConfig): {
+  canWriteWorkspace: boolean;
+  label: string;
+} {
+  if (agent.adapter === 'cli') {
+    return { canWriteWorkspace: true, label: '支持本地工作区读写（CLI）' };
+  }
+  return { canWriteWorkspace: false, label: '无本地工作区直接写入能力' };
+}
+
 export function generateConciseTitle(input: string, fallback = '未命名协作任务'): string {
   const cleaned = (input || '')
     .replace(/\r/g, '\n')
@@ -139,37 +149,92 @@ function resolveAgentDisplay(
   run: RunRecord,
   agents: AgentConfig[]
 ): { agentId?: string; fullName: string; shortName: string } {
-  const lastDispatch = [...(run.messages || [])]
-    .reverse()
-    .find((m) => m.role === 'system' && m.metadata?.kind === 'dispatch' && m.toAgentId);
-  const lastLogAgent = [...(run.logs || [])]
-    .reverse()
-    .find((l) => l.agentId && l.agentId !== 'hub')?.agentId;
+  const stepId = run.currentStepId;
+  const snap = run.pipelineSnapshot;
+  const phase = run.continuationState?.stepPhase;
 
-  let agentId = lastDispatch?.toAgentId || lastLogAgent;
-  if (!agentId && run.pipelineSnapshot?.steps?.length) {
-    const matchedStep = run.pipelineSnapshot.steps.find((s) => s.id === run.currentStepId);
-    if (matchedStep?.agentId) {
-      agentId = matchedStep.agentId;
+  const frozenBindingForStep = () => {
+    if (!snap) return undefined;
+    const auditBinding = () =>
+      snap.agentBindings?.find((b) => snap.steps?.find((s) => s.id === b.stepId)?.stepType === 'audit');
+    if (stepId === 'final-audit') return snap.finalReviewerBinding || auditBinding();
+    if (stepId === 'auditor-fix') return auditBinding();
+    return snap.agentBindings?.find((b) => b.stepId === stepId);
+  };
+
+  let agentId: string | undefined;
+  let frozenName: string | undefined;
+
+  // P1: structured failure attribution for the exact (step, round)
+  if (
+    run.lastFailure?.agentId &&
+    run.lastFailure.stepId === stepId &&
+    run.lastFailure.round === run.round
+  ) {
+    agentId = run.lastFailure.agentId;
+    frozenName = run.lastFailure.agentName;
+  }
+
+  // P2: node was never dispatched (member/channel validation, checkpoint, evidence...) -> only the frozen binding of THIS node
+  if (!agentId && phase === 'preparing') {
+    const b = frozenBindingForStep();
+    const stepAgent = snap?.steps?.find((s) => s.id === stepId)?.agentId;
+    agentId = b?.agentId || stepAgent || undefined;
+    frozenName = b?.agentName;
+  }
+
+  // P3: strictly this node + this round evidence
+  if (!agentId) {
+    const exec = [...(run.nodeExecutions || [])]
+      .reverse()
+      .find((e) => e.stepId === stepId && e.round === run.round && e.agentId);
+    if (exec) {
+      agentId = exec.agentId;
+      frozenName = exec.agentName;
     }
   }
   if (!agentId) {
-    if (run.currentStepId === 'implement' || run.currentStepId === 'turn-a') {
-      agentId = run.roleAssignments?.developer || 'deepseek-fish';
-    } else if (run.currentStepId === 'audit' || run.currentStepId === 'readonly-review') {
-      agentId = run.roleAssignments?.auditor || run.roleAssignments?.reviewer || 'gpt-astra';
-    }
+    const dispatch = [...(run.messages || [])]
+      .reverse()
+      .find(
+        (m) =>
+          m.role === 'system' &&
+          m.metadata?.kind === 'dispatch' &&
+          m.toAgentId &&
+          m.stepId === stepId &&
+          m.round === run.round
+      );
+    if (dispatch) agentId = dispatch.toAgentId;
+  }
+  if (!agentId) {
+    const log = [...(run.logs || [])]
+      .reverse()
+      .find((l) => l.agentId && l.agentId !== 'hub' && l.stepId === stepId && l.round === run.round);
+    if (log) agentId = log.agentId;
+  }
+  if (!agentId) {
+    const b = frozenBindingForStep();
+    const stepAgent = snap?.steps?.find((s) => s.id === stepId)?.agentId;
+    agentId = b?.agentId || stepAgent || undefined;
+    frozenName = frozenName || b?.agentName;
+  }
+  // Legacy runs without any snapshot/evidence: fall back to the most recent dispatch of any step
+  if (!agentId && !snap) {
+    agentId = [...(run.messages || [])]
+      .reverse()
+      .find((m) => m.role === 'system' && m.metadata?.kind === 'dispatch' && m.toAgentId)?.toAgentId;
   }
 
   const agent = agentId ? agents.find((a) => a.id === agentId) : undefined;
-  const fullName = agent?.name || agentId || '执行成员';
+  const fullName = agent?.name || frozenName || agentId || '未指定成员';
 
+  // Presentation-only short label derived from the member's real name (never from hard-coded member IDs)
   let shortName = fullName;
-  if (agentId === 'deepseek-fish' || /deepseek/i.test(fullName)) {
+  if (/deepseek/i.test(fullName)) {
     shortName = 'DeepSeek';
-  } else if (agentId === 'gpt-astra' || /codex|astra|gpt/i.test(fullName)) {
+  } else if (/codex|astra|gpt/i.test(fullName)) {
     shortName = 'Codex';
-  } else if (agentId === 'gemini-hydrogen' || /gemini/i.test(fullName)) {
+  } else if (/gemini/i.test(fullName)) {
     shortName = 'Gemini';
   }
 

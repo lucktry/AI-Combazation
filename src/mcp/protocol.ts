@@ -108,7 +108,11 @@ const MCP_TOOLS = [
         },
         initiator_agent: {
           type: 'string',
-          description: 'Initiator agent ID (defaults to caller agent)',
+          description: 'External initiator / caller identity (optional; independent of workflow coordinator role)',
+        },
+        project_id: {
+          type: 'string',
+          description: 'Optional project ID for project-level default role resolution and context',
         },
         workspace_dir: {
           type: 'string',
@@ -246,8 +250,10 @@ export async function handleMcpRequest(
   req: JsonRpcRequest,
   callerAgentId?: string
 ): Promise<JsonRpcResponse | null> {
-  const effectiveAgent = callerAgentId?.trim() || 'gemini-hydrogen';
-  hub.touchMcpAgent(effectiveAgent);
+  const effectiveAgent = callerAgentId?.trim() || 'mcp-caller';
+  if (hub.store.getAgent(effectiveAgent)?.adapter === 'mcp') {
+    hub.touchMcpAgent(effectiveAgent);
+  }
 
   // JSON-RPC notifications have no id and expect no response payload
   if (req.id === undefined) {
@@ -403,6 +409,11 @@ async function executeToolCall(
             typeof args.initiator_agent === 'string' && args.initiator_agent.trim()
               ? args.initiator_agent.trim()
               : effectiveAgent,
+          callerIdentity: effectiveAgent,
+          projectId:
+            typeof args.project_id === 'string' && args.project_id.trim()
+              ? args.project_id.trim()
+              : undefined,
           workspaceDir:
             typeof args.workspace_dir === 'string' ? args.workspace_dir : undefined,
           workspaceFiles: Array.isArray(args.workspace_files)

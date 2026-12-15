@@ -1,9 +1,11 @@
 import crypto from 'node:crypto';
-import { evaluateAgentReadOnlyCapability, inferCollabMode } from './diagnostics';
+import { evaluateAgentReadOnlyCapability, evaluateAgentWriteCapability, inferCollabMode } from './diagnostics';
 import { redactSecrets } from './model-discovery/types';
+import type { ResolvedStepBinding } from './role-resolution';
 import type {
   AgentConfig,
   CollabMode,
+  ModelResolutionSource,
   PipelineCapabilities,
   PipelineConfig,
   PipelinePurpose,
@@ -126,6 +128,17 @@ export function computePipelineCapabilities(pipeline: Partial<PipelineConfig>): 
   };
 }
 
+export function sanitizeRoleMap(raw: unknown): Record<string, string> | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    const key = String(k).trim();
+    const val = typeof v === 'string' ? v.trim() : '';
+    if (key && val) out[key] = val;
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
 export function normalizePipelineConfig(
   raw: PipelineConfig,
   existing?: PipelineConfig
@@ -160,6 +173,10 @@ export function normalizePipelineConfig(
         }
         if (s.testCommand?.trim()) step.testCommand = s.testCommand.trim();
         if (s.readOnly === true) step.readOnly = true;
+        if (s.strictReadOnly === true) step.strictReadOnly = true;
+        // P2.1-A: legacy steps keep bindingMode undefined (never silently rewritten to 'fixed')
+        if (s.bindingMode === 'role' || s.bindingMode === 'fixed') step.bindingMode = s.bindingMode;
+        if (typeof s.roleSlot === 'string' && s.roleSlot.trim()) step.roleSlot = s.roleSlot.trim();
         if (s.onFailure) step.onFailure = s.onFailure;
         return step;
       })
@@ -193,7 +210,9 @@ export function normalizePipelineConfig(
         ? raw.requiresDeliverableFiles
         : purpose === 'code_dev',
     readOnly:
-      raw.readOnly === true || purpose === 'code_review',
+      raw.readOnly === false
+        ? false
+        : raw.readOnly === true || existing?.readOnly === true || purpose === 'code_review',
     defaultMaxRounds:
       typeof raw.defaultMaxRounds === 'number' && Number.isFinite(raw.defaultMaxRounds)
         ? Math.trunc(raw.defaultMaxRounds)
@@ -218,6 +237,7 @@ export function normalizePipelineConfig(
         : existing?.defaultTimeoutSec || undefined,
     defaultTestCommand:
       raw.defaultTestCommand?.trim() || existing?.defaultTestCommand || undefined,
+    defaultRoles: sanitizeRoleMap(raw.defaultRoles ?? existing?.defaultRoles),
     createdAt: raw.createdAt || existing?.createdAt || now,
     updatedAt: raw.updatedAt || now,
   };
@@ -424,7 +444,18 @@ export function validatePipelineDefinition(
       );
     }
 
-    if (!step.agentId || !step.agentId.trim()) {
+    if (step.bindingMode === 'role') {
+      // Role-inheriting node: agentId is only a legacy residue, resolved at run time via the 4-layer chain
+      const slot = (step.roleSlot || step.id || '').trim();
+      if (!slot) {
+        errors.push(`步骤「${sname}」声明继承角色默认，但未指定角色槽位`);
+      } else {
+        const tplAgent = pipeline.defaultRoles?.[slot]?.trim();
+        if (tplAgent && !options?.allowMissingAgents && !agentMap.has(tplAgent)) {
+          errors.push(`工作流模板默认角色「${slot}」指定的 AI 成员「${tplAgent}」不存在或已被删除`);
+        }
+      }
+    } else if (!step.agentId || !step.agentId.trim()) {
       errors.push(`步骤「${sname}」未选择执行 AI 成员`);
     } else if (!options?.allowMissingAgents && !agentMap.has(step.agentId.trim())) {
       errors.push(`步骤「${sname}」指定的 AI 成员「${step.agentId}」不存在或已被删除`);
@@ -520,7 +551,7 @@ export function validatePipelineDefinition(
       errors.push('严格只读工作流禁止配置可能修改工作区的自动化测试命令');
     }
     for (const s of steps) {
-      const ag = agentMap.get(s.agentId?.trim() || '');
+      const ag = s.bindingMode === 'role' ? undefined : agentMap.get(s.agentId?.trim() || '');
       if (ag) {
         const ro = evaluateAgentReadOnlyCapability(ag);
         if (!ro.canEnforceReadOnly) {
@@ -562,18 +593,27 @@ export function buildPipelineRunSnapshot(params: {
   agents: AgentConfig[];
   capabilities: PipelineCapabilities;
   policy: PipelineRunSnapshot['policy'];
+  resolvedBindings?: ResolvedStepBinding[];
+  stepOverrides?: Record<string, { modelOverride?: string }>;
 }): PipelineRunSnapshot {
   const agentMap = new Map(params.agents.map((a) => [a.id, a]));
+  const resolvedByStep = new Map((params.resolvedBindings || []).map((b) => [b.stepId, b]));
   const knownSecrets = params.agents
     .map((a) => a.config.apiKey)
     .filter((k): k is string => Boolean(k && k.trim()));
 
   const makeBinding = (ag: AgentConfig, step?: PipelineStep): SnapshotAgentBinding => {
-    const effectiveModel =
-      step?.modelOverride?.trim() ||
-      ag.config.model?.trim() ||
-      ag.config.cliModel?.trim() ||
-      undefined;
+    const stepModel = step?.modelOverride?.trim();
+    const agentModel = ag.config.model?.trim() || ag.config.cliModel?.trim() || undefined;
+    const effectiveModel = stepModel || agentModel || undefined;
+    const taskModelOverride = step ? params.stepOverrides?.[step.id]?.modelOverride?.trim() : undefined;
+    const modelSourceLayer: ModelResolutionSource = taskModelOverride
+      ? 'task_step_override'
+      : stepModel
+        ? 'workflow_node'
+        : agentModel
+          ? 'agent_config'
+          : 'unspecified';
     const effectiveReasoningEffort =
       step?.reasoningEffortOverride?.trim() ||
       ag.config.reasoningEffort?.trim() ||
@@ -583,6 +623,8 @@ export function buildPipelineRunSnapshot(params: {
     const rawSysPrompt = step?.systemPromptOverride?.trim() || ag.systemPrompt?.trim() || '';
     const effectiveSystemPrompt = rawSysPrompt ? redactSecrets(rawSysPrompt, knownSecrets) : undefined;
     const ro = evaluateAgentReadOnlyCapability(ag);
+    const wr = evaluateAgentWriteCapability(ag);
+    const resolved = step ? resolvedByStep.get(step.id) : undefined;
     return {
       stepId: step?.id,
       stepName: step?.name,
@@ -597,6 +639,14 @@ export function buildPipelineRunSnapshot(params: {
       effectiveSystemPrompt,
       readOnlyCapability: ro.capability,
       credentialRef: sanitizeCredentialRef(ag),
+      bindingMode: resolved?.bindingMode,
+      roleSlot: resolved?.roleSlot,
+      bindingSource: resolved?.bindingSource,
+      modelSourceLayer,
+      hasExplicitModel: Boolean(effectiveModel),
+      hasExplicitSystemPrompt: true,
+      readOnlyEnforced: resolved ? resolved.strictReadOnly : undefined,
+      canWriteWorkspace: wr.canWriteWorkspace,
     };
   };
 

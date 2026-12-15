@@ -6,17 +6,27 @@ import { dispatchToAgent } from './adapters';
 import { createWorkspaceCheckpoint } from './checkpoints';
 import {
   evaluateAgentReadOnlyCapability,
+  evaluateAgentWriteCapability,
   generateConciseTitle,
   inferCollabMode,
   parseCodeReviewIssues,
 } from './diagnostics';
+import { ValidationError } from './errors';
 import type { Hub } from './hub';
+import {
+  assertTakeoverWriteCapable,
+  BINDING_SOURCE_LABELS,
+  resolvePipelineStepBindings,
+  resolveSummarizerAgentId,
+  resolveTakeoverAuditorId,
+} from './role-resolution';
 import { buildProjectContextPrompt } from './store';
 import { redactSecrets } from './model-discovery/types';
 import {
   buildPipelineRunSnapshot,
   createNodeExecutionId,
   getRunCapabilities,
+  computePipelineCapabilities,
   getSnapshotAsPipeline,
   inspectPromptTemplate,
   isBuiltinPipeline,
@@ -52,14 +62,7 @@ import {
   type WorkspaceSnapshot,
 } from './workspace-snapshot';
 
-export class ValidationError extends Error {
-  readonly statusCode: number;
-  constructor(message: string, statusCode = 400) {
-    super(message);
-    this.name = 'ValidationError';
-    this.statusCode = statusCode;
-  }
-}
+export { ValidationError };
 
 export interface StartPipelineParams {
   pipelineId: string;
@@ -94,6 +97,8 @@ export interface StartPipelineParams {
   initialLastAudit?: string;
   initialContinuationState?: RunContinuationState;
   extraContextNote?: string;
+  /** External caller identity (MCP/REST). Never implies the coordinator role. */
+  callerIdentity?: string;
 }
 
 export interface RetryRunOptions {
@@ -874,7 +879,49 @@ function commitStepEntry(
   cont.actualPrevStepId = opts.actualPrevStepId;
   cont.stepRetryCount = opts.stepRetryCount;
   cont.stepPhase = 'preparing';
+  run.lastFailure = undefined;
   syncAndSaveRun(hub, run);
+}
+
+function recordLastFailure(run: RunRecord): void {
+  const stepId = run.currentStepId;
+  if (!stepId) return;
+  const snap = run.pipelineSnapshot;
+  const phase = run.continuationState?.stepPhase || 'preparing';
+  let binding: SnapshotAgentBinding | undefined;
+  if (stepId === 'final-audit') {
+    binding =
+      snap?.finalReviewerBinding ||
+      snap?.agentBindings?.find((b) => {
+        const st = snap.steps.find((s) => s.id === b.stepId);
+        return st?.stepType === 'audit';
+      });
+  } else if (stepId === 'auditor-fix') {
+    binding = snap?.agentBindings?.find((b) => {
+      const st = snap.steps.find((s) => s.id === b.stepId);
+      return st?.stepType === 'audit';
+    });
+  } else {
+    binding = findFrozenBinding(run, { id: stepId, agentId: '' });
+  }
+  const exec = [...(run.nodeExecutions || [])]
+    .reverse()
+    .find((e) => e.stepId === stepId && e.round === run.round);
+  const useExec = phase !== 'preparing' && exec;
+  const agentId = (useExec ? exec.agentId : undefined) || binding?.agentId;
+  if (!agentId) return;
+  run.lastFailure = {
+    stepId,
+    stepName: binding?.stepName || snap?.steps.find((s) => s.id === stepId)?.name,
+    round: run.round,
+    attempt: useExec ? exec.attempt : undefined,
+    executionId: useExec ? exec.executionId : undefined,
+    stepPhase: phase,
+    agentId,
+    agentName: (useExec ? exec.agentName : undefined) || binding?.agentName || agentId,
+    bindingSource: binding?.bindingSource,
+    recordedAt: new Date().toISOString(),
+  };
 }
 
 function resolveUpstreamContinuationForRetry(
@@ -1443,10 +1490,15 @@ function findFrozenBinding(
 ): SnapshotAgentBinding | undefined {
   const bindings = run.pipelineSnapshot?.agentBindings;
   if (!Array.isArray(bindings) || bindings.length === 0) return undefined;
-  return (
-    bindings.find((b) => b.stepId && b.stepId === step.id) ||
-    bindings.find((b) => b.agentId === step.agentId)
-  );
+  const byStep = bindings.find((b) => b.stepId && b.stepId === step.id);
+  if (byStep) return byStep;
+  // Only ad-hoc steps (auditor-fix / final-audit / legacy snapshots without stepId) may fall back to agent matching.
+  // A regular snapshot step must never borrow another node's binding when members are shared.
+  if (bindings.some((b) => b.stepId)) {
+    const isSnapshotStep = (run.pipelineSnapshot?.steps || []).some((s) => s.id === step.id);
+    if (isSnapshotStep) return undefined;
+  }
+  return bindings.find((b) => b.agentId === step.agentId);
 }
 
 function resolveFrozenStepAgent(
@@ -1483,8 +1535,24 @@ function resolveFrozenStepAgent(
     );
   }
   if (
+    binding?.providerId &&
+    liveAgent.adapter === binding.adapter &&
+    binding.agentId === liveAgent.id
+  ) {
+    const liveProvider =
+      liveAgent.config.apiProviderId || liveAgent.config.dshProvider || liveAgent.config.apiFormat;
+    if (liveProvider && liveProvider !== binding.providerId) {
+      throw new ValidationError(
+        `节点「${step.name || step.id}」的成员「${liveAgent.name}」服务提供方已由「${binding.providerId}」变更为「${liveProvider}」，与冻结快照不一致，禁止静默切换。`,
+        400
+      );
+    }
+  }
+  if (
     caps.readOnly ||
     step.readOnly === true ||
+    step.strictReadOnly === true ||
+    binding?.readOnlyEnforced === true ||
     binding?.readOnlyCapability === 'sandbox' ||
     binding?.readOnlyCapability === 'no_fs_access'
   ) {
@@ -1502,6 +1570,10 @@ function resolveFrozenStepAgent(
   if (frozenModel) {
     cloned.config.model = frozenModel;
     cloned.config.cliModel = frozenModel;
+  } else if (binding?.hasExplicitModel === false && binding.agentId === liveAgent.id) {
+    // Frozen as "unspecified model": a model added to the live member later must not drift into this run
+    cloned.config.model = '';
+    cloned.config.cliModel = '';
   }
   const frozenEffort =
     step.reasoningEffortOverride?.trim() || binding?.effectiveReasoningEffort?.trim();
@@ -1514,6 +1586,9 @@ function resolveFrozenStepAgent(
     step.systemPromptOverride?.trim() || binding?.effectiveSystemPrompt?.trim();
   if (frozenSysPrompt) {
     cloned.systemPrompt = frozenSysPrompt;
+  } else if (binding?.hasExplicitSystemPrompt === true && binding.agentId === liveAgent.id) {
+    // Frozen as empty system prompt: must not become the member's new live default on resume
+    cloned.systemPrompt = '';
   }
   return cloned;
 }
@@ -1535,36 +1610,6 @@ function applyStepAgentOverrides(agent: AgentConfig, step: PipelineStep): AgentC
     cloned.systemPrompt = step.systemPromptOverride.trim();
   }
   return cloned;
-}
-
-function resolveStepAgentId(
-  pipeline: PipelineConfig,
-  step: PipelineStep,
-  params: StartPipelineParams
-): string {
-  const stepOverrideAgent = params.stepOverrides?.[step.id]?.agentId?.trim();
-  if (stepOverrideAgent) return stepOverrideAgent;
-
-  const roles = params.roleAssignments || {};
-  if (roles[step.id]?.trim()) return roles[step.id].trim();
-
-  // Legacy positional role aliases ONLY apply to the 4 built-in pipelines, never custom templates
-  if (isBuiltinPipeline(pipeline)) {
-    if (step.id === 'implement' && roles.developer?.trim()) return roles.developer.trim();
-    if (step.id === 'audit' && roles.auditor?.trim()) return roles.auditor.trim();
-    if (step.id === 'readonly-review' && roles.reviewer?.trim()) return roles.reviewer.trim();
-    if (step.id === 'turn-a' && (roles.participant_a?.trim() || roles.developer?.trim())) {
-      return (roles.participant_a || roles.developer).trim();
-    }
-    if (step.id === 'turn-b' && (roles.participant_b?.trim() || roles.auditor?.trim())) {
-      return (roles.participant_b || roles.auditor).trim();
-    }
-    if (step.id === 'relay' && roles.single?.trim()) return roles.single.trim();
-    if (pipeline.steps.length === 1 && params.targetAgentOverride?.trim()) {
-      return params.targetAgentOverride.trim();
-    }
-  }
-  return step.agentId;
 }
 
 export function startPipelineRun(
@@ -1596,12 +1641,31 @@ export function startPipelineRun(
   const allAgents = hub.store.listAgents();
   const builtin = isBuiltinPipeline(pipeline);
 
+  // P2.1-A: single authoritative 4-layer resolution (task -> workflow -> project -> global), frozen into the snapshot
+  const earlyProject = params.projectId?.trim()
+    ? hub.store.getProject(params.projectId.trim())
+    : params.workspaceDir?.trim() || settings.defaultWorkspaceDir?.trim()
+      ? hub.store.findProjectByPath((params.workspaceDir?.trim() || settings.defaultWorkspaceDir)!.trim())
+      : undefined;
+  const resolvedBindings = resolvePipelineStepBindings({
+    pipeline,
+    agents: allAgents,
+    project: earlyProject,
+    settings,
+    roleAssignments: params.roleAssignments,
+    stepOverrides: params.stepOverrides,
+    targetAgentOverride: params.targetAgentOverride,
+    collabMode: params.collabMode,
+    caps: computePipelineCapabilities(pipeline),
+  });
+  const resolvedAgentByStep = new Map(resolvedBindings.map((b) => [b.stepId, b.agentId]));
+
   // Merge explicit per-run step overrides on top of workflow step config (without mutating stored template)
   // Priority for testCommand: explicit params.testCommand -> step.testCommand -> pipeline.defaultTestCommand
   const explicitRunTestCmd = params.testCommand?.trim() || undefined;
   const resolvedSteps: PipelineStep[] = pipeline.steps.map((s) => {
     const ovr = params.stepOverrides?.[s.id];
-    const resolvedAgentId = resolveStepAgentId(pipeline, s, params);
+    const resolvedAgentId = resolvedAgentByStep.get(s.id) || s.agentId;
     return {
       ...structuredClone(s),
       agentId: resolvedAgentId,
@@ -1720,12 +1784,41 @@ export function startPipelineRun(
         )
       )
     : 0;
+  const explicitFinalRev =
+    params.finalReviewerAgentId?.trim() || params.roleAssignments?.finalReviewer?.trim() || undefined;
+  if (explicitFinalRev) {
+    const revAgent = allAgents.find((a) => a.id === explicitFinalRev);
+    if (!revAgent) {
+      throw new ValidationError(
+        `指定的独立最终复审成员「${explicitFinalRev}」不存在或已被删除，系统不会静默回退。`,
+        400
+      );
+    }
+    if (finalFixByAuditor) {
+      const ro = evaluateAgentReadOnlyCapability(revAgent);
+      if (!ro.canEnforceReadOnly) {
+        throw new ValidationError(
+          `指定的独立最终复审成员「${revAgent.name}」当前通道（${ro.label}）不支持强制只读保护，已拒绝启动。`,
+          400
+        );
+      }
+    }
+  }
   const finalReviewerAgentId =
-    params.finalReviewerAgentId?.trim() ||
-    params.roleAssignments?.finalReviewer?.trim() ||
+    explicitFinalRev ||
     pipeline.defaultFinalReviewerId?.trim() ||
+    resolvedProject?.defaultRoles?.reviewer?.trim() ||
     settings.defaultFinalReviewerId?.trim() ||
     undefined;
+  if (!explicitFinalRev && finalReviewerAgentId) {
+    const revAgent = allAgents.find((a) => a.id === finalReviewerAgentId);
+    if (!revAgent) {
+      throw new ValidationError(
+        `配置的默认独立最终复审成员「${finalReviewerAgentId}」不存在或已被删除，系统不会静默回退。`,
+        400
+      );
+    }
+  }
 
   const explicitOrWorkflowTimeoutSec = params.timeoutSec ?? pipeline.defaultTimeoutSec;
   const effectiveTimeoutSec = explicitOrWorkflowTimeoutSec ?? settings.defaultTimeoutSec;
@@ -1738,6 +1831,8 @@ export function startPipelineRun(
     resolvedSteps,
     agents: allAgents,
     capabilities: caps,
+    resolvedBindings,
+    stepOverrides: params.stepOverrides,
     policy: {
       maxRounds,
       finalFixByAuditor,
@@ -1768,6 +1863,7 @@ export function startPipelineRun(
     reviewScope: params.reviewScope,
     reviewTargetFiles: params.reviewTargetFiles,
     roleAssignments: params.roleAssignments,
+    callerIdentity: params.callerIdentity,
     sourceRunId: params.sourceRunId,
     executionScopeId: params.executionScopeId || runId,
     runOrigin: params.runOrigin || 'fresh',
@@ -2016,13 +2112,7 @@ async function executePipeline(
         stepRetryCount: currentStepRetryCount,
       });
 
-      const effectiveAgentId = resolveStepAgentId(pipeline, step, params);
-      const effectiveAgent = resolveFrozenStepAgent(
-        hub,
-        run,
-        { ...step, agentId: effectiveAgentId },
-        caps
-      );
+      const effectiveAgent = resolveFrozenStepAgent(hub, run, { ...step }, caps);
       const stepTimeoutOverrideMs =
         typeof step.timeoutSec === 'number' && step.timeoutSec > 0
           ? step.timeoutSec * 1000
@@ -2147,6 +2237,7 @@ async function executePipeline(
       const forceReadOnly =
         caps.readOnly ||
         step.readOnly === true ||
+        step.strictReadOnly === true ||
         run.collabMode === 'code_review' ||
         step.id === 'readonly-review';
 
@@ -2169,8 +2260,16 @@ async function executePipeline(
         },
       });
 
+      const preStepReadOnlySnap =
+        forceReadOnly && run.workspaceDir
+          ? await captureWorkspaceSnapshot(run.workspaceDir)
+          : undefined;
       const t0 = Date.now();
       let result: { content: string; metadata?: Record<string, unknown> };
+      // P2.1-A: sessions are isolated per member + node + permission; audit / read-only nodes never reuse a write session
+      const isolatedSession = step.stepType === 'audit' || forceReadOnly;
+      const stepSessionKey = `${effectiveAgent.id}::${step.id}::${forceReadOnly ? 'ro' : 'rw'}`;
+      const stepSessionId = isolatedSession ? undefined : run.sessions[stepSessionKey];
       hub.markAgentRunning(effectiveAgent.id, run.id, run.title || run.pipelineName);
       try {
         result = await dispatchToAgent(hub, effectiveAgent, renderedPrompt, {
@@ -2183,7 +2282,8 @@ async function executePipeline(
           workspaceDir: run.workspaceDir,
           stepType: step.stepType,
           forceReadOnly,
-          sessionId: run.sessions[effectiveAgent.id],
+          sessionId: stepSessionId,
+          freshSession: isolatedSession ? true : undefined,
           onLog: (stream, text) => {
             hub.appendRunLog(run.id, {
               stepId: step.id,
@@ -2228,8 +2328,8 @@ async function executePipeline(
       }
       let durationMs = Date.now() - t0;
 
-      if (typeof result.metadata?.sessionId === 'string' && result.metadata.sessionId) {
-        run.sessions[effectiveAgent.id] = result.metadata.sessionId;
+      if (!isolatedSession && typeof result.metadata?.sessionId === 'string' && result.metadata.sessionId) {
+        run.sessions[stepSessionKey] = result.metadata.sessionId;
       }
 
       let verdict = step.stepType === 'audit' ? evaluateVerdict(step, result.content) : undefined;
@@ -2282,7 +2382,8 @@ async function executePipeline(
               workspaceDir: run.workspaceDir,
               stepType: 'audit',
               forceReadOnly: true,
-              sessionId: run.sessions[effectiveAgent.id],
+              sessionId: undefined,
+              freshSession: true,
               onLog: (stream, text) => {
                 hub.appendRunLog(run.id, {
                   stepId: step.id,
@@ -2297,9 +2398,6 @@ async function executePipeline(
             hub.markAgentIdle(effectiveAgent.id, run.id);
           }
           durationMs = Date.now() - retryStart;
-          if (typeof result.metadata?.sessionId === 'string' && result.metadata.sessionId) {
-            run.sessions[effectiveAgent.id] = result.metadata.sessionId;
-          }
           verdict = evaluateVerdict(step, result.content);
         }
       }
@@ -2319,10 +2417,14 @@ async function executePipeline(
         nodeExec.reasoningEffort = result.metadata.reasoningEffort;
       }
 
-      // Verify read-only review did not modify any file on disk
-      if ((isCodeReview || step.readOnly === true) && run.workspaceDir) {
+      // Verify read-only review did not modify any file on disk relative to before THIS step ran
+      if ((isCodeReview || step.readOnly === true || step.strictReadOnly === true) && run.workspaceDir) {
         const postReviewSnap = await captureWorkspaceSnapshot(run.workspaceDir);
-        const roDiff = await diffWorkspaceSnapshots(baselineSnapshot, postReviewSnap, false);
+        const roDiff = await diffWorkspaceSnapshots(
+          preStepReadOnlySnap || baselineSnapshot,
+          postReviewSnap,
+          false
+        );
         if (roDiff.changedFiles.length > 0) {
           throw new Error(
             `只读代码审查异常检测到项目文件被修改（${roDiff.changedFiles.join(', ')}），已中止交付`
@@ -2331,7 +2433,13 @@ async function executePipeline(
       }
 
       // Refresh workspace evidence snapshot after work steps too
-      if (!isCodeReview && step.stepType === 'work' && step.readOnly !== true && run.workspaceDir) {
+      if (
+        !isCodeReview &&
+        step.stepType === 'work' &&
+        step.readOnly !== true &&
+        step.strictReadOnly !== true &&
+        run.workspaceDir
+      ) {
         latestEvidence = await collectRoundEvidence({
           workspaceDir: run.workspaceDir,
           baselineSnapshot,
@@ -2634,6 +2742,7 @@ async function executePipeline(
     } else {
       run.status = 'failed';
       run.error = message;
+      recordLastFailure(run);
     }
     run.delivery = buildDeliverySummary(hub, run);
     syncAndSaveRun(hub, run);
@@ -3312,7 +3421,7 @@ async function runFinalizationLoop(params: {
 export function takeoverRun(
   hub: Hub,
   runId: string,
-  options: { action: 'approve' | 'extra_round' | 'auditor_fix'; note?: string }
+  options: { action: 'approve' | 'extra_round' | 'auditor_fix'; note?: string; auditorAgentId?: string }
 ): RunRecord | undefined {
   const run = hub.store.getRun(runId);
   if (!run) return undefined;
@@ -3341,11 +3450,13 @@ export function takeoverRun(
     }
     const auditStep = pipeline.steps.find((s) => s.stepType === 'audit');
     const lastAuditMsg = [...(run.messages || [])].reverse().find((m) => m.role === 'audit');
-    const auditorAgentId =
-      lastAuditMsg?.fromAgentId ||
-      run.roleAssignments?.auditor ||
-      auditStep?.agentId ||
-      'gpt-astra';
+    const auditorAgentId = resolveTakeoverAuditorId({
+      run,
+      explicitAuditorAgentId: options.auditorAgentId,
+      getAgent: (id) => hub.store.getAgent(id),
+      getProject: (id) => hub.store.getProject(id),
+      settings: hub.store.getSettings(),
+    });
     const auditorAgent = resolveFrozenStepAgent(
       hub,
       run,
@@ -3361,6 +3472,9 @@ export function takeoverRun(
       },
       { ...caps, readOnly: false }
     );
+    if (run.workspaceDir) {
+      assertTakeoverWriteCapable(auditorAgent);
+    }
 
     if (options.note?.trim()) {
       appendMessage(hub, run, {
@@ -3391,6 +3505,7 @@ export function takeoverRun(
     run.status = 'running';
     run.error = undefined;
     run.errorInfo = undefined;
+    run.lastFailure = undefined;
     run.stopAfterCurrentRound = false;
     run.skipToManualReview = false;
     run.triggerAuditorFixRequested = false;
@@ -3430,6 +3545,7 @@ export function takeoverRun(
         } else {
           run.status = 'failed';
           run.error = message;
+          recordLastFailure(run);
         }
         run.delivery = buildDeliverySummary(hub, run);
         syncAndSaveRun(hub, run);
@@ -3617,7 +3733,7 @@ export function retryRun(
       if (!replacement) {
         throw new ValidationError(`未找到更换的目标成员「${newAgentId}」`, 400);
       }
-      if (caps.readOnly || targetStep.readOnly === true) {
+      if (caps.readOnly || targetStep.readOnly === true || targetStep.strictReadOnly === true) {
         const ro = evaluateAgentReadOnlyCapability(replacement);
         if (!ro.canEnforceReadOnly) {
           throw new ValidationError(
@@ -3635,6 +3751,10 @@ export function retryRun(
         delete targetStep.systemPromptOverride;
       }
       const roCap = evaluateAgentReadOnlyCapability(replacement);
+      const wrCap = evaluateAgentWriteCapability(replacement);
+      const prevBinding = snap.agentBindings.find((b) => b.stepId === targetStep.id);
+      const repModel =
+        replacement.config.model?.trim() || replacement.config.cliModel?.trim() || undefined;
       const knownSecrets = hub.store
         .listAgents()
         .map((a) => a.config.apiKey)
@@ -3651,8 +3771,7 @@ export function retryRun(
           replacement.config.apiProviderId ||
           replacement.config.dshProvider ||
           replacement.config.apiFormat,
-        effectiveModel:
-          replacement.config.model?.trim() || replacement.config.cliModel?.trim() || undefined,
+        effectiveModel: repModel,
         effectiveReasoningEffort:
           replacement.config.reasoningEffort?.trim() ||
           replacement.config.codexReasoningEffort?.trim() ||
@@ -3663,6 +3782,14 @@ export function retryRun(
           : undefined,
         readOnlyCapability: roCap.capability,
         credentialRef: sanitizeCredentialRef(replacement),
+        bindingMode: prevBinding?.bindingMode,
+        roleSlot: prevBinding?.roleSlot,
+        bindingSource: 'task_step_override',
+        modelSourceLayer: repModel ? 'agent_config' : 'unspecified',
+        hasExplicitModel: Boolean(repModel),
+        hasExplicitSystemPrompt: true,
+        readOnlyEnforced: Boolean(caps.readOnly || targetStep.readOnly === true || targetStep.strictReadOnly === true),
+        canWriteWorkspace: wrCap.canWriteWorkspace,
       };
       const bIdx = snap.agentBindings.findIndex((b) => b.stepId === targetStep.id);
       if (bIdx >= 0) {
@@ -4305,16 +4432,14 @@ export async function summarizeRunCollaboration(
   const run = hub.store.getRun(runId);
   if (!run) throw new ValidationError(`未找到任务 "${runId}"`);
 
-  const agents = hub.store.listAgents();
-  let summarizer = params?.summarizerAgentId
-    ? hub.store.getAgent(params.summarizerAgentId)
-    : undefined;
-  if (!summarizer) {
-    summarizer =
-      agents.find((a) => a.id === 'gpt-astra') ||
-      agents.find((a) => a.id === 'deepseek-fish') ||
-      agents[0];
-  }
+  const resolvedSummarizerId = resolveSummarizerAgentId({
+    run,
+    explicitSummarizerAgentId: params?.summarizerAgentId,
+    getAgent: (id) => hub.store.getAgent(id),
+    getProject: (id) => hub.store.getProject(id),
+    settings: hub.store.getSettings(),
+  });
+  const summarizer = hub.store.getAgent(resolvedSummarizerId);
   if (!summarizer) throw new ValidationError('未找到可用于生成总结的 AI 成员');
 
   const transcript = buildRecentChatContext(hub, run, 20);
@@ -4815,6 +4940,24 @@ export function formatRunAsMarkdown(hub: Hub, run: RunRecord): string {
     run.input,
     '',
   ].filter((l) => l !== '');
+
+  if (run.pipelineSnapshot?.agentBindings?.length) {
+    lines.push('## 冻结成员与角色绑定');
+    for (const b of run.pipelineSnapshot.agentBindings) {
+      const modeText =
+        b.bindingMode === 'role'
+          ? `角色继承 (${b.roleSlot || '-'})`
+          : b.bindingMode === 'fixed'
+            ? '固定成员'
+            : '旧版步骤';
+      const sourceText = b.bindingSource ? BINDING_SOURCE_LABELS[b.bindingSource] || b.bindingSource : '-';
+      const roText = b.readOnlyEnforced ? `强制只读 (${b.readOnlyCapability || '-'})` : b.readOnlyCapability === 'sandbox' || b.readOnlyCapability === 'no_fs_access' ? `未强制/具备只读能力 (${b.readOnlyCapability})` : '未强制只读';
+      lines.push(
+        `- **${b.stepName || b.stepId || '-'}** (\`${b.stepId || '-'}\`): ${b.agentName} (\`${b.agentId}\`) · ${modeText} · 来源 ${sourceText} · 通道 ${b.adapter}${b.cliPreset ? `/${b.cliPreset}` : ''} · 模型 \`${b.effectiveModel || '-'}\`${b.modelSourceLayer ? ` (${b.modelSourceLayer})` : ''}${b.effectiveReasoningEffort ? ` · 推理 \`${b.effectiveReasoningEffort}\`` : ''} · 只读 ${roText}`
+      );
+    }
+    lines.push('');
+  }
 
   if (run.nodeExecutions?.length) {
     lines.push('## 节点执行明细');

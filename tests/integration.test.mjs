@@ -4250,6 +4250,640 @@ process.stdin.on('end', () => {
       fs.rmSync(ws31, { recursive: true, force: true });
       console.log('[test] PASS Scenario 31: P2.0.4 Pre-Step Guard Recovery, Context Scope Isolation & Cursor Consistency');
     }
+
+    // Scenario 32: P2.1-A Role Free Assignment, Vendor Decoupling, 4-Layer Precedence, Compatibility Matrix, Permissions & Migration
+    {
+      // Create a mock dsh binary for real CLI session isolation testing (no paid inference)
+      const mockDshDir = makeTempDir('combazation-p32-dsh-');
+      const mockDshBin = path.join(mockDshDir, 'mock-dsh.cjs');
+      fs.writeFileSync(
+        mockDshBin,
+        `const fs = require('node:fs');
+const args = process.argv.slice(2);
+const sidIdx = args.indexOf('--session-id');
+const passedSid = sidIdx >= 0 ? args[sidIdx + 1] : null;
+const prompt = fs.readFileSync(0, 'utf8');
+const stepTag = prompt.match(/STEP=([A-Z0-9_-]+)/)?.[1] || 'UNK';
+fs.appendFileSync('session_trace.jsonl', JSON.stringify({ stepTag, passedSid }) + '\\n');
+console.log(JSON.stringify({ type: 'session', sessionId: 'sess-' + stepTag }));
+if (stepTag === 'AUDIT1') {
+  console.log(JSON.stringify({ type: 'final', text: '[VERDICT: ' + (fs.existsSync('audited_once.txt') ? 'APPROVE' : 'REJECT') + ']\\nDSH_' + stepTag }));
+  if (!fs.existsSync('audited_once.txt')) fs.writeFileSync('audited_once.txt', '1');
+} else {
+  console.log(JSON.stringify({ type: 'final', text: 'DSH_' + stepTag }));
+}
+`,
+        'utf8'
+      );
+
+      // Pure mock CLI members (no built-in Gemini / Codex / DeepSeek IDs used)
+      const makeP32Agent = async (id, roleLabel, extraScript = '', extraCfg = {}) => {
+        const res = await apiJson(baseUrl, '/api/agents', {
+          method: 'POST',
+          body: JSON.stringify({
+            id,
+            name: `模拟-${id}`,
+            role: roleLabel,
+            adapter: 'cli',
+            systemPrompt: extraCfg.systemPrompt ?? '',
+            config: {
+              cliPreset: 'generic',
+              cliCommand: process.execPath,
+              cliArgs: [
+                '-e',
+                `const fs=require('fs');const s=fs.readFileSync(0,'utf8');fs.appendFileSync('role_trace.jsonl',JSON.stringify({agent:'${id}',model:process.env.AI_COMBAZATION_MODEL||'',sys:s.includes('[系统指令]'),prompt:s.slice(0,260)})+'\\n');${extraScript}const tag=s.match(/TAG=([A-Z0-9_]+)/)?.[1]||'';if(tag==='AUDIT')console.log('[VERDICT: APPROVE]');console.log('${id}_OUT:'+tag);`,
+              ],
+              cliInputMode: 'stdin',
+              cliModel: extraCfg.cliModel ?? `m-${id}`,
+              ...extraCfg,
+            },
+          }),
+        });
+        assert.equal(res.status, 200);
+      };
+
+      await makeP32Agent('p32-alpha', '统筹师');
+      await makeP32Agent('p32-beta', '架构师');
+      await makeP32Agent('p32-gamma', '开发工程师');
+      await makeP32Agent('p32-delta', '审计官');
+
+      // 32A: Independent coordinator & architect assignment, swap, same-agent dual role + real session isolation
+      const dualDshRes = await apiJson(baseUrl, '/api/agents', {
+        method: 'POST',
+        body: JSON.stringify({
+          id: 'p32-dsh-dual',
+          name: '多角会话隔离成员',
+          role: '架构师',
+          adapter: 'cli',
+          systemPrompt: '',
+          config: {
+            cliPreset: 'dsh',
+            nodePath: process.execPath,
+            dshBinPath: mockDshBin,
+            cliModel: 'mock-dsh-m1',
+            cliReuseSession: true,
+          },
+        }),
+      });
+      assert.equal(dualDshRes.status, 200);
+
+      const p32RolesWf = (
+        await apiJson(baseUrl, '/api/pipelines', {
+          method: 'POST',
+          body: JSON.stringify({
+            id: 'p32-roles-wf',
+            name: 'P32 自由角色工作流',
+            purpose: 'custom',
+            requiresDeliverableFiles: false,
+            defaultMaxRounds: 3,
+            steps: [
+              { id: 's-arch', name: '架构规划', bindingMode: 'role', roleSlot: 'architect', agentId: '', stepType: 'work', promptTemplate: 'STEP=ARCH TAG=ARCH {{input}}' },
+              { id: 's-coord', name: '统筹协调', bindingMode: 'role', roleSlot: 'coordinator', agentId: '', stepType: 'work', promptTemplate: 'STEP=COORD TAG=COORD PREV={{prev_output}}' },
+              { id: 's-dev', name: '实现步骤', bindingMode: 'role', roleSlot: 'developer', agentId: '', stepType: 'work', promptTemplate: 'STEP=DEV TAG=DEV PREV={{prev_output}}' },
+              { id: 's-aud', name: '独立复核', bindingMode: 'role', roleSlot: 'auditor', agentId: '', stepType: 'audit', loopTargetStepId: 's-dev', maxRounds: 2, promptTemplate: 'STEP=AUDIT1 TAG=AUDIT {{prev_output}}' },
+            ],
+          }),
+        })
+      ).data.pipeline;
+      assert.ok(p32RolesWf);
+
+      // Independent -> Swap -> Dual same agent
+      for (const [label, roles, expectedOrder] of [
+        ['independent', { architect: 'p32-beta', coordinator: 'p32-alpha', developer: 'p32-gamma', auditor: 'p32-delta' }, ['p32-beta', 'p32-alpha', 'p32-gamma', 'p32-delta']],
+        ['swapped', { architect: 'p32-alpha', coordinator: 'p32-beta', developer: 'p32-gamma', auditor: 'p32-delta' }, ['p32-alpha', 'p32-beta', 'p32-gamma', 'p32-delta']],
+      ]) {
+        const ws = makeTempDir(`combazation-p32a-${label}-`);
+        const r = await apiJson(baseUrl, '/api/runs', {
+          method: 'POST',
+          body: JSON.stringify({
+            pipelineId: 'p32-roles-wf',
+            input: `P32A ${label}`,
+            workspaceDir: ws,
+            roleAssignments: roles,
+          }),
+        });
+        assert.equal(r.status, 201, `${label} start failed: ${JSON.stringify(r.data)}`);
+        const done = await waitForRunEnd(baseUrl, r.data.run.id);
+        assert.equal(done.status, 'completed');
+        assert.deepEqual(done.nodeExecutions.map((n) => n.agentId), expectedOrder);
+        fs.rmSync(ws, { recursive: true, force: true });
+      }
+
+      // Session isolation: single agent holds architect + coordinator + developer + auditor across 2 rounds
+      const ws32Iso = makeTempDir('combazation-p32a-iso-');
+      const rIso = await apiJson(baseUrl, '/api/runs', {
+        method: 'POST',
+        body: JSON.stringify({
+          pipelineId: 'p32-roles-wf',
+          input: 'Session isolation check',
+          workspaceDir: ws32Iso,
+          maxRoundsOverride: 2,
+          roleAssignments: {
+            architect: 'p32-dsh-dual',
+            coordinator: 'p32-dsh-dual',
+            developer: 'p32-dsh-dual',
+            auditor: 'p32-dsh-dual',
+          },
+        }),
+      });
+      assert.equal(rIso.status, 201);
+      const doneIso = await waitForRunEnd(baseUrl, rIso.data.run.id);
+      assert.equal(doneIso.status, 'completed');
+      const sessTrace = fs.readFileSync(path.join(ws32Iso, 'session_trace.jsonl'), 'utf8').trim().split(/\r?\n/).map((l) => JSON.parse(l));
+      assert.deepEqual(sessTrace, [
+        { stepTag: 'ARCH', passedSid: null },
+        { stepTag: 'COORD', passedSid: null }, // Must NOT reuse ARCH session!
+        { stepTag: 'DEV', passedSid: null },   // Must NOT reuse COORD session!
+        { stepTag: 'AUDIT1', passedSid: null }, // Audit must NEVER reuse write session!
+        { stepTag: 'DEV', passedSid: 'sess-DEV' }, // Round 2 of SAME writable step reuses its own session
+        { stepTag: 'AUDIT1', passedSid: null }, // Audit Round 2 STILL fresh!
+      ]);
+      fs.rmSync(ws32Iso, { recursive: true, force: true });
+
+      // 32B: 4-Layer Precedence + Legacy/Fixed/Role Matrix + Fail-Fast on Stale IDs
+      const ws32Proj = makeTempDir('combazation-p32b-proj-');
+      const p32Proj = (
+        await apiJson(baseUrl, '/api/projects', {
+          method: 'POST',
+          body: JSON.stringify({
+            name: 'P32 测试项目',
+            path: ws32Proj,
+            defaultRoles: {
+              coordinator: 'p32-beta',
+              architect: 'p32-alpha',
+              developer: 'p32-gamma',
+              auditor: 'p32-delta',
+            },
+          }),
+        })
+      ).data.project;
+
+      // Global default backup & set to different members to prove Project beats Global, Template beats Project, Task beats Template, Step beats Task Role
+      const origSettings = (await apiJson(baseUrl, '/api/state')).data.settings;
+      await apiJson(baseUrl, '/api/settings', {
+        method: 'PUT',
+        body: JSON.stringify({
+          defaultRoles: {
+            coordinator: 'p32-alpha',
+            architect: 'p32-beta',
+            developer: 'p32-alpha',
+            auditor: 'p32-beta',
+            tester: 'p32-delta',
+          },
+        }),
+      });
+
+      try {
+        const wf4Layer = (
+          await apiJson(baseUrl, '/api/pipelines', {
+            method: 'POST',
+            body: JSON.stringify({
+              id: 'p32-4layer-wf',
+              name: 'P32 四层优先级与混合模式',
+              purpose: 'custom',
+              requiresDeliverableFiles: false,
+              defaultRoles: {
+                architect: 'p32-delta', // Template override -> should beat Project's p32-alpha!
+              },
+              steps: [
+                { id: 'n-global-only', name: '仅全局角色', bindingMode: 'role', roleSlot: 'tester', agentId: '', stepType: 'work', promptTemplate: 'TAG=N1 {{input}}' },
+                { id: 'n-proj', name: '项目角色', bindingMode: 'role', roleSlot: 'coordinator', agentId: '', stepType: 'work', promptTemplate: 'TAG=N2 {{input}}' },
+                { id: 'n-tpl', name: '模板角色', bindingMode: 'role', roleSlot: 'architect', agentId: '', stepType: 'work', promptTemplate: 'TAG=N3 {{input}}' },
+                { id: 'coordinator', name: '同名Fixed', bindingMode: 'fixed', agentId: 'p32-alpha', stepType: 'work', promptTemplate: 'TAG=N4 {{input}}' },
+                { id: 'architect', name: '同名Legacy', agentId: 'p32-alpha', stepType: 'work', promptTemplate: 'TAG=N5 {{input}}' },
+                { id: 'n-custom-leg', name: '非Role名Legacy', agentId: 'p32-alpha', stepType: 'work', promptTemplate: 'TAG=N6 {{input}}' },
+                { id: 'n-shared-1', name: '共享角色1', bindingMode: 'role', roleSlot: 'developer', agentId: '', stepType: 'work', promptTemplate: 'TAG=N7 {{input}}' },
+                { id: 'n-shared-2', name: '共享角色2', bindingMode: 'role', roleSlot: 'developer', agentId: '', stepType: 'work', promptTemplate: 'TAG=N8 {{input}}' },
+              ],
+            }),
+          })
+        ).data.pipeline;
+
+        // Preview API matches runtime resolution
+        const prevRes = await apiJson(baseUrl, '/api/pipelines/resolve-bindings', {
+          method: 'POST',
+          body: JSON.stringify({
+            pipelineId: wf4Layer.id,
+            projectId: p32Proj.id,
+            roleAssignments: {
+              coordinator: 'p32-gamma', // Must update n-proj (roleSlot='coordinator'), NOT 'coordinator' (fixed)!
+              architect: 'p32-gamma',   // Legacy id='architect' must honor roleAssignments.architect! Also n-tpl roleSlot='architect' honors it!
+              'n-custom-leg': 'p32-gamma', // Legacy step.id override must STILL work!
+              developer: 'p32-gamma',
+            },
+            stepOverrides: {
+              'n-shared-2': { agentId: 'p32-beta' }, // L1 step override beats L1 role!
+            },
+          }),
+        });
+        assert.equal(prevRes.status, 200);
+        const expectedBindings = [
+          ['n-global-only', 'p32-delta', 'global_default_role'],
+          ['n-proj', 'p32-gamma', 'task_role_override'],
+          ['n-tpl', 'p32-gamma', 'task_role_override'],
+          ['coordinator', 'p32-alpha', 'workflow_node_fixed'], // Fixed IGNORES roleAssignments.coordinator!
+          ['architect', 'p32-gamma', 'task_step_override_legacy'],
+          ['n-custom-leg', 'p32-gamma', 'task_step_override_legacy'],
+          ['n-shared-1', 'p32-gamma', 'task_role_override'],
+          ['n-shared-2', 'p32-beta', 'task_step_override'],
+        ];
+        assert.deepEqual(
+          prevRes.data.bindings.map((b) => [b.stepId, b.agentId, b.bindingSource]),
+          expectedBindings
+        );
+
+        // Also test project > template omitted & global fallback WITHOUT task role overrides:
+        const ws32Layers = makeTempDir('combazation-p32b-run-');
+        const rLayer = await apiJson(baseUrl, '/api/runs', {
+          method: 'POST',
+          body: JSON.stringify({
+            pipelineId: wf4Layer.id,
+            projectId: p32Proj.id,
+            input: '4-layer test',
+            workspaceDir: ws32Layers,
+            stepOverrides: {
+              coordinator: { agentId: 'p32-delta' }, // Explicit step override DOES override fixed!
+              'n-shared-2': { agentId: 'p32-beta' },
+            },
+          }),
+        });
+        assert.equal(rLayer.status, 201, JSON.stringify(rLayer.data));
+        const doneLayer = await waitForRunEnd(baseUrl, rLayer.data.run.id);
+        assert.equal(doneLayer.status, 'completed');
+        assert.deepEqual(
+          doneLayer.pipelineSnapshot.agentBindings.map((b) => [b.stepId, b.agentId, b.bindingSource]),
+          [
+            ['n-global-only', 'p32-delta', 'global_default_role'],
+            ['n-proj', 'p32-beta', 'project_default_role'],
+            ['n-tpl', 'p32-delta', 'workflow_template_role'],
+            ['coordinator', 'p32-delta', 'task_step_override'],
+            ['architect', 'p32-alpha', 'workflow_step_legacy'],
+            ['n-custom-leg', 'p32-alpha', 'workflow_step_legacy'],
+            ['n-shared-1', 'p32-gamma', 'project_default_role'],
+            ['n-shared-2', 'p32-beta', 'task_step_override'],
+          ]
+        );
+        assert.deepEqual(
+          doneLayer.nodeExecutions.map((n) => n.agentId),
+          ['p32-delta', 'p32-beta', 'p32-delta', 'p32-delta', 'p32-alpha', 'p32-alpha', 'p32-gamma', 'p32-beta']
+        );
+        fs.rmSync(ws32Layers, { recursive: true, force: true });
+
+        // Fail-fast on stale explicit deleted agent at project layer (must NOT fall through to global default!)
+        await apiJson(baseUrl, `/api/projects/${p32Proj.id}`, {
+          method: 'PUT',
+          body: JSON.stringify({ defaultRoles: { coordinator: 'deleted-stale-member' } }),
+        });
+        const staleProjRun = await apiJson(baseUrl, '/api/runs', {
+          method: 'POST',
+          body: JSON.stringify({ pipelineId: wf4Layer.id, projectId: p32Proj.id, input: 'Should fail fast' }),
+        });
+        assert.equal(staleProjRun.status, 400);
+        assert.ok(staleProjRun.data.error.includes('deleted-stale-member'));
+        assert.ok(staleProjRun.data.error.includes('项目默认角色'));
+
+        // Built-in legacy alias conflict priority: reviewer > auditor; single > targetAgentOverride > developer
+        const cRevRun = await apiJson(baseUrl, '/api/runs', {
+          method: 'POST',
+          body: JSON.stringify({
+            pipelineId: 'dev-audit-loop',
+            input: 'Single alias fail test',
+            roleAssignments: { developer: 'deleted-task-dev' },
+          }),
+        });
+        assert.equal(cRevRun.status, 400);
+        assert.ok(cRevRun.data.error.includes('deleted-task-dev'));
+      } finally {
+        await apiJson(baseUrl, '/api/settings', {
+          method: 'PUT',
+          body: JSON.stringify({ defaultRoles: origSettings.defaultRoles || {} }),
+        });
+        fs.rmSync(ws32Proj, { recursive: true, force: true });
+      }
+
+      // 32C: Strict Read-Only + Mock HTTP API, Takeover Write Check, Empty Prompt & Unspecified Model Freeze, PUT ReadOnly Preservation
+      const mockApiSrv = http.createServer((req, res) => {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            choices: [{ message: { content: '[VERDICT: REJECT]\nAPI_AUDIT_REJECTED' } }],
+          })
+        );
+      });
+      await new Promise((res) => mockApiSrv.listen(0, '127.0.0.1', res));
+      const mockApiPort = mockApiSrv.address().port;
+      try {
+        await apiJson(baseUrl, '/api/agents', {
+          method: 'POST',
+          body: JSON.stringify({
+            id: 'p32-api-audit',
+            name: '模拟只读 HTTP 审计',
+            role: '审计官',
+            adapter: 'api',
+            systemPrompt: '',
+            config: {
+              apiFormat: 'openai',
+              apiBaseUrl: `http://127.0.0.1:${mockApiPort}/v1`,
+              apiKey: 'sk-p32-secret-9999',
+              model: 'api-ro-v1',
+            },
+          }),
+        });
+
+        const strictWf = (
+          await apiJson(baseUrl, '/api/pipelines', {
+            method: 'POST',
+            body: JSON.stringify({
+              id: 'p32-strict-wf',
+              name: 'P32 强只读与冻结测试',
+              purpose: 'code_dev',
+              defaultMaxRounds: 1,
+              defaultAutoFinalFix: false,
+              requiresDeliverableFiles: false,
+              steps: [
+                { id: 'dev', name: '开发', agentId: 'p32-gamma', stepType: 'work', promptTemplate: 'TAG=S1 {{input}}' },
+                { id: 'qa', name: '强只读审计', agentId: 'p32-api-audit', strictReadOnly: true, stepType: 'audit', loopTargetStepId: 'dev', maxRounds: 1, promptTemplate: 'Audit {{prev_output}}' },
+              ],
+            }),
+          })
+        ).data.pipeline;
+        assert.equal(strictWf.id, 'p32-strict-wf');
+
+        // Reject unsandboxed generic CLI on strictReadOnly step
+        const badStrict = await apiJson(baseUrl, '/api/runs', {
+          method: 'POST',
+          body: JSON.stringify({
+            pipelineId: strictWf.id,
+            input: 'Reject generic on strictReadOnly',
+            roleAssignments: { qa: 'p32-delta' },
+          }),
+        });
+        assert.equal(badStrict.status, 400);
+        assert.ok(badStrict.data.error.includes('不支持强制只读保护'));
+
+        // Run with no_fs_access API agent -> review_failed -> takeover auditor_fix must reject non-writable API agent!
+        const ws32C = makeTempDir('combazation-p32c-');
+        const rApiAud = await apiJson(baseUrl, '/api/runs', {
+          method: 'POST',
+          body: JSON.stringify({ pipelineId: strictWf.id, input: 'API audit reject', workspaceDir: ws32C }),
+        });
+        const doneApiAud = await waitForRunEnd(baseUrl, rApiAud.data.run.id);
+        assert.equal(doneApiAud.status, 'review_failed');
+        const badTakeover = await apiJson(baseUrl, `/api/runs/${doneApiAud.id}/takeover`, {
+          method: 'POST',
+          body: JSON.stringify({ action: 'auditor_fix' }),
+        });
+        assert.equal(badTakeover.status, 400, 'API auditor without write capability must be blocked from auditor_fix');
+        assert.ok(badTakeover.data.error.includes('写入能力'));
+
+        // Freeze empty prompt + unspecified model across pause & resume
+        await apiJson(baseUrl, '/api/agents', {
+          method: 'POST',
+          body: JSON.stringify({
+            id: 'p32-empty-agent',
+            name: '空白默认成员',
+            role: '开发工程师',
+            adapter: 'cli',
+            systemPrompt: '',
+            config: {
+              cliPreset: 'generic',
+              cliCommand: process.execPath,
+              cliArgs: ['-e', `const fs=require('fs');const s=fs.readFileSync(0,'utf8');fs.appendFileSync('freeze_check.jsonl',JSON.stringify({model:process.env.AI_COMBAZATION_MODEL||'',hasSys:s.includes('[系统指令]')})+'\\n');console.log('FREEZE_STEP_OK');`],
+              cliInputMode: 'stdin',
+              cliModel: '',
+            },
+          }),
+        });
+        await apiJson(baseUrl, '/api/agents', {
+          method: 'POST',
+          body: JSON.stringify({
+            id: 'p32-slow-pause',
+            name: '慢速首节点',
+            role: '统筹师',
+            adapter: 'cli',
+            systemPrompt: '',
+            config: {
+              cliPreset: 'generic',
+              cliCommand: process.execPath,
+              cliArgs: ['-e', "require('fs').readFileSync(0,'utf8');require('fs').writeFileSync('paused_ready.txt','1');setTimeout(()=>console.log('READY'),750);"],
+              cliInputMode: 'stdin',
+              cliModel: '',
+            },
+          }),
+        });
+        const pauseFreezeWf = (
+          await apiJson(baseUrl, '/api/pipelines', {
+            method: 'POST',
+            body: JSON.stringify({
+              id: 'p32-pause-freeze',
+              name: 'P32 空模型与空提示词冻结',
+              purpose: 'custom',
+              steps: [
+                { id: 's1', name: '第一步', agentId: 'p32-slow-pause', stepType: 'work', promptTemplate: 'TAG=FIRST' },
+                { id: 's2', name: '第二步', agentId: 'p32-empty-agent', stepType: 'work', promptTemplate: 'SECOND_STEP {{input}}' },
+              ],
+            }),
+          })
+        ).data.pipeline;
+        const rFrz = await apiJson(baseUrl, '/api/runs', {
+          method: 'POST',
+          body: JSON.stringify({ pipelineId: pauseFreezeWf.id, input: 'Freeze empty test', workspaceDir: ws32C }),
+        });
+        const pauseDeadline = Date.now() + 10000;
+        while (!fs.existsSync(path.join(ws32C, 'paused_ready.txt'))) {
+          if (Date.now() > pauseDeadline) throw new Error('Timed out waiting for paused_ready.txt');
+          await new Promise((r) => setTimeout(r, 30));
+        }
+        await apiJson(baseUrl, `/api/runs/${rFrz.data.run.id}/pause`, { method: 'POST', body: '{}' });
+        await new Promise((r) => setTimeout(r, 850));
+        // Mutate live agent to add a systemPrompt & cliModel while paused
+        await apiJson(baseUrl, '/api/agents', {
+          method: 'POST',
+          body: JSON.stringify({
+            id: 'p32-empty-agent',
+            name: '空白默认成员',
+            role: '开发工程师',
+            adapter: 'cli',
+            systemPrompt: 'DRIFTED_PROMPT_SHOULD_NOT_APPLY',
+            config: {
+              cliPreset: 'generic',
+              cliCommand: process.execPath,
+              cliArgs: ['-e', `const fs=require('fs');const s=fs.readFileSync(0,'utf8');fs.appendFileSync('freeze_check.jsonl',JSON.stringify({model:process.env.AI_COMBAZATION_MODEL||'',hasSys:s.includes('[系统指令]')})+'\\n');console.log('FREEZE_STEP_OK');`],
+              cliInputMode: 'stdin',
+              cliModel: 'drifted-model-999',
+            },
+          }),
+        });
+        await apiJson(baseUrl, `/api/runs/${rFrz.data.run.id}/resume`, { method: 'POST', body: '{}' });
+        const doneFrz = await waitForRunEnd(baseUrl, rFrz.data.run.id);
+        assert.equal(doneFrz.status, 'completed');
+        const frzLog = JSON.parse(fs.readFileSync(path.join(ws32C, 'freeze_check.jsonl'), 'utf8').trim());
+        assert.deepEqual(frzLog, { model: '', hasSys: false }, 'Paused run must freeze empty prompt and unspecified model');
+
+        // steps-only PUT on readOnly workflow must NOT downgrade readOnly=true
+        const roKeep = (
+          await apiJson(baseUrl, '/api/pipelines', {
+            method: 'POST',
+            body: JSON.stringify({
+              id: 'p32-ro-keep',
+              name: 'P32 只读保持',
+              purpose: 'custom',
+              readOnly: true,
+              steps: [{ id: 'rev', name: '审查', agentId: 'p32-api-audit', stepType: 'work', promptTemplate: 'Review {{input}}' }],
+            }),
+          })
+        ).data.pipeline;
+        const putRoOnlySteps = await apiJson(baseUrl, `/api/pipelines/${roKeep.id}`, {
+          method: 'PUT',
+          body: JSON.stringify({
+            expectedRevision: roKeep.revision,
+            steps: [{ id: 'rev', name: '审查改名', agentId: 'p32-api-audit', stepType: 'work', promptTemplate: 'Review2 {{input}}' }],
+          }),
+        });
+        assert.equal(putRoOnlySteps.status, 200);
+        assert.equal(putRoOnlySteps.data.pipeline.readOnly, true);
+
+        // 32D: MCP caller decoupled from coordinator, summarize consistency & fail-fast, Markdown export binding table + secret redaction
+        const mcpRes32 = await fetch(`${baseUrl}/mcp?agent=external-ide-caller`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            jsonrpc: '2.0',
+            id: 3201,
+            method: 'tools/call',
+            params: {
+              name: 'combazation_run_pipeline',
+              arguments: {
+                pipeline_id: 'p32-roles-wf',
+                input: 'MCP caller decoupling test',
+                workspace_dir: ws32C,
+                max_rounds: 1,
+                role_assignments: { architect: 'p32-alpha', coordinator: 'p32-beta', developer: 'p32-gamma', auditor: 'p32-gamma' },
+                wait_for_completion: true,
+              },
+            },
+          }),
+        });
+        assert.equal(mcpRes32.status, 200);
+        const mcpJson32 = await mcpRes32.json();
+        const mcpRunObj = JSON.parse(mcpJson32.result.content[0].text);
+        const mcpRunRec = (await apiJson(baseUrl, `/api/runs/${mcpRunObj.runId}`)).data.run;
+        assert.equal(mcpRunRec.callerIdentity, 'external-ide-caller');
+        assert.equal(mcpRunRec.nodeExecutions[1].agentId, 'p32-beta', 'Workflow coordinator must follow roleAssignments, NOT external MCP caller');
+
+        // Summarize: bad explicit summarizer -> 400; omitted summarizer -> picks frozen coordinator (p32-beta), NOT arbitrary global agent
+        const badSum = await apiJson(baseUrl, `/api/runs/${mcpRunObj.runId}/summarize`, {
+          method: 'POST',
+          body: JSON.stringify({ summarizerAgentId: 'nonexistent-sum-99', waitForReply: true }),
+        });
+        assert.equal(badSum.status, 400);
+        const okSum = await apiJson(baseUrl, `/api/runs/${mcpRunObj.runId}/summarize`, {
+          method: 'POST',
+          body: JSON.stringify({ waitForReply: true }),
+        });
+        assert.equal(okSum.status, 200);
+        assert.equal(okSum.data.summarizerAgentId, 'p32-beta');
+
+        // Export Markdown binding table & secret redaction
+        const expTxt = await (await fetch(`${baseUrl}/api/runs/${doneApiAud.id}/export`)).text();
+        assert.ok(expTxt.includes('## 冻结成员与角色绑定'));
+        assert.ok(!expTxt.includes('sk-p32-secret-9999'));
+        fs.rmSync(ws32C, { recursive: true, force: true });
+      } finally {
+        mockApiSrv.close();
+      }
+
+      // 32E: v2 -> v3 Safe Migration, Custom Legacy Preservation, Idempotent Second Boot, Backup Rollback
+      const migDir = makeTempDir('combazation-p32-mig-');
+      const v2Config = {
+        version: 2,
+        agents: [
+          { id: 'gemini-hydrogen', name: 'Gemini 4 Neon', role: '架构师 / 统筹者 (Antigravity)', color: '#38bdf8', avatar: 'G4', adapter: 'mcp', systemPrompt: 'sys', config: {} },
+          { id: 'deepseek-fish', name: '大肥鱼 DeepSeek-V4.1-Flash', role: '开发工程师', color: '#f59e0b', avatar: 'DS', adapter: 'cli', systemPrompt: 'sys', config: { cliPreset: 'generic', cliCommand: process.execPath, cliArgs: ['-e', 'console.log("OK")'], cliInputMode: 'stdin' } },
+          { id: 'gpt-astra', name: 'GPT 6.3 Astra', role: '代码审计员', color: '#a855f7', avatar: 'CX', adapter: 'api', systemPrompt: 'sys', config: { apiFormat: 'openai', apiBaseUrl: 'http://127.0.0.1:9/v1', model: 'm1' } },
+        ],
+        pipelines: [
+          {
+            id: 'dev-audit-loop',
+            name: '开发 → 审计自动返工闭环',
+            description: 'desc',
+            schemaVersion: 2,
+            version: 1,
+            revision: 1,
+            isBuiltin: true,
+            purpose: 'code_dev',
+            steps: [
+              { id: 'implement', name: '开发', agentId: 'deepseek-fish', stepType: 'work', promptTemplate: '{{input}}' },
+              { id: 'audit', name: '审计', agentId: 'gpt-astra', stepType: 'audit', loopTargetStepId: 'implement', maxRounds: 3, promptTemplate: '## 本轮开发者的变更说明（来自大肥鱼 DeepSeek-V4.1-Flash）\n{{prev_output}}' },
+            ],
+          },
+          {
+            id: 'u-custom-v2',
+            name: '用户旧自定义流程',
+            description: 'custom',
+            schemaVersion: 2,
+            version: 2,
+            revision: 2,
+            isBuiltin: false,
+            purpose: 'custom',
+            steps: [
+              { id: 'step-a', name: 'Step A', agentId: 'deepseek-fish', stepType: 'work', promptTemplate: '{{input}}' },
+            ],
+          },
+        ],
+        projects: [],
+        settings: { clipboardWatcherEnabled: false, defaultWorkspaceDir: '', defaultTimeoutSec: 600 },
+      };
+      fs.writeFileSync(path.join(migDir, 'config.json'), JSON.stringify(v2Config, null, 2), 'utf8');
+
+      // First boot -> migrates to v3 with single backup; custom template keeps bindingMode undefined!
+      const migHub1 = spawn(process.execPath, [bundlePath, '--port', '0', '--data-dir', migDir, '--no-open'], { cwd: rootDir, windowsHide: true });
+      try {
+        const mu1 = await waitForUrl(migHub1);
+        const s1 = await (await fetch(`${mu1}/api/state`)).json();
+        const customPl1 = s1.pipelines.find((p) => p.id === 'u-custom-v2');
+        const builtinPl1 = s1.pipelines.find((p) => p.id === 'dev-audit-loop');
+        assert.equal(customPl1.steps[0].bindingMode, undefined, 'Custom v2 step must stay legacy (undefined bindingMode)');
+        assert.equal(builtinPl1.steps[0].bindingMode, 'role');
+        assert.equal(builtinPl1.steps[0].roleSlot, 'developer');
+        assert.ok(!builtinPl1.steps[1].promptTemplate.includes('来自大肥鱼 DeepSeek-V4.1-Flash'));
+        assert.equal(s1.settings.defaultRoles?.coordinator, 'gemini-hydrogen');
+        assert.equal(s1.settings.defaultRoles?.developer, 'deepseek-fish');
+        const baks1 = fs.readdirSync(migDir).filter((f) => f.startsWith('config.v2.bak-'));
+        assert.equal(baks1.length, 1, 'Migration must create exactly 1 v2 backup');
+      } finally {
+        migHub1.kill();
+        await new Promise((res) => migHub1.once('exit', () => res()));
+      }
+
+      const migratedCfg = JSON.parse(fs.readFileSync(path.join(migDir, 'config.json'), 'utf8'));
+      assert.equal(migratedCfg.version, 3);
+
+      // Second boot -> strictly idempotent (NO extra backup!)
+      const migHub2 = spawn(process.execPath, [bundlePath, '--port', '0', '--data-dir', migDir, '--no-open'], { cwd: rootDir, windowsHide: true });
+      try {
+        await waitForUrl(migHub2);
+        const baks2 = fs.readdirSync(migDir).filter((f) => f.startsWith('config.v2.bak-'));
+        assert.equal(baks2.length, 1, 'Second boot must NOT repeat migration or create another backup');
+        // Rollback verification: restoring backup restores exact original v2 config structure
+        const restoredRaw = fs.readFileSync(path.join(migDir, baks2[0]), 'utf8');
+        fs.writeFileSync(path.join(migDir, 'config.json'), restoredRaw, 'utf8');
+        const rollbackParsed = JSON.parse(fs.readFileSync(path.join(migDir, 'config.json'), 'utf8'));
+        assert.equal(rollbackParsed.version, 2);
+        assert.equal(rollbackParsed.pipelines.find((p) => p.id === 'u-custom-v2')?.steps[0]?.agentId, 'deepseek-fish');
+      } finally {
+        migHub2.kill();
+        await new Promise((res) => migHub2.once('exit', () => res()));
+        try {
+          fs.rmSync(mockDshDir, { recursive: true, force: true });
+          fs.rmSync(migDir, { recursive: true, force: true });
+        } catch {
+          // Ignore cleanup errors
+        }
+      }
+
+      console.log('[test] PASS Scenario 32: P2.1-A Free Roles, 4-Layer Precedence, Compatibility, Permissions, MCP/Summarize Decoupling & v3 Migration');
+    }
   } finally {
     hubProc.kill();
   }
@@ -4303,7 +4937,7 @@ process.stdin.on('end', () => {
     }
   }
 
-  console.log('\nALL 31 REGRESSION SCENARIOS + P2.0.4 GUARD/SCOPE + P2.0.3 LOOP-BACK + P2.0.2 RETRY + P2.0.1 EDGE/GATE + P1.6.2 STABILITY + V2 BINARY SMOKE TESTS PASSED!');
+  console.log('\nALL 32 REGRESSION SCENARIOS + P2.1-A ROLE DECOUPLING + P2.0.4 GUARD/SCOPE + P2.0.3 LOOP-BACK + P2.0.2 RETRY + P2.0.1 EDGE/GATE + P1.6.2 STABILITY + V2 BINARY SMOKE TESTS PASSED!');
 }
 
 runTests().catch((err) => {

@@ -45,12 +45,17 @@ import {
   ValidationError,
 } from './orchestrator';
 import {
+  computePipelineCapabilities,
   isBuiltinPipeline,
   isBuiltinPipelineId,
   normalizePipelineConfig,
   previewPromptTemplate,
   validatePipelineDefinition,
 } from './pipeline-engine';
+import {
+  previewPipelineStepBindings,
+  resolvePipelineStepBindings,
+} from './role-resolution';
 import type {
   AgentConfig,
   AppSettings,
@@ -419,7 +424,7 @@ export async function startServer(
         executablePath: command,
         isSea,
         mcpStdioCommand: command,
-        mcpStdioArgs: [...baseArgs, '--mcp-stdio', '--hub', baseUrl, '--agent', 'gemini-hydrogen'],
+        mcpStdioArgs: [...baseArgs, '--mcp-stdio', '--hub', baseUrl, '--agent', 'mcp-caller'],
         platform: process.platform,
       },
     };
@@ -1178,6 +1183,43 @@ export async function startServer(
         });
       }
 
+      if (method === 'POST' && pathname === '/api/pipelines/resolve-bindings') {
+        const body = await readJsonBody<{
+          pipelineId?: string;
+          pipeline?: PipelineConfig;
+          projectId?: string;
+          workspaceDir?: string;
+          collabMode?: CollabMode;
+          roleAssignments?: Record<string, string>;
+          stepOverrides?: Record<string, StepRunOverride>;
+          targetAgentOverride?: string;
+        }>(req);
+        const targetPipeline =
+          body.pipeline ||
+          (body.pipelineId ? hub.store.getPipeline(body.pipelineId) : undefined);
+        if (!targetPipeline) {
+          return sendJson(res, 404, { error: '未找到指定工作流模板' });
+        }
+        const settings = hub.store.getSettings();
+        const project = body.projectId?.trim()
+          ? hub.store.getProject(body.projectId.trim())
+          : body.workspaceDir?.trim()
+            ? hub.store.findProjectByPath(body.workspaceDir.trim())
+            : undefined;
+        const bindings = previewPipelineStepBindings({
+          pipeline: targetPipeline,
+          agents: hub.store.listAgents(),
+          project,
+          settings,
+          roleAssignments: body.roleAssignments,
+          stepOverrides: body.stepOverrides,
+          targetAgentOverride: body.targetAgentOverride,
+          collabMode: body.collabMode,
+          caps: computePipelineCapabilities(targetPipeline),
+        });
+        return sendJson(res, 200, { bindings });
+      }
+
       if (method === 'POST' && pathname === '/api/pipelines/preview-prompt') {
         const body = await readJsonBody<{
           promptTemplate?: string;
@@ -1203,6 +1245,7 @@ export async function startServer(
           id?: string;
           name?: string;
           description?: string;
+          preserveRoleBindings?: boolean;
         }>(req);
         const targetId =
           body.id?.trim() ||
@@ -1214,8 +1257,31 @@ export async function startServer(
           return sendJson(res, 409, { error: `工作流 ID「${targetId}」已存在` });
         }
         const now = new Date().toISOString();
+        const rawClone = structuredClone(source);
+        // When cloning a built-in role-mode template for P2.0 compatibility, materialize concrete agentIds as legacy steps
+        // unless caller explicitly asks to preserve role-inheriting bindings.
+        if (isBuiltinPipeline(source) && body.preserveRoleBindings !== true) {
+          const allAgents = hub.store.listAgents();
+          let resolvedMap = new Map<string, string>();
+          try {
+            const bindings = resolvePipelineStepBindings({
+              pipeline: source,
+              agents: allAgents,
+              settings: hub.store.getSettings(),
+              caps: computePipelineCapabilities(source),
+            });
+            resolvedMap = new Map(bindings.map((b) => [b.stepId, b.agentId]));
+          } catch {
+            // Fall back to each step's seed agentId if global default role was cleared
+          }
+          rawClone.steps = rawClone.steps.map((s) => ({
+            ...s,
+            bindingMode: undefined,
+            agentId: resolvedMap.get(s.id) || s.agentId || allAgents[0]?.id || '',
+          }));
+        }
         const cloned = normalizePipelineConfig({
-          ...structuredClone(source),
+          ...rawClone,
           id: targetId,
           name: body.name?.trim() || `${source.name}（自定义副本）`,
           description: body.description?.trim() ?? source.description,
@@ -1440,6 +1506,7 @@ export async function startServer(
           expectedPipelineVersion: body.expectedPipelineVersion,
           input: body.input,
           initiatorAgentId: body.initiatorAgentId || 'human',
+          callerIdentity: 'rest-api',
           projectId: body.projectId,
           attachProjectContext: body.attachProjectContext,
           workspaceDir: resolvedWorkspace,
@@ -1709,6 +1776,7 @@ export async function startServer(
           const body = await readJsonBody<{
             action?: 'approve' | 'extra_round' | 'auditor_fix';
             note?: string;
+            auditorAgentId?: string;
           }>(req);
           const resolvedAction =
             body.action === 'auditor_fix'
@@ -1719,6 +1787,7 @@ export async function startServer(
           const updated = takeoverRun(hub, runId, {
             action: resolvedAction,
             note: body.note,
+            auditorAgentId: body.auditorAgentId,
           });
           if (!updated) return sendJson(res, 404, { error: 'Run not found' });
           return sendJson(res, 200, { run: updated });

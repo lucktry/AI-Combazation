@@ -380,7 +380,12 @@ export async function detectAntigravity(hub?: Hub): Promise<DetectedClientInfo> 
   }
 
   const statusList = hub ? hub.getAgentStatuses() : [];
-  const hydrogenOnline = Boolean(statusList.find((s) => s.agentId === 'gemini-hydrogen')?.online);
+  const mcpAgents = hub
+    ? hub.store.listAgents().filter((a) => a.adapter === 'mcp')
+    : [];
+  const anyMcpOnline =
+    Boolean(statusList.find((s) => s.agentId === 'gemini-hydrogen')?.online) ||
+    mcpAgents.some((a) => statusList.find((s) => s.agentId === a.id)?.online);
 
   const authStatus: DetectedClientInfo['authStatus'] = installed ? 'authenticated' : 'unknown';
   const authMethod = installed
@@ -400,9 +405,9 @@ export async function detectAntigravity(hub?: Hub): Promise<DetectedClientInfo> 
     defaultModel: 'Gemini 4',
     availableChannels: ['mcp', 'clipboard_relay', 'folder_bridge'],
     recommendedChannel: 'mcp',
-    connected: hydrogenOnline || mcpConfigured,
-    detail: hydrogenOnline
-      ? 'MCP 实时在线 · Gemini 4 Neon 已接入'
+    connected: anyMcpOnline || mcpConfigured,
+    detail: anyMcpOnline
+      ? 'MCP 实时在线 · 客户端已接入'
       : mcpConfigured
         ? '已写入 mcp_config.json（等待 Antigravity 重载/调用 MCP）'
         : installed
@@ -514,18 +519,19 @@ export async function applyOneClickClientConfig(
     };
   }
 
-  // Antigravity MCP
-  const existing = hub.store.getAgent('gemini-hydrogen');
+  const existing =
+    hub.store.getAgent('gemini-hydrogen') ||
+    hub.store.listAgents().find((a) => a.adapter === 'mcp');
   const updated = hub.store.upsertAgent({
-    id: 'gemini-hydrogen',
+    id: existing?.id || 'gemini-hydrogen',
     name: existing?.name || 'Gemini 4 Neon',
-    role: existing?.role || '架构师 / 统筹者 (Antigravity)',
+    role: existing?.role || 'MCP 外部协同端 (Antigravity)',
     color: existing?.color || '#38bdf8',
     avatar: existing?.avatar || 'G4',
     adapter: 'mcp',
     systemPrompt:
       existing?.systemPrompt ||
-      '你是聪明的架构师和统筹者 Gemini 4 Neon，驻留在 Antigravity 中，负责拆解需求、协调其他 AI 成员完成开发并审查最终交付。',
+      '你是接入 Antigravity 的 AI 协同成员 Gemini 4 Neon，可根据工作流或团队指派独立担任统筹师、架构师或其他协同角色，并审查最终交付。',
     config: existing?.config ?? {},
   });
 
@@ -550,7 +556,7 @@ export async function applyOneClickClientConfig(
     currentObj.mcpServers = currentObj.mcpServers || {};
     currentObj.mcpServers['ai-combazation'] = {
       command,
-      args: [...baseArgs, '--mcp-stdio', '--hub', hubUrl, '--agent', 'gemini-hydrogen'],
+      args: [...baseArgs, '--mcp-stdio', '--hub', hubUrl, '--agent', updated.id],
     };
     fs.writeFileSync(mcpPath, JSON.stringify(currentObj, null, 2), 'utf8');
     return {
