@@ -133,10 +133,13 @@ Hub 默认将运行状态保存于 `%USERPROFILE%\.ai-combazation`（Linux 为 `
 
 ## 5. 核心开发与安全约束
 
-1. **凭据与隐私隔离（绝对红线）**
-   - API Key、Token、Cookie 等敏感凭据只能由后端（`store.ts` / `server.ts` / `adapters/api.ts`）读取和使用。
-   - 前端列表（`sanitizeAgentForClient`）、模型缓存、日志输出、`RunRecord.pipelineSnapshot`（仅保留脱敏 `credentialRef`）、Markdown 导出报告及代码仓库文档中**严禁泄露明文密钥**。
-   - 变更 API 成员的 `Base URL` 时，禁止自动把旧服务商已保存密钥发往新地址；对 DSH/Codex 仅读取状态与模型列表，不得抽取或展示外部客户端的原始登录凭证。
+1. **全平台 BYOK、本地凭据安全与发布隔离（公开发布强制前置红线，独立阶段验收）**
+   - API Key、Token、Cookie 等敏感凭据只能由后端（`store.ts` / `server.ts` / `adapters/api.ts`）读取和使用；前端列表（`sanitizeAgentForClient`）、模型缓存、日志、快照（仅 `credentialRef`）、导出、MCP 与诊断包**严禁泄露明文密钥**。
+   - **公开发布前独立安全阶段强制要求**（见 [P2_ROADMAP.md](file:///I:/Antigravity/Antigravity%20Project/AI%20Combazation/P2_ROADMAP.md) `阶段 Release-Gate`）：
+     - 全新安装零开发者账号/密钥/缓存/工作区/历史/默认付费回退，全平台遵守 BYOK；
+     - `config.json`（成员）与 `model-prefs.json`（服务商）最终仅存凭据引用，Windows 经系统凭据管理器/DPAPI 保护、Linux 对应安全存储；旧版明文迁移可校验、可回退并清点历史备份/临时副本；未实现真实加密存储前，界面与 `src/hub.ts` 必须如实标注存储方式；
+     - `src/adapters/cli.ts` 与 `testCommand` 按通道和用途传递最小化环境变量，禁止全量继承父进程环境；
+     - 发布必须走白名单洁净构建 + Git 历史/跟踪文件/`bundle.cjs`/最终安装包扫描 + 全新无凭据冷启动验收；变更 API `Base URL` 禁止把旧密钥发往新地址；对外部 CLI 不得抽取/代理原始登录凭据。
 2. **数据与历史兼容（V1 / P0 / P1 / P2.0）**
    - 保留 `backups/v1.0.0` 及既有 `dist/ai-combazation.exe`（若存在），不得丢失历史任务数据或破坏旧版 `config.json` 与 `runs/*.json` 解析（新增类型字段一律设计为向后兼容的可选字段）。
    - 删除任务默认走回收站软删除（`trash`），**严禁删除磁盘上的项目源代码与交付成果目录**。

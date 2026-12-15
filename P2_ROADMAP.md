@@ -138,6 +138,29 @@
 
 ---
 
+### 阶段 Release-Gate：全平台 BYOK、本地凭据安全与发布隔离（🚨 任何公开发布前必须通过的强制阶段）
+
+> 本阶段为**独立交付与独立验收门禁**：未经本阶段验收通过，严禁对外公开发布或分发任何安装包。在真实加密存储完成之前，前端界面与 [src/hub.ts](file:///I:/Antigravity/Antigravity%20Project/AI%20Combazation/src/hub.ts#L494) 须如实说明本地凭据的当前存储方式，不得误称为「已加密」。
+
+1. **全新安装零个人数据与全平台 BYOK**：
+   - 全新安装产物与初始状态严禁包含开发者个人账号、API Key、授权缓存、本地绝对路径/工作区、运行历史或默认付费模型回退。
+   - 任何 AI 厂商（Codex、DeepSeek、Gemini、Claude、OpenAI Compatible 等）均由最终使用者自行提供凭据或通过官方客户端自行授权。
+2. **本机凭据安全存储与无损迁移**：
+   - **Windows**：使用系统凭据管理器或 DPAPI 保护敏感凭据；**Linux**：采用或规划等价系统安全存储（如 Secret Service / Keyring 或受限加密凭据库）。
+   - `config.json`（AI 成员路径）与 `model-prefs.json`（已保存服务商路径）中仅持久化**凭据引用 ID**，彻底消除明文 `apiKey` 落盘。
+   - **旧版明文迁移安全**：迁移前须执行可校验、可回退的原子备份并完整清点历史备份文件与临时副本；迁移失败逐字节保留原件并报错阻断，不得丢失或静默破坏用户原有密钥。
+3. **子进程环境变量最小化与全链路防泄露**：
+   - 整改 [src/adapters/cli.ts](file:///I:/Antigravity/Antigravity%20Project/AI%20Combazation/src/adapters/cli.ts#L53) 及 `testCommand` 执行器：按通道和用途构造**最小化环境白名单**，禁止默认直接继承父进程 `process.env` 导致无关密钥暴露给其他 AI 成员或测试脚本。
+   - 严禁任何密钥进入终端/文件日志、运行快照、Markdown 导出、MCP 返回或诊断包；自动化与手动测试仅允许使用随机合成假密钥。
+4. **发布白名单构建、产物扫描与无凭据冷启动验收**：
+   - **禁止直接打包开发目录**；正式打包必须基于严格发布白名单复制洁净构建上下文。
+   - 每次构建与发布前强制执行自动化安全扫描，覆盖：Git 提交历史、全量跟踪文件、`dist/bundle.cjs` 与最终单文件安装包/扩展产物；命中任意疑似真实凭据或未解释规则即阻断发布并归档扫描结果。
+   - **全新环境冷启动验收**：在零既有配置/零凭据的独立纯净环境启动分发包，验证无报错启动、无预置凭据/历史且不触发任何默认付费回退。
+5. **Claude 三通道与 MCP 中性身份保持既有规划**：
+   - Claude Code Desktop MCP、Claude Code CLI 与 Claude API (BYOK) 仍严格按 [9f60020](file:///I:/Antigravity/Antigravity%20Project/AI%20Combazation/P2_ROADMAP.md#L86-L102) 确立的 **P2.1.1** 规划执行；既有模拟 MCP 4/4 验证不替代真实 Claude 客户端或真实模型端到端验收。
+
+---
+
 ## 3. P2 全阶段共同开发约束
 
 1. **轻量内嵌优先**：画布与组件继续坚持原生 JS/HTML/CSS 实现并内嵌于单文件 EXE，不引入 React/Vite/Webpack 等复杂重打包依赖（除非用户明确批准）。
