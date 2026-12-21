@@ -237,9 +237,11 @@ export function normalizePipelineConfig(
     defaultFinalReviewerId:
       raw.defaultFinalReviewerId?.trim() || existing?.defaultFinalReviewerId || undefined,
     defaultTimeoutSec:
-      typeof raw.defaultTimeoutSec === 'number' && Number.isFinite(raw.defaultTimeoutSec)
-        ? Math.trunc(raw.defaultTimeoutSec)
-        : existing?.defaultTimeoutSec || undefined,
+      (raw as { defaultTimeoutSec?: number | null }).defaultTimeoutSec === null
+        ? undefined
+        : typeof raw.defaultTimeoutSec === 'number' && Number.isFinite(raw.defaultTimeoutSec)
+          ? Math.trunc(raw.defaultTimeoutSec)
+          : existing?.defaultTimeoutSec || undefined,
     defaultTestCommand:
       raw.defaultTestCommand?.trim() || existing?.defaultTestCommand || undefined,
     defaultRoles: sanitizeRoleMap(raw.defaultRoles ?? existing?.defaultRoles),
@@ -468,14 +470,14 @@ export function validateRawPipelineInput(raw: unknown): string[] {
       errors.push('审计官自动收尾轮次（defaultMaxFinalFixRounds）必须为 0–5 的整数');
     }
   }
-  if (p.defaultTimeoutSec !== undefined) {
+  if (p.defaultTimeoutSec !== undefined && p.defaultTimeoutSec !== null) {
     if (
       typeof p.defaultTimeoutSec !== 'number' ||
       !Number.isInteger(p.defaultTimeoutSec) ||
       p.defaultTimeoutSec < 10 ||
       p.defaultTimeoutSec > 3600
     ) {
-      errors.push('工作流默认超时时间（defaultTimeoutSec）必须为 10–3600 的整数');
+      errors.push('工作流默认超时时间（defaultTimeoutSec）必须为 10–3600 的整数，或 null（继承全局）');
     }
   }
 

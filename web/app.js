@@ -7686,7 +7686,8 @@
             defaultMaxRounds: existing.defaultMaxRounds || 3,
             defaultAutoFinalFix: Boolean(existing.defaultAutoFinalFix),
             defaultMaxFinalFixRounds: existing.defaultMaxFinalFixRounds ?? 2,
-            defaultTimeoutSec: existing.defaultTimeoutSec || 900,
+            defaultTimeoutSec:
+              typeof existing.defaultTimeoutSec === 'number' ? existing.defaultTimeoutSec : '',
             defaultTestCommand: existing.defaultTestCommand || '',
             defaultRoles: { ...(existing.defaultRoles || {}) },
             steps: (existing.steps || []).map((s) => ({ ...s })),
@@ -7705,7 +7706,7 @@
             defaultMaxRounds: 3,
             defaultAutoFinalFix: true,
             defaultMaxFinalFixRounds: 2,
-            defaultTimeoutSec: 900,
+            defaultTimeoutSec: '',
             defaultTestCommand: '',
             defaultRoles: {},
             steps: [
@@ -7958,8 +7959,15 @@
               <input id="wfMaxRoundsInput" type="number" class="input input-sm" min="1" max="10" ${isReadOnly || isSingle ? 'disabled' : ''} value="${ed.defaultMaxRounds}" oninput="window.appUI.setPipelineEditorField('defaultMaxRounds', Number(this.value) || 3)" />
             </div>
             <div class="field-group">
-              <label class="field-label">默认单步超时（秒，10–3600）</label>
-              <input type="number" class="input input-sm" min="10" max="3600" value="${ed.defaultTimeoutSec}" oninput="window.appUI.setPipelineEditorField('defaultTimeoutSec', Number(this.value) || 900)" />
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
+                <label class="field-label" style="margin-bottom:0;">默认单步超时（秒，留空继承全局）</label>
+                ${
+                  ed.defaultTimeoutSec !== '' && ed.defaultTimeoutSec !== null && ed.defaultTimeoutSec !== undefined
+                    ? `<button type="button" class="btn btn-secondary btn-xs" style="padding:1px 6px;font-size:11px;" onclick="window.appUI.setPipelineEditorField('defaultTimeoutSec', '', true)">恢复继承</button>`
+                    : ''
+                }
+              </div>
+              <input id="wfDefaultTimeoutInput" type="number" class="input input-sm" min="10" max="3600" placeholder="留空继承全局（当前 ${state.settings?.defaultTimeoutSec || 900} 秒）" value="${ed.defaultTimeoutSec === '' || ed.defaultTimeoutSec === null || ed.defaultTimeoutSec === undefined ? '' : ed.defaultTimeoutSec}" oninput="window.appUI.setPipelineEditorField('defaultTimeoutSec', this.value === '' ? '' : Number(this.value))" />
             </div>
             <div class="field-group" style="grid-column:1 / -1;">
               <label class="field-label">默认自动化测试命令（可选${isReadOnly || isRoundtable ? ' · 当前用途已禁用' : ''}）</label>
@@ -8168,6 +8176,13 @@
         showToast(msg, 'error');
       };
 
+      const rawTimeout =
+        ed.defaultTimeoutSec === null || ed.defaultTimeoutSec === undefined
+          ? ''
+          : String(ed.defaultTimeoutSec).trim();
+      const payloadTimeout =
+        rawTimeout === '' ? (ed.isEdit ? null : undefined) : Number(rawTimeout);
+
       const payload = {
         id: ed.id,
         name: (ed.name || '').trim(),
@@ -8180,7 +8195,7 @@
         defaultMaxFinalFixRounds: ed.defaultAutoFinalFix
           ? Math.min(5, Math.max(1, Number(ed.defaultMaxFinalFixRounds) || 2))
           : 0,
-        defaultTimeoutSec: Number(ed.defaultTimeoutSec) || 900,
+        defaultTimeoutSec: payloadTimeout,
         defaultTestCommand: (ed.defaultTestCommand || '').trim() || undefined,
         defaultRoles: ed.defaultRoles && Object.keys(ed.defaultRoles).length > 0 ? ed.defaultRoles : undefined,
         expectedRevision: ed.isEdit ? ed.expectedRevision : undefined,
