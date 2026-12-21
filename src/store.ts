@@ -706,10 +706,10 @@ export class Store {
     });
   }
 
-  upsertPipeline(pipeline: PipelineConfig): PipelineConfig {
+  upsertPipeline(pipeline: PipelineConfig, options?: { replace?: boolean }): PipelineConfig {
     const idx = this.config.pipelines.findIndex((p) => p.id === pipeline.id);
     const existing = idx >= 0 ? this.config.pipelines[idx] : undefined;
-    const copy = normalizePipelineConfig(pipeline, existing);
+    const copy = normalizePipelineConfig(pipeline, options?.replace ? undefined : existing);
     if (idx >= 0) {
       this.config.pipelines[idx] = copy;
     } else {

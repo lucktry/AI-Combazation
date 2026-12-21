@@ -1809,7 +1809,7 @@ export async function startServer(
             revision: (existing.revision ?? 1) + 1,
           };
 
-          const updated = hub.store.upsertPipeline(candidate);
+          const updated = hub.store.upsertPipeline(candidate, { replace: true });
           broadcastUi('state:snapshot', buildStateSnapshot(req.headers.host));
           return sendJson(res, 200, { pipeline: updated, warnings: check.warnings, layoutOnly });
         }
