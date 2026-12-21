@@ -2356,6 +2356,60 @@ async function executePipeline(
           });
           return structuredClone(run);
         }
+        if (
+          step.stepType !== 'audit' &&
+          step.onFailure === 'continue' &&
+          !abortController.signal.aborted
+        ) {
+          if (forceReadOnly && preStepReadOnlySnap && run.workspaceDir) {
+            const postFailSnap = await captureWorkspaceSnapshot(run.workspaceDir);
+            const roDiff = await diffWorkspaceSnapshots(preStepReadOnlySnap, postFailSnap, false);
+            if (roDiff.changedFiles.length > 0) {
+              throw new Error(
+                `只读步骤「${step.name}」执行失败且检测到项目文件被修改（${roDiff.changedFiles.join(', ')}），禁止忽略权限异常`
+              );
+            }
+          }
+          const contNote = `步骤「${step.name}」执行失败（onFailure=continue），已记录失败轨迹并继续后续步骤（缺失输出记为空）：${errMessage}`;
+          hub.appendRunLog(run.id, {
+            stepId: step.id,
+            round: run.round,
+            agentId: 'hub',
+            stream: 'stderr',
+            text: `[失败继续] ${contNote}`,
+          });
+          appendMessage(hub, run, {
+            runId: run.id,
+            stepId: step.id,
+            round: run.round,
+            fromAgentId: 'hub',
+            toAgentId: effectiveAgent.id,
+            role: 'system',
+            content: `[失败继续] ${contNote}`,
+            metadata: {
+              kind: 'step_failure_continued',
+              error: errMessage,
+              executionId: nodeExec.executionId,
+            },
+          });
+          stepOutputs[step.id] = '';
+          prevOutput = '';
+          prevSenderId = effectiveAgent.id;
+          recordStepContinuationOutput(run, {
+            stepId: step.id,
+            round: run.round,
+            role: 'assistant',
+            content: '',
+            sourceRunId: run.id,
+            recordedAt: new Date().toISOString(),
+          });
+          syncAndSaveRun(hub, run);
+          currentEntryTransition = 'linear';
+          currentActualPrevStepId = step.id;
+          currentStepRetryCount = 0;
+          stepIdx += 1;
+          continue;
+        }
         throw dispatchErr;
       } finally {
         hub.markAgentIdle(effectiveAgent.id, run.id);
