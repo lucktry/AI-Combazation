@@ -5647,7 +5647,11 @@ process.stdin.on('end',()=>{
         const afterRace = (await apiJson(baseUrl, '/api/pipelines/p34-mix')).data.pipeline;
         const mixWinner = mixG.status === 200 ? mixG.data.pipeline : mixS.data.pipeline;
         assert.equal(afterRace.revision, cur34.revision + 1);
-        assert.equal(afterRace.version, cur34.version + 1);
+        assert.equal(
+          afterRace.version,
+          mixG.status === 200 ? cur34.version : cur34.version + 1,
+          'Layout-only graph win preserves version; semantic steps win bumps version'
+        );
         assert.equal(afterRace.steps[0].promptTemplate, mixG.status === 200 ? cur34.steps[0].promptTemplate : sWin[0].promptTemplate);
         assert.deepEqual(afterRace.graph.nodes.find((n) => n.id === 'dev').position, mixG.status === 200 ? { x: 255, y: 75 } : cur34.graph.nodes.find((n) => n.id === 'dev').position);
         assert.deepEqual(afterRace.steps, mixWinner.steps, 'In-memory steps must match race winner');
@@ -5847,7 +5851,7 @@ process.stdin.on('end',()=>{
         assert.equal(rxPutR.data.pipeline.steps[1].rejectPattern, '^QA_NO ');
 
         // 34F-2: Global defaultTimeoutSec inheritance, fixed override, null restore & no-op
-        const prevGlobalTimeout = (await apiJson(baseUrl, '/api/settings')).data.settings.defaultTimeoutSec;
+        const prevGlobalTimeout = (await apiJson(baseUrl, '/api/state')).data.settings.defaultTimeoutSec;
         try {
           await apiJson(baseUrl, '/api/settings', { method: 'PUT', body: JSON.stringify({ defaultTimeoutSec: 123 }) });
           const tInherit = (await apiJson(baseUrl, '/api/pipelines', { method: 'POST', body: JSON.stringify({ id: 'p34f-t-inh', name: 'TInh', purpose: 'custom', defaultAutoFinalFix: false, steps: [{ id: 's1', name: 'S1', stepType: 'work', agentId: 'p34-dev', bindingMode: 'fixed', promptTemplate: '{{input}}' }] }) })).data.pipeline;
