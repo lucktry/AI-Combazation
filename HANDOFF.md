@@ -15,8 +15,8 @@
    git status; git log --oneline -n 5
    ```
 3. **当前所处卡点说明**：
-   - **P2.1-A 已正式通过 Codex 独立验收（`4bb00f7`）；全平台凭据安全与发布隔离前置阶段已独立入库（`684faea`）；P2.1-B1 双向工作流图编译器已完成 5 小时加固交付，B1 专项预检 8/8、74/74 自动独立测试、1/1 圆桌 UI、4/4 Claude MCP 模拟、旧编辑器浏览器实测、104+37 语料库与 Scenarios 0–34 全量回归全部通过**（`feat/v2-p2-1`，最新提交 `13edb89`，V2 EXE 大小 `95,051,776` 字节，SHA-256 `DE40B498B307310A6040A6042AE07558585D5AE04C513954F6EACE544AF76C91`）。
-   - **暂勿直接开工 P2.1-B2、C 或 Claude 适配，暂不创建稳定标签或公开发布**，等待用户通知 Codex 对 `13edb89` 复验通过后再按 **P2.1-B2（设计稿见 [P2.1-B2-HUMAN-GATE-DESIGN.md](file:///I:/Antigravity/Antigravity%20Project/AI%20Combazation/docs/P2.1-B2-HUMAN-GATE-DESIGN.md)）→ P2.1-C → P2.1-D → P2.1.1 → Release-Gate** 推进。
+   - **P2.1-A 已正式通过 Codex 独立验收（`4bb00f7`）；全平台凭据安全与发布隔离前置阶段已独立入库（`684faea`）；P2.1-B1 第二轮复核修复已完成（正则空白保留、编辑器超时继承与 `null` 恢复、`upsertPipeline` `replace: true`、非审计 `onFailure=continue`、确定性重放、真跨重启 Scenario 34D/34F、B2 设计稿修订），Codex 17 份自动脚本 98/98、`ui-inherit` 3/3、圆桌 UI 1/1、语料库 104+37 与 Scenarios 0–34 全通过**（`feat/v2-p2-1`，最新提交 `85a0a98`，V2 EXE 大小 `95,055,360` 字节，SHA-256 `84F212047FA47592F1FE39D073B98855794A1E03DA93A98AAF88DE5B4613BD49`）。
+   - **暂勿直接开工 P2.1-B2、C 或 Claude 适配，暂不创建稳定标签或公开发布**，等待 Codex 通过 `AI-Combazation-协作.md` 复验通过后再按 **P2.1-B2（设计稿见 [P2.1-B2-HUMAN-GATE-DESIGN.md](file:///I:/Antigravity/Antigravity%20Project/AI%20Combazation/docs/P2.1-B2-HUMAN-GATE-DESIGN.md)）→ P2.1-C → P2.1-D → P2.1.1 → Release-Gate** 推进。
 
 ---
 
@@ -121,7 +121,7 @@ node "I:\mklink\Codex Download\Chat with Codex\AI-Combazation-P161-recovery.mjs"
 ## 5. 下一阶段衔接任务清单（等待 P2.1-B1 复验后按 B2 → C → D 推进）
 
 当 Codex 确认 P2.1-B1（`13edb89`）复验全部通过且用户指示继续 **P2.1-B2** 时（详见 [P2_ROADMAP.md](file:///I:/Antigravity/Antigravity%20Project/AI%20Combazation/P2_ROADMAP.md) 与 [P2.1-B2-HUMAN-GATE-DESIGN.md](file:///I:/Antigravity/Antigravity%20Project/AI%20Combazation/docs/P2.1-B2-HUMAN-GATE-DESIGN.md)）：
-1. **P2.1-B1 检查点（已完成，待复验）**：`bc609de` → `411967b` → `4fd026a` → `de07285` → `30d2c0a` → `13edb89`；恢复时先核对 `git status`、`git log -n 8 --oneline` 与 `dist/ai-combazation-v2.exe` SHA-256（`DE40B498...`）。
+1. **P2.1-B1 检查点（第二轮复核修复已完成，提交复验中）**：`930c6c2` → `1337461` → `f2b0c91` → `a33346c` → `6bd0759` → `85a0a98`；恢复时先核对 `git status`、`git log -n 8 --oneline` 与 `dist/ai-combazation-v2.exe` SHA-256（`84F21204...`）。
 2. **P2.1-B2（人工确认 `human_gate` 与恢复机制）**：实现 `waiting_input` 挂起、`gateId` 单次决策幂等与 `stepId` 输出分离；保证审计接管终审后沿通过出口推进而不跳过 `human_gate`/`notify`；等待释放锁后重新核验文件哈希与审计依据；实施统一总轮次预算（`1..10`）。
 3. **P2.1-C & P2.1-D（三栏可视化画布与完整交付）**：在 `web/` 实现三栏式原生 HTML/SVG 节点拖拽与端口连线编辑器（同步检查 [scripts/embed-assets.mjs](file:///I:/Antigravity/Antigravity%20Project/AI%20Combazation/scripts/embed-assets.mjs) 打包），完成离线单文件 EXE 全量回归与浏览器交互验收。
 4. 后续按路线图推进 **P2.1.1（统一厂商适配机制、MCP 去 Antigravity/Gemini 4 身份绑定与 Claude Code Desktop MCP / CLI / API 三种独立接入）→ P2.2 → P2.3 → P2.4 → Release-Gate（全平台 BYOK、凭据安全存储、子进程最小化环境与发布隔离扫描，任何公开发布前必过门禁）**，详见 [P2_ROADMAP.md](file:///I:/Antigravity/Antigravity%20Project/AI%20Combazation/P2_ROADMAP.md)。

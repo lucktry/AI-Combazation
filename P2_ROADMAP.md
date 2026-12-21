@@ -1,6 +1,6 @@
 # AI Combazation P2 演进路线图与设计规范（P2_ROADMAP）
 
-> 说明：P2 总体方案与分段节奏已根据 Codex 独立审查（`AI-Combazation-P21-review-fea9f96.md`）修订：P2.0.4 稳定基线保留于 `feat/v2-p2-0` (`fea9f96`)；P2.1 拆分为 **P2.1-A → P2.1-B1 → P2.1-B2 → P2.1-C → P2.1-D**，后续接 **P2.1.1 → P2.2 → P2.3 → P2.4 → Release-Gate**。**当前 P2.1-A 已通过验收（`4bb00f7`），P2.1-B1 图编译器及 5 小时稳定性加固已全部完成（`13edb89`）并暂停，等待 Codex 独立复验后方可启动 P2.1-B2。**
+> 说明：P2 总体方案与分段节奏已根据 Codex 独立审查（`AI-Combazation-P21-review-fea9f96.md`）修订：P2.0.4 稳定基线保留于 `feat/v2-p2-0` (`fea9f96`)；P2.1 拆分为 **P2.1-A → P2.1-B1 → P2.1-B2 → P2.1-C → P2.1-D**，后续接 **P2.1.1 → P2.2 → P2.3 → P2.4 → Release-Gate**。**当前 P2.1-A 已通过验收（`4bb00f7`），P2.1-B1 图编译器及第二轮复核修复已全部完成（`85a0a98`），正通过本地协作板等待 Codex 独立复验后方可启动 P2.1-B2。**
 
 ---
 
@@ -43,7 +43,7 @@
 
 #### P2.1-B1 与 P2.1-B2：图编译器与人工确认机制
 
-- **P2.1-B1（工作流双向图编译器 — ✅ 已完成加固 `13edb89`，待 Codex 独立复验）**：
+- **P2.1-B1（工作流双向图编译器 — ✅ 已完成第二轮复核修复 `85a0a98`，提交 Codex 复验中）**：
   - **单一平铺节点结构**（[src/types.ts](file:///I:/Antigravity/Antigravity%20Project/AI%20Combazation/src/types.ts)）：`WorkflowGraph`（`schemaVersion: 1`、`viewport?`、`nodes[]`、`edges[]`）；可执行节点采用与 `PipelineStep` 对齐的平铺字段（`work`/`audit`/`notify` 含 `agentId`、`bindingMode` 区分 `undefined`/`fixed`/`role`、`roleSlot`、`promptTemplate`、`modelOverride`、`reasoningEffortOverride`、`systemPromptOverride`、`timeoutSec`、`testCommand`、`readOnly`、`strictReadOnly`、`onFailure`、`approvePattern`、`rejectPattern`、`auditFormatRetryLimit`、`maxRounds`）。
   - **合法端口与拓扑规则**（[src/workflow-graph.ts](file:///I:/Antigravity/Antigravity%20Project/AI%20Combazation/src/workflow-graph.ts)）：唯一 `start`（无入边、1 条 `out` 出边）、唯一 `end`（无出边、正向入度 1）、`work`/`notify`（仅 `out` 出口）、`audit`（仅 `approve` 必选 + 至多 1 条 `reject` 退回连线）；目标端口固定为 `'in'`；拒绝重名/保留 ID 冲突（Executable 禁止 `start`/`end`/`__start__`/`__end__`/`init`/`hub`/`human`/`system`/`auditor-fix`/`final-audit`）、悬空边、非法分支（`fan-out > 1`）、非法汇入（`fan-in > 1`）、不可达节点、正向死循环、向下游退回以及超过 1 组退回回路；`human_gate` 在编译、校验及 `startPipelineRun` 运行前一律返回 HTTP 400 明确拒绝，绝不静默跳过。
   - **原始枚举/类型前置校验**（`validateRawWorkflowGraphInput` + `validateRawPipelineInput`）：在规范化之前严格拦截非法 `bindingMode`（如 `'fixd'`、`''`、非字符串；省略 `undefined` 保持 `legacy`）、非法 `onFailure`（仅 `'fail' | 'review_failed' | 'continue'`）、非法 `purpose`（仅 `'code_dev' | 'roundtable' | 'code_review' | 'single_ai' | 'custom'`）、越界整数与无效正则。
