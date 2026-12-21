@@ -22,7 +22,7 @@ Gemini、Claude、Codex、DeepSeek 及本地模型均为平台中可自由替换
 - **四维独立配置模型**：**AI 成员**、**模型**、**角色**、**连接通道** 相互解耦；角色定义协作职责，工作流定义节点与流转关系，实际执行严格遵循用户指定的成员与模型，同时保留各通道真实的只读/写权限能力限制。
 - **角色不与厂商/客户端永久绑定**：架构师、统筹师、开发工程师、审计官、测试工程师等职责均不得写死绑定某特定厂商、模型或客户端。Gemini 可作为初始化默认统筹师，但用户必须能够自由更换为其他具备相应能力的 AI 成员；**架构师**与**统筹师**支持独立分配，也允许同一 AI 兼任多角色或同一角色配置多个 AI。
 - **角色与配置解析优先级**：**`本次任务指定 → 工作流节点指定 → 项目默认 → 全局默认`**。
-- **初始化默认值与运行时解耦（P2.1-A 已实施，待 Codex 复验）**：
+- **初始化默认值与运行时解耦（P2.1-A 已通过 Codex 独立验收 `4bb00f7`）**：
   - `src/store.ts`：`createDefaultRoleAssignments(agents)` 仅对实际存在的成员写入 canonical 角色（`coordinator` / `architect` / `developer` / `auditor` / `tester`）；`gemini-hydrogen` 身份描述已中性化；内置模板步骤使用 `bindingMode: 'role'` + `roleSlot` 继承角色，禁止对用户自定义旧模板擅自改写 `bindingMode`；v2→v3 幂等迁移前自动写入 `config.v2.bak-<ts>.json` 备份。
   - `src/detector.ts` / `src/index.ts` / `src/mcp/protocol.ts`：外部 MCP 调用者与工作流统筹师彻底分离，未传 `callerAgentId` 时默认使用 `'mcp-caller'`，工作台/MCP 发起任务按四级优先级解析工作流节点角色。
   - `src/orchestrator.ts` / `src/diagnostics.ts` / `src/role-resolution.ts`：`takeoverRun` 与 `summarizeRunCollaboration` 优先按显式指定、当前任务冻结绑定、项目/全局配置及真实写入能力解析，移除 `'gpt-astra'` / `'deepseek-fish'` 硬编码回退；准备阶段失败通过 `lastFailure` 精确归因到目标节点及对应成员，杜绝误报上游成员。
@@ -76,7 +76,7 @@ AI Combazation/
 │   ├── types.ts                 # 全量共享类型定义（Agent、Pipeline、Capabilities、Snapshot、NodeExecution、RunRecord、lastFailure）
 │   ├── errors.ts                # 领域错误定义（ValidationError）
 │   ├── role-resolution.ts       # P2.1-A 四级角色与成员解析器（task→workflow→project→global、只读/写入门禁、接管与总结成员解析）
-│   ├── workflow-graph.ts        # P2.1-B1 双向工作流图编译器（WorkflowGraph<->PipelineStep[] 无损往返、端口/拓扑/预算校验、语义等价与纯布局判定）
+│   ├── workflow-graph.ts        # P2.1-B1 双向工作流图编译器（WorkflowGraph<->PipelineStep[] 无损往返、端口/拓扑/枚举/预算校验、元数据保留、单源预算同步、敏感字段脱敏 diff）
 │   ├── store.ts                 # 本地 JSON 持久化存储（config.json、v2→v3 备份迁移、projects、runs/*.json、回收站软删除与兼容迁移）
 │   ├── orchestrator.ts          # 协作编排核心引擎（startPipelineRun、executePipeline、门禁校验、审计官接管收尾、retryRun、pause/resume/control）
 │   ├── pipeline-engine.ts       # P2.0 工作流引擎（目的推导、能力计算、静态校验、按节点冻结快照、双花括号模板渲染）
@@ -116,8 +116,11 @@ AI Combazation/
 ├── bridge/                      # 浏览器桥接脚本与 Chrome 扩展清单
 ├── scripts/                     # 资源内嵌、esbuild 打包与 Node SEA 可执行文件生成脚本
 ├── tests/
-│   ├── integration.test.mjs     # 全量端到端集成回归测试（Scenarios 0–33 + Bonus + V2 EXE 冒烟与单实例唤醒）
+│   ├── integration.test.mjs     # 全量端到端集成回归测试（Scenarios 0–34 + Bonus + V2 EXE 冒烟与单实例唤醒）
+│   ├── workflow-graph-corpus.test.mjs # P2.1-B1 图编译器语料库回归（--seed / --replay / --minimize，104 合法 + 37 异常模板 + 5/20/50/100 节点性能基准）
 │   └── e2e-real-cli.test.mjs    # 本机真实 CLI 端到端验证脚本（需本机真实授权环境）
+├── docs/
+│   └── P2.1-B2-HUMAN-GATE-DESIGN.md # P2.1-B2 人工确认状态机、锁释放重校验与验收用例设计（仅设计文档，未实施代码）
 └── dist/                        # 构建输出（Git 忽略：dist/ai-combazation-v2.exe 等）
 ```
 

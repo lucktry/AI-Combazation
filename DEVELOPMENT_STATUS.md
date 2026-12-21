@@ -1,6 +1,6 @@
 # AI Combazation 开发状态报告（DEVELOPMENT_STATUS）
 
-> 更新时间：2026-12-16 | 当前分支：`feat/v2-p2-1` | 最新功能代码提交：`91d4074` | 所属基线：P2.0.4 (`fea9f96`) → P2.1-A (`4bb00f7`, ✅ 已验收) → Release-Gate 文档 (`684faea`) → P2.1-B1 (`91d4074`, 待 Codex 验收)
+> 更新时间：2026-12-22 | 当前分支：`feat/v2-p2-1` | 最新功能/测试提交：`13edb89` | 所属基线：P2.0.4 (`fea9f96`) → P2.1-A (`4bb00f7`, ✅ 已验收) → Release-Gate 文档 (`684faea`) → P2.1-B1 (`91d4074` → `bc609de` → `411967b` → `4fd026a` → `de07285` → `30d2c0a` → `13edb89`, 待 Codex 独立复验)
 
 ---
 
@@ -11,11 +11,11 @@
 | **当前分支** | `feat/v2-p2-1`（基于已验收基线 `fea9f96` 创建，原 `feat/v2-p2-0` 完整保留；已推送至 `origin/feat/v2-p2-1`） |
 | **P2.1-A 功能提交** | `9f90a8f` → `4bb00f7`（✅ 已通过 Codex 独立验收） |
 | **Release-Gate 安全规划提交** | `684faea5ece2c76402d7715026a1feed4fc68094` (`docs(security): add pre-release BYOK credential security and release isolation gate`) |
-| **P2.1-B1 图编译器提交 SHA-1** | `91d40743a17842f58410a017e649ce11a95a6bab` (`feat(p2.1-b1): add deterministic bidirectional workflow graph compiler and concurrency guards`) |
+| **P2.1-B1 图编译器与 5h 加固提交** | `91d4074`（基础编译器）→ `bc609de`（元数据保留与单源预算同步）→ `411967b`（原始枚举/类型校验与双输入一致性）→ `4fd026a`（104+37 语料库与基准）→ `de07285`（Scenario 34）→ `30d2c0a`（B2 设计稿）→ `13edb89`（Scenario 28 `purpose` 规范化） |
 | **稳定前提基线** | `29db5ac` / `fea9f96`（P2.0.4）、`4bb00f7`（P2.1-A） |
 | **前期里程碑标签** | `v1.0.0` (`1f1db90`)、`v2.0-p1.6.2` (`2839c11`)（P2.0.2–P2.1 暂未创建稳定标签或公开发布，待 Release-Gate 与全阶段验收） |
 | **V2 单文件产物** | `dist/ai-combazation-v2.exe` |
-| **产物大小 / SHA-256** | `95,029,248` 字节（90.63 MB） / `58B433F9DCBDD42F619888C34E9CBE50010F9629D4F1FDC1C26FE31F4683694F` |
+| **产物大小 / SHA-256** | `95,051,776` 字节（90.65 MB） / `DE40B498B307310A6040A6042AE07558585D5AE04C513954F6EACE544AF76C91` |
 | **本机 Hub 运行状态** | 未改动默认 `18765` Hub 与宿主 `--mcp-stdio` 进程；全部测试与浏览器验收均在独立 `--port` / `--data-dir` 隔离运行 |
 
 ---
@@ -36,7 +36,7 @@
 | **P2.0.3 审计退回游标与轮次配额修复** | `fd1e342` (✅ 已完成) | 在 `RunContinuationState` 持久化运行态游标（`currentRound`、`currentStepId`、`entryTransition`、`actualPrevStepId`、`stepRetryCount`），统一恢复审计退回后的实际前驱 `{{prev_output}}`、`{{last_audit}}` 与真实轮次上限，区分单步重试与返工轮次 |
 | **P2.0.4 执行状态与恢复上下文隔离** | `29db5ac` / `fea9f96` (✅ Codex 已验收放行) | 节点进入原子化持久化（`commitStepEntry` + `stepPhase`）、`executionScopeId` / `runOrigin` 隔离上下文与游标一致性校验 |
 | **P2.1-A 角色自由分配与厂商解耦** | `4bb00f7` (✅ **Codex 正式验收通过**) | 独立统筹师/架构师自由分配、互换与兼任；四级解析（`单步覆盖→任务→模板→项目→全局`）；内置圆桌主角色键优先与失效阻断；克隆失效 fail-fast 400；严格只读与传统模拟审计区分；冻结空提示词/未指定模型/未指定推理强度/真实能力；准备阶段失败精确归因（`lastFailure`）与换人弹窗修复；原子写删校验 v2→v3 备份防覆盖 |
-| **P2.1-B1 双向工作流图编译器** | `91d4074` (**✅ 已完成，待 Codex 独立验收**) | 平铺 `WorkflowGraph` 结构与双向确定性编译/反编译（[src/workflow-graph.ts](file:///I:/Antigravity/Antigravity%20Project/AI%20Combazation/src/workflow-graph.ts)）；端口/保留 ID/悬空/分支/汇入/死循环/多回路/`1..10` 预算校验；`human_gate` 显式阻断禁跳过；`graph`+`steps` 语义一致性校验；`expectedRevision` 409 并发乐观锁与纯布局版本号策略；新增 **Scenario 33（33A–33E）** |
+| **P2.1-B1 双向工作流图编译器（含 5h 加固）** | `91d4074` → `13edb89` (**✅ 专项预检 8/8 + 74/74 + 1/1 UI + 4/4 MCP + Scenarios 0–34 全通过，待 Codex 独立复验**) | 平铺 `WorkflowGraph` 与确定性编译/反编译（[src/workflow-graph.ts](file:///I:/Antigravity/Antigravity%20Project/AI%20Combazation/src/workflow-graph.ts)）；旧编辑器 `steps` 保存保留 `viewport`/自定义 `start`/`end`/连线 ID 与自定义标签；纯预算 `PUT` 单源同步与冲突 400；规范化前原始枚举/类型严格校验（`bindingMode`/`onFailure`/`purpose`）；双输入冲突统一（`compile-graph` 400、`validate` 200 `valid:false`、`POST`/`PUT` 400，敏感/长文本 diff 脱敏）；104 合法 + 37 异常种子语料库（[workflow-graph-corpus.test.mjs](file:///I:/Antigravity/Antigravity%20Project/AI%20Combazation/tests/workflow-graph-corpus.test.mjs)）；**Scenario 33–34**；P2.1-B2 设计稿（[P2.1-B2-HUMAN-GATE-DESIGN.md](file:///I:/Antigravity/Antigravity%20Project/AI%20Combazation/docs/P2.1-B2-HUMAN-GATE-DESIGN.md)） |
 
 ---
 
@@ -109,15 +109,20 @@
 
 ---
 
-## 8. 最新实测验证结果（对应 `91d4074` 与当前 V2 EXE `58B433F9...`）
+## 8. 最新实测验证结果（对应 `13edb89` 与当前 V2 EXE `DE40B498...`）
 
 | 验证项 | 命令 / 对象 | 结果 | 详情 |
 |---|---|---|---|
 | **TypeScript 类型检查** | `npx.cmd tsc --noEmit` | ✅ **0 错误** | 覆盖全部 `src/**/*.ts` |
-| **JS 语法检查** | `node --check web/app.js; node --check tests/integration.test.mjs` | ✅ **通过** | 无语法异常 |
+| **JS 语法检查** | `node --check web/app.js; tests/integration.test.mjs; tests/workflow-graph-corpus.test.mjs` | ✅ **通过** | 全部 exit 0 |
+| **Codex B1 专项预检** | `AI-Combazation-P21B1-preflight.mjs` | ✅ **8/8 通过 (`Mismatches: 0/8`)** | 覆盖旧保存元数据保留、纯预算单源同步、非法 `bindingMode`/`onFailure` 拒绝、双输入冲突与脱敏 |
 | **Codex 全部独立脚本（13 份）** | `P21A-migration` (2/2) + `P21A-migration-commit` (3/3) + `P21A-roles` (12/12) + `P21A-freeze` (4/4) + `P21-identity` (2/2) + `role-check` (4/4) + `P203-guard` (4/4) + `P203-lineage` (3/3) + `P202-loop` (12/12) + `P201-chain` (3/3) + `P20-edge` (11/11) + `P16-rounds` (8/8) + `P161-recovery` (6/6) | ✅ **74/74 全通过** | 零修改任何 Codex 脚本与断言 |
-| **Codex 浏览器圆桌实测** | `AI-Combazation-P21A-ui.mjs`（`http://127.0.0.1:63350/#/home`） | ✅ **1/1 通过 (`Mismatches: 0/1`, 0 控制台报错)** | 工作台三下拉默认显示 `qa-arch / qa-aud / qa-coord` 并实际按序完成 `run_e047e64750cf` |
-| **项目集成回归测试** | `node tests/integration.test.mjs` | ✅ **Scenarios 0–33 + Bonus + EXE 冒烟与单实例全通过** | 新增 **Scenario 33（33A–33E）** 完整验证 4 个内置模板往返、Legacy/Fixed/Role 混合实际执行等价性、13 类负向结构与落盘 `human_gate` 运行阻断、`graph+steps` 冲突 400、`expectedRevision` 409 并发竞态与纯布局版本号、以及 `1/2` 轮次预算与 `continue_stage` 不增额 |
+| **Codex Claude MCP 模拟验证** | `AI-Combazation-P21A-claude-mcp.mjs` | ✅ **4/4 通过 (`Mismatches: 0/4`)** | 仍如实记录 `reported client Gemini 4`（归入 P2.1.1 清理） |
+| **Codex 浏览器圆桌实测** | `AI-Combazation-P21A-ui.mjs`（`http://127.0.0.1:56298/#/home`） | ✅ **1/1 通过 (`Mismatches: 0/1`, 0 控制台报错)** | 工作台三下拉默认显示 `qa-arch / qa-aud / qa-coord`，按序完成 `run_f7b8ed6251ef` |
+| **旧版工作流编辑器浏览器实测** | 隔离 `18799` Hub (`ui-b1-graph`) | ✅ **通过（API + 落盘 `config.json` 双重校验，0 控制台/网络报错）** | 修改步骤 1 提示词与 `默认最大轮次` `2→3` 后保存重载，`ver=2/rev=2`，`viewport`、`entry_ui`/`finish_ui`、坐标、`entry-wire`/`QA_ENTRY`、`CUSTOM_UI_REJ` 完整保留，审计节点/退回边 `maxRounds` 同步为 `3` |
+| **图编译器语料库与性能基准** | `node tests/workflow-graph-corpus.test.mjs --seed 20261222` | ✅ **104/104 合法 + 37/37 异常 + 最小化 `8→1` 通过** | `--replay gen-042` 1/1 通过；基准：5n `0.14ms/0.05ms/1708B`、20n `0.14ms/0.09ms/5522B`、50n `0.26ms/0.17ms/13215B`、100n `0.42ms/0.27ms/26068B` |
+| **项目集成回归测试** | `node tests/integration.test.mjs` | ✅ **Scenarios 0–34 + Bonus + EXE 冒烟与单实例全通过** | 新增 **Scenario 34（34A–34E）**；修复 Scenario 28 遗留非规范 `onFailure: 'loop'` 与 `purpose: 'general'` |
+| **密钥扫描** | 跟踪文件 + `dist/bundle.cjs` | ✅ **0 真实泄露** | 仅命中 `tests/integration.test.mjs` 中 4 个合成测试假密钥 |
 
 ---
 
@@ -125,6 +130,9 @@
 
 - **尚未独立实测的范围**：
   - 真实 Linux 宿主机编译打包与运行、真实付费远程大模型及真实 Claude Desktop / Claude Code CLI 客户端尚未实测。
+- **如实披露的未实现安全项（归入 Release-Gate，公开发布前必须完成）**：
+  - `src/hub.ts:494` 文案仍称本地“加密”存储，但 `config.json` 与 `model-prefs.json` 目前仍以明文保存 API Key；`src/adapters/cli.ts:53` 默认继承父进程 `process.env`。以上两项均已纳入 **Release-Gate**（`684faea`）作为公开发布前强制门禁。
+  - `src/hub.ts:348` 对 MCP 成员仍默认上报 `Gemini 4`（归入 **P2.1.1** 中性化）。
 - **暂缓与待启动模块**：
-  - **P2.1-B2（人工确认 `human_gate` 与恢复）**、**P2.1-C（三栏可视化画布）**、**P2.1-D（完整端到端交付）**、**P2.1.1（统一厂商适配、Claude 三接入与 MCP 中性身份）** 以及 **Release-Gate（全平台 BYOK、系统凭据安全存储、最小化子进程环境与发布隔离扫描，任何公开发布前强制门禁）** 均已完整规划但尚未实施编码。
-  - **当前严格暂停在 P2.1-B1 (`91d4074`) 等待 Codex 独立验收**，暂不启动 B2/C/Claude 适配，亦不创建稳定标签或公开发布。
+  - **P2.1-B2（人工确认 `human_gate` 与恢复 — 仅完成设计文档，未写运行代码）**、**P2.1-C（三栏可视化画布）**、**P2.1-D（完整端到端交付）**、**P2.1.1（统一厂商适配、Claude 三接入与 MCP 中性身份）** 以及 **Release-Gate** 均暂未实施编码。
+  - **当前严格暂停在 P2.1-B1 (`13edb89`) 等待 Codex 独立复验**，暂不启动 B2/C/Claude 适配，亦不创建稳定标签或公开发布。
