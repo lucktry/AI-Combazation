@@ -31,6 +31,16 @@ const KNOWN_NODE_KINDS = new Set<WorkflowGraphNodeKind>([
   'end',
 ]);
 const KNOWN_SOURCE_PORTS = new Set<WorkflowGraphSourcePort>(['out', 'approve', 'reject']);
+const DEFAULT_REJECT_LABEL_RE = /^REJECT\s*\/\s*最多\s*\d+\s*轮$/;
+const SENSITIVE_OR_LONG_DIFF_FIELDS = new Set([
+  'promptTemplate',
+  'systemPromptOverride',
+  'testCommand',
+]);
+
+function edgeMatchKey(source: string, sourcePort: string, target: string, targetPort: string): string {
+  return `${source}::${sourcePort}::${target}::${targetPort}`;
+}
 
 export interface GraphCompileResult {
   valid: boolean;
@@ -606,31 +616,48 @@ export function decompileStepsToWorkflowGraph(
     return { valid: false, errors, warnings, steps: [] };
   }
 
-  const existingPos = new Map<string, { x: number; y: number }>();
-  if (pipeline.graph?.nodes) {
+  const existingNodeById = new Map<string, WorkflowGraphNode>();
+  let existingStart: WorkflowGraphNode | undefined;
+  let existingEnd: WorkflowGraphNode | undefined;
+  if (Array.isArray(pipeline.graph?.nodes)) {
     for (const n of pipeline.graph.nodes) {
-      if (
-        clean(n?.id) &&
-        Number.isFinite(n?.position?.x) &&
-        Number.isFinite(n?.position?.y)
-      ) {
-        existingPos.set(clean(n.id), { x: n.position.x, y: n.position.y });
-      }
+      const nid = clean(n?.id);
+      if (!nid) continue;
+      existingNodeById.set(nid, n);
+      if (n.kind === 'start' && !existingStart) existingStart = n;
+      if (n.kind === 'end' && !existingEnd) existingEnd = n;
     }
   }
 
-  const startPos = existingPos.get('__start__') || existingPos.get('start') || { x: 80, y: 180 };
-  const endPos =
-    existingPos.get('__end__') ||
-    existingPos.get('end') || { x: 80 + (rawSteps.length + 1) * 260, y: 180 };
+  const pickValidPos = (node: WorkflowGraphNode | undefined, fallback: { x: number; y: number }) =>
+    node && Number.isFinite(node.position?.x) && Number.isFinite(node.position?.y)
+      ? { x: node.position.x, y: node.position.y }
+      : fallback;
+
+  const startNodeId =
+    existingStart?.id && !stepIndexById.has(existingStart.id) && existingStart.id !== existingEnd?.id
+      ? existingStart.id
+      : '__start__';
+  const endNodeId =
+    existingEnd?.id && !stepIndexById.has(existingEnd.id) && existingEnd.id !== startNodeId
+      ? existingEnd.id
+      : '__end__';
+
+  const startPos = pickValidPos(existingStart, { x: 80, y: 180 });
+  const endPos = pickValidPos(existingEnd, { x: 80 + (rawSteps.length + 1) * 260, y: 180 });
 
   const nodes: WorkflowGraphNode[] = [
-    { id: '__start__', kind: 'start', name: '开始', position: startPos },
+    {
+      id: startNodeId,
+      kind: 'start',
+      name: optClean(existingStart?.name) || '开始',
+      position: startPos,
+    },
   ];
 
   rawSteps.forEach((step, idx) => {
     const sid = clean(step.id);
-    const pos = existingPos.get(sid) || { x: 80 + (idx + 1) * 260, y: 180 };
+    const pos = pickValidPos(existingNodeById.get(sid), { x: 80 + (idx + 1) * 260, y: 180 });
     const node: WorkflowGraphNode = {
       id: sid,
       kind: step.stepType as WorkflowGraphNodeKind,
@@ -668,43 +695,93 @@ export function decompileStepsToWorkflowGraph(
     nodes.push(node);
   });
 
-  nodes.push({ id: '__end__', kind: 'end', name: '完成交付', position: endPos });
+  nodes.push({
+    id: endNodeId,
+    kind: 'end',
+    name: optClean(existingEnd?.name) || '完成交付',
+    position: endPos,
+  });
+
+  // Match existing edges strictly by (source, sourcePort, target, targetPort) — NEVER by array index.
+  const existingEdgeByKey = new Map<string, WorkflowGraphEdge>();
+  const reservedEdgeIds = new Set<string>();
+  if (Array.isArray(pipeline.graph?.edges)) {
+    for (const e of pipeline.graph.edges) {
+      const eid = clean(e?.id);
+      if (eid) reservedEdgeIds.add(eid);
+      const key = edgeMatchKey(clean(e?.source), clean(e?.sourcePort), clean(e?.target), clean(e?.targetPort));
+      if (!existingEdgeByKey.has(key)) {
+        existingEdgeByKey.set(key, e);
+      }
+    }
+  }
+  const usedEdgeIds = new Set<string>();
+  let edgeCounter = 1;
+  const allocEdgeId = (preferred?: string): string => {
+    const p = clean(preferred);
+    if (p && !usedEdgeIds.has(p)) {
+      usedEdgeIds.add(p);
+      return p;
+    }
+    while (usedEdgeIds.has(`edge_${edgeCounter}`) || reservedEdgeIds.has(`edge_${edgeCounter}`)) {
+      edgeCounter++;
+    }
+    const id = `edge_${edgeCounter++}`;
+    usedEdgeIds.add(id);
+    return id;
+  };
+  const buildEdge = (
+    source: string,
+    sourcePort: WorkflowGraphSourcePort,
+    target: string,
+    opts?: { defaultLabel?: string; maxRounds?: number }
+  ): WorkflowGraphEdge => {
+    const prev = existingEdgeByKey.get(edgeMatchKey(source, sourcePort, target, 'in'));
+    const edge: WorkflowGraphEdge = {
+      id: allocEdgeId(prev?.id),
+      source,
+      sourcePort,
+      target,
+      targetPort: 'in',
+    };
+    if (typeof opts?.maxRounds === 'number') {
+      edge.maxRounds = opts.maxRounds;
+      const prevLabel = optClean(prev?.label);
+      if (prevLabel && !DEFAULT_REJECT_LABEL_RE.test(prevLabel)) {
+        edge.label = prevLabel;
+      } else if (opts.defaultLabel) {
+        edge.label = opts.defaultLabel;
+      }
+    } else {
+      const prevLabel = optClean(prev?.label);
+      if (prevLabel) edge.label = prevLabel;
+      else if (opts?.defaultLabel) edge.label = opts.defaultLabel;
+    }
+    return edge;
+  };
 
   const edges: WorkflowGraphEdge[] = [];
-  let edgeCounter = 1;
   const firstStepId = clean(rawSteps[0].id);
-  edges.push({
-    id: `edge_${edgeCounter++}`,
-    source: '__start__',
-    sourcePort: 'out',
-    target: firstStepId,
-    targetPort: 'in',
-  });
+  edges.push(buildEdge(startNodeId, 'out', firstStepId));
 
   rawSteps.forEach((step, idx) => {
     const sid = clean(step.id);
-    const nextId = idx + 1 < rawSteps.length ? clean(rawSteps[idx + 1].id) : '__end__';
+    const nextId = idx + 1 < rawSteps.length ? clean(rawSteps[idx + 1].id) : endNodeId;
     const isAudit = step.stepType === 'audit';
-    edges.push({
-      id: `edge_${edgeCounter++}`,
-      source: sid,
-      sourcePort: isAudit ? 'approve' : 'out',
-      target: nextId,
-      targetPort: 'in',
-      ...(isAudit ? { label: 'APPROVE' } : {}),
-    });
+    edges.push(
+      buildEdge(sid, isAudit ? 'approve' : 'out', nextId, {
+        defaultLabel: isAudit ? 'APPROVE' : undefined,
+      })
+    );
 
     if (isAudit && clean(step.loopTargetStepId)) {
       const budget = loopBudgets.get(sid)!;
-      edges.push({
-        id: `edge_${edgeCounter++}`,
-        source: sid,
-        sourcePort: 'reject',
-        target: clean(step.loopTargetStepId),
-        targetPort: 'in',
-        maxRounds: budget,
-        label: `REJECT / 最多 ${budget} 轮`,
-      });
+      edges.push(
+        buildEdge(sid, 'reject', clean(step.loopTargetStepId), {
+          maxRounds: budget,
+          defaultLabel: `REJECT / 最多 ${budget} 轮`,
+        })
+      );
     }
   });
 
@@ -733,6 +810,48 @@ export function decompileStepsToWorkflowGraph(
     graph: check.graph,
     steps: check.steps,
   };
+}
+
+export function syncWorkflowGraphFromSteps(
+  steps: PipelineStep[],
+  existingGraph: WorkflowGraph,
+  defaultMaxRounds?: number
+): GraphDecompileResult {
+  return decompileStepsToWorkflowGraph({
+    steps,
+    defaultMaxRounds,
+    graph: existingGraph,
+  });
+}
+
+export function syncWorkflowGraphBudget(
+  existingGraph: WorkflowGraph,
+  newMaxRounds: number
+): { valid: boolean; errors: string[]; graph?: WorkflowGraph } {
+  if (typeof newMaxRounds !== 'number' || !Number.isInteger(newMaxRounds) || newMaxRounds < 1 || newMaxRounds > 10) {
+    return {
+      valid: false,
+      errors: [`工作流默认最大轮次必须为 1–10 的整数（收到：${String(newMaxRounds)}）`],
+    };
+  }
+  const cloned = structuredClone(existingGraph);
+  const rejectSourceIds = new Set<string>();
+  for (const edge of cloned.edges) {
+    if (edge.sourcePort === 'reject') {
+      edge.maxRounds = newMaxRounds;
+      const prevLabel = optClean(edge.label);
+      if (!prevLabel || DEFAULT_REJECT_LABEL_RE.test(prevLabel)) {
+        edge.label = `REJECT / 最多 ${newMaxRounds} 轮`;
+      }
+      rejectSourceIds.add(clean(edge.source));
+    }
+  }
+  for (const node of cloned.nodes) {
+    if (rejectSourceIds.has(clean(node.id))) {
+      node.maxRounds = newMaxRounds;
+    }
+  }
+  return { valid: true, errors: [], graph: cloned };
 }
 
 function canonicalStepView(
@@ -783,9 +902,16 @@ export function arePipelineStepsSemanticallyEqual(
     const b = canonicalStepView(providedSteps[i], options?.defaultMaxRounds);
     for (const key of Object.keys(a)) {
       if (a[key] !== b[key]) {
-        diffs.push(
-          `第 ${i + 1} 步（${String(a.id || b.id)}）字段「${key}」冲突：graph="${String(a[key])}" vs steps="${String(b[key])}"`
-        );
+        const sid = String(a.id || b.id);
+        if (SENSITIVE_OR_LONG_DIFF_FIELDS.has(key)) {
+          diffs.push(
+            `第 ${i + 1} 步（${sid}）字段「${key}」内容冲突（graph 长度 ${String(a[key] ?? '').length} vs steps 长度 ${String(b[key] ?? '').length}）`
+          );
+        } else {
+          diffs.push(
+            `第 ${i + 1} 步（${sid}）字段「${key}」冲突：graph="${String(a[key])}" vs steps="${String(b[key])}"`
+          );
+        }
       }
     }
   }

@@ -252,7 +252,8 @@ export function normalizePipelineConfig(
     updatedAt: raw.updatedAt || now,
   };
 
-  // Synchronize defaultMaxRounds and audit loop step maxRounds if only one side was updated
+  // Synchronize defaultMaxRounds and audit loop step maxRounds ONLY when one side was omitted or updated unambiguously.
+  // Never silently overwrite an explicit contradiction sent in the same request.
   const loopStep = normalized.steps.find(
     (s) => s.stepType === 'audit' && typeof s.loopTargetStepId === 'string' && s.loopTargetStepId.trim()
   );
@@ -261,20 +262,26 @@ export function normalizePipelineConfig(
     const rawStepMax = raw.steps?.find((s) => s.id === loopStep.id)?.maxRounds;
     const prevDefault = existing?.defaultMaxRounds;
     const prevStepMax = existing?.steps?.find((s) => s.id === loopStep.id)?.maxRounds;
-    if (
+    const explicitConflict =
       typeof rawDefault === 'number' &&
-      rawDefault !== prevDefault &&
-      (rawStepMax === undefined || rawStepMax === prevStepMax)
-    ) {
-      loopStep.maxRounds = Math.trunc(rawDefault);
-    } else if (
       typeof rawStepMax === 'number' &&
-      rawStepMax !== prevStepMax &&
-      (rawDefault === undefined || rawDefault === prevDefault)
-    ) {
-      normalized.defaultMaxRounds = Math.trunc(rawStepMax);
-    } else if (loopStep.maxRounds === undefined && normalized.defaultMaxRounds !== undefined) {
-      loopStep.maxRounds = normalized.defaultMaxRounds;
+      rawDefault !== rawStepMax;
+    if (!explicitConflict) {
+      if (
+        typeof rawDefault === 'number' &&
+        rawDefault !== prevDefault &&
+        rawStepMax === undefined
+      ) {
+        loopStep.maxRounds = Math.trunc(rawDefault);
+      } else if (
+        typeof rawStepMax === 'number' &&
+        rawStepMax !== prevStepMax &&
+        rawDefault === undefined
+      ) {
+        normalized.defaultMaxRounds = Math.trunc(rawStepMax);
+      } else if (loopStep.maxRounds === undefined && normalized.defaultMaxRounds !== undefined) {
+        loopStep.maxRounds = normalized.defaultMaxRounds;
+      }
     }
   }
 

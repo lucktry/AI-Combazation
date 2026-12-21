@@ -57,6 +57,8 @@ import {
   compileWorkflowGraphToSteps,
   decompileStepsToWorkflowGraph,
   isLayoutOnlyPipelineUpdate,
+  syncWorkflowGraphBudget,
+  syncWorkflowGraphFromSteps,
 } from './workflow-graph';
 import {
   previewPipelineStepBindings,
@@ -1575,7 +1577,11 @@ export async function startServer(
               error: '内置受保护模板不允许直接修改或覆盖，请先“复制为自定义工作流”后再编辑。',
             });
           }
-          if (body.graph !== undefined && typeof body.expectedRevision !== 'number') {
+          const hasExplicitGraph = body.graph !== undefined;
+          const hasExplicitSteps = body.steps !== undefined;
+          const hasExplicitDefaultMax = body.defaultMaxRounds !== undefined;
+
+          if (hasExplicitGraph && typeof body.expectedRevision !== 'number') {
             return sendJson(res, 400, {
               error: '通过工作流图（graph）更新时必须提供 expectedRevision 进行并发控制。',
             });
@@ -1592,8 +1598,9 @@ export async function startServer(
           let nextSteps = body.steps;
           let nextGraph = body.graph;
           let nextDefaultMaxRounds = body.defaultMaxRounds;
-          if (body.graph !== undefined) {
-            const compiled = compileWorkflowGraphToSteps(body.graph, {
+
+          if (hasExplicitGraph) {
+            const compiled = compileWorkflowGraphToSteps(body.graph as WorkflowGraph, {
               defaultMaxRounds: body.defaultMaxRounds,
             });
             if (!compiled.valid) {
@@ -1621,8 +1628,63 @@ export async function startServer(
               nextSteps = compiled.steps;
             }
             nextGraph = compiled.graph;
-            if (nextDefaultMaxRounds === undefined && compiled.rejectBudget !== undefined) {
+            if (!hasExplicitDefaultMax && compiled.rejectBudget !== undefined) {
               nextDefaultMaxRounds = compiled.rejectBudget;
+            }
+          } else if (hasExplicitDefaultMax && !hasExplicitSteps) {
+            // Budget-only PUT: derive & synchronize template defaultMaxRounds, loop step maxRounds, and stored graph reject edge/node
+            const newBudget = body.defaultMaxRounds as number;
+            if (
+              typeof newBudget !== 'number' ||
+              !Number.isInteger(newBudget) ||
+              newBudget < 1 ||
+              newBudget > 10
+            ) {
+              return sendJson(res, 400, {
+                error: '工作流默认最大轮次必须为 1–10 的整数',
+                errors: ['工作流默认最大轮次必须为 1–10 的整数'],
+                warnings: [],
+              });
+            }
+            nextDefaultMaxRounds = newBudget;
+            nextSteps = existing.steps.map((s) =>
+              s.stepType === 'audit' && s.loopTargetStepId?.trim()
+                ? { ...s, maxRounds: newBudget }
+                : { ...s }
+            );
+            if (existing.graph) {
+              const gSync = syncWorkflowGraphBudget(existing.graph, newBudget);
+              if (!gSync.valid || !gSync.graph) {
+                return sendJson(res, 400, {
+                  error: gSync.errors[0] || '无法同步工作流图轮次预算',
+                  errors: gSync.errors,
+                  warnings: [],
+                });
+              }
+              nextGraph = gSync.graph;
+            }
+          } else if (hasExplicitSteps && !hasExplicitDefaultMax && Array.isArray(body.steps)) {
+            // Steps-only PUT without explicit defaultMaxRounds: derive defaultMaxRounds from updated loop step when changed
+            const incomingLoop = body.steps.find(
+              (s) => s.stepType === 'audit' && typeof s.loopTargetStepId === 'string' && s.loopTargetStepId.trim()
+            );
+            if (incomingLoop && typeof incomingLoop.maxRounds === 'number') {
+              nextDefaultMaxRounds = incomingLoop.maxRounds;
+            }
+          }
+
+          // Check explicit contradiction between body.defaultMaxRounds and body.steps loop step maxRounds
+          if (hasExplicitDefaultMax && Array.isArray(body.steps) && !hasExplicitGraph) {
+            const incomingLoop = body.steps.find(
+              (s) => s.stepType === 'audit' && typeof s.loopTargetStepId === 'string' && s.loopTargetStepId.trim()
+            );
+            if (
+              incomingLoop &&
+              typeof incomingLoop.maxRounds === 'number' &&
+              incomingLoop.maxRounds !== body.defaultMaxRounds
+            ) {
+              const msg = `工作流默认最大轮次（${body.defaultMaxRounds}）与审计步骤「${incomingLoop.name || incomingLoop.id}」的 maxRounds（${incomingLoop.maxRounds}）冲突，当前仅支持单一总轮次预算（1–10）。`;
+              return sendJson(res, 400, { error: msg, errors: [msg], warnings: [] });
             }
           }
 
@@ -1643,14 +1705,29 @@ export async function startServer(
             existing
           );
 
-          // If legacy PUT changed steps without sending graph while existing had a graph, sync graph losslessly
-          if (body.graph === undefined && existing.graph && body.steps !== undefined) {
-            const synced = decompileStepsToWorkflowGraph({
-              steps: candidatePre.steps,
-              defaultMaxRounds: candidatePre.defaultMaxRounds,
-              graph: existing.graph,
+          // If legacy PUT sent steps (without graph) on a graph-backed pipeline:
+          // - Exact semantic no-op -> preserve existing.graph byte-for-byte (node coords, custom start/end IDs, edge IDs, labels, viewport)
+          // - Steps changed -> sync graph preserving matching node positions & edge IDs/labels strictly by (source, sourcePort, target, targetPort)
+          if (!hasExplicitGraph && existing.graph && hasExplicitSteps) {
+            const stepEq = arePipelineStepsSemanticallyEqual(existing.steps, candidatePre.steps, {
+              defaultMaxRounds: existing.defaultMaxRounds,
             });
-            if (synced.valid && synced.graph) {
+            const sameBudget = (existing.defaultMaxRounds ?? null) === (candidatePre.defaultMaxRounds ?? null);
+            if (stepEq.equal && sameBudget) {
+              candidatePre.graph = structuredClone(existing.graph);
+            } else {
+              const synced = syncWorkflowGraphFromSteps(
+                candidatePre.steps,
+                existing.graph,
+                candidatePre.defaultMaxRounds
+              );
+              if (!synced.valid || !synced.graph) {
+                return sendJson(res, 400, {
+                  error: synced.errors[0] || '更新后的步骤无法无损同步回工作流图',
+                  errors: synced.errors,
+                  warnings: synced.warnings,
+                });
+              }
               candidatePre.graph = synced.graph;
             }
           }

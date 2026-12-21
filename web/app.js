@@ -7770,6 +7770,17 @@
         ed.defaultTestCommand = '';
         rerender = true;
       }
+      if (key === 'defaultMaxRounds') {
+        const n = Math.trunc(Number(val));
+        if (Number.isInteger(n) && n >= 1 && n <= 10) {
+          ed.defaultMaxRounds = n;
+          for (const s of ed.steps || []) {
+            if (s.stepType === 'audit' && s.loopTargetStepId) {
+              s.maxRounds = n;
+            }
+          }
+        }
+      }
       if (rerender) this.renderPipelineEditorModal();
     },
 
@@ -7793,6 +7804,13 @@
       if (key === 'stepType' && val === 'audit') {
         if (!ed.steps[idx].maxRounds) ed.steps[idx].maxRounds = ed.defaultMaxRounds || 3;
         if (ed.steps[idx].auditFormatRetryLimit === undefined) ed.steps[idx].auditFormatRetryLimit = 2;
+      }
+      if (key === 'maxRounds' && ed.steps[idx].stepType === 'audit' && ed.steps[idx].loopTargetStepId) {
+        const n = Math.trunc(Number(val));
+        if (Number.isInteger(n) && n >= 1 && n <= 10) {
+          ed.steps[idx].maxRounds = n;
+          ed.defaultMaxRounds = n;
+        }
       }
       if (rerender) this.renderPipelineEditorModal();
     },
@@ -8171,7 +8189,7 @@
           id: (s.id || '').trim(),
           name: (s.name || '').trim(),
           bindingMode: s.bindingMode === 'role' || s.bindingMode === 'fixed' ? s.bindingMode : undefined,
-          roleSlot: s.bindingMode === 'role' ? (s.roleSlot || 'developer') : undefined,
+          roleSlot: s.bindingMode === 'role' ? (s.roleSlot || 'developer') : (s.roleSlot || undefined),
           agentId: s.bindingMode === 'role' ? '' : (s.agentId || '').trim(),
           strictReadOnly: s.strictReadOnly === true ? true : undefined,
           modelOverride: (s.modelOverride || '').trim() || undefined,
