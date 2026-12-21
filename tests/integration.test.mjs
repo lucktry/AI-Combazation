@@ -2770,7 +2770,7 @@ process.stdin.on('end', () => {
         body: JSON.stringify({
           id: 'p28-snap-pipe',
           name: 'P28 Snapshot Pipe',
-          purpose: 'general',
+          purpose: 'custom',
           defaultMaxRounds: 1,
           steps: [
             { id: 'step-1', name: '步骤一', stepType: 'work', agentId: 'p28-worker-cli', promptTemplate: 'V1_STEP1 {{input}}' },
@@ -2891,7 +2891,7 @@ process.stdin.on('end', () => {
         body: JSON.stringify({
           id: 'p28-pause-pipe',
           name: 'P28 Pause Lock Pipe',
-          purpose: 'general',
+          purpose: 'custom',
           defaultMaxRounds: 1,
           steps: [
             { id: 'step-slow', name: '慢节点', stepType: 'work', agentId: 'p28-worker-cli', modelOverride: 'model-alpha', promptTemplate: 'PAUSE_WAIT {{input}}' },
@@ -2958,7 +2958,7 @@ process.stdin.on('end', () => {
         body: JSON.stringify({
           id: 'p28-ro-guard',
           name: 'P28 RO Guard',
-          purpose: 'general',
+          purpose: 'custom',
           defaultMaxRounds: 1,
           steps: [
             { id: 's1', name: '等待', stepType: 'work', agentId: 'p28-worker-cli', promptTemplate: 'PAUSE_WAIT {{input}}' },
