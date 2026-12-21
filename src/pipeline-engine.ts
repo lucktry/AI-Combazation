@@ -532,9 +532,9 @@ export function validateRawPipelineInput(raw: unknown): string[] {
           if (s[rxKey] !== undefined) {
             if (typeof s[rxKey] !== 'string') {
               errors.push(`步骤「${label}」字段 ${rxKey} 必须是字符串`);
-            } else if ((s[rxKey] as string).trim()) {
+            } else if ((s[rxKey] as string).length > 0) {
               try {
-                new RegExp((s[rxKey] as string).trim());
+                new RegExp(s[rxKey] as string);
               } catch (err) {
                 errors.push(
                   `步骤「${label}」字段 ${rxKey} 不是合法正则表达式：${err instanceof Error ? err.message : String(err)}`

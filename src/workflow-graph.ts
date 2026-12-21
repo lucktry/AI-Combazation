@@ -87,8 +87,12 @@ export function normalizeWorkflowGraph(raw: WorkflowGraph): WorkflowGraph {
         }
         if (optClean(n?.roleSlot)) out.roleSlot = optClean(n.roleSlot);
         if (typeof n?.promptTemplate === 'string') out.promptTemplate = n.promptTemplate;
-        if (optClean(n?.rejectPattern)) out.rejectPattern = String(n.rejectPattern);
-        if (optClean(n?.approvePattern)) out.approvePattern = String(n.approvePattern);
+        if (typeof n?.rejectPattern === 'string' && n.rejectPattern.length > 0) {
+          out.rejectPattern = n.rejectPattern;
+        }
+        if (typeof n?.approvePattern === 'string' && n.approvePattern.length > 0) {
+          out.approvePattern = n.approvePattern;
+        }
         if (typeof n?.auditFormatRetryLimit === 'number') {
           out.auditFormatRetryLimit = n.auditFormatRetryLimit;
         }
@@ -152,10 +156,9 @@ function checkRegexPattern(label: string, field: string, value: unknown, errors:
     errors.push(`节点「${label}」字段 ${field} 必须是字符串`);
     return;
   }
-  const trimmed = value.trim();
-  if (!trimmed) return;
+  if (value.length === 0) return;
   try {
-    new RegExp(trimmed);
+    new RegExp(value);
   } catch (err) {
     errors.push(
       `节点「${label}」字段 ${field} 不是合法的正则表达式：${err instanceof Error ? err.message : String(err)}`
@@ -803,8 +806,12 @@ export function decompileStepsToWorkflowGraph(
       node.bindingMode = step.bindingMode;
     }
     if (optClean(step.roleSlot)) node.roleSlot = optClean(step.roleSlot);
-    if (optClean(step.rejectPattern)) node.rejectPattern = String(step.rejectPattern);
-    if (optClean(step.approvePattern)) node.approvePattern = String(step.approvePattern);
+    if (typeof step.rejectPattern === 'string' && step.rejectPattern.length > 0) {
+      node.rejectPattern = step.rejectPattern;
+    }
+    if (typeof step.approvePattern === 'string' && step.approvePattern.length > 0) {
+      node.approvePattern = step.approvePattern;
+    }
     if (typeof step.auditFormatRetryLimit === 'number') {
       node.auditFormatRetryLimit = step.auditFormatRetryLimit;
     }
@@ -1001,8 +1008,8 @@ function canonicalStepView(
     stepType: step.stepType,
     bindingMode: step.bindingMode === 'role' || step.bindingMode === 'fixed' ? step.bindingMode : 'legacy',
     roleSlot: clean(step.roleSlot),
-    rejectPattern: clean(step.rejectPattern),
-    approvePattern: clean(step.approvePattern),
+    rejectPattern: typeof step.rejectPattern === 'string' ? step.rejectPattern : '',
+    approvePattern: typeof step.approvePattern === 'string' ? step.approvePattern : '',
     loopTargetStepId: loopTarget,
     maxRounds: maxRounds ?? null,
     auditFormatRetryLimit: step.auditFormatRetryLimit ?? null,
