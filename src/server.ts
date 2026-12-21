@@ -51,6 +51,7 @@ import {
   normalizePipelineConfig,
   previewPromptTemplate,
   validatePipelineDefinition,
+  validateRawPipelineInput,
 } from './pipeline-engine';
 import {
   arePipelineStepsSemanticallyEqual,
@@ -1187,6 +1188,15 @@ export async function startServer(
             warnings: [],
           });
         }
+        const rawErrs = validateRawPipelineInput(body);
+        if (rawErrs.length > 0) {
+          return sendJson(res, 400, {
+            valid: false,
+            error: rawErrs[0],
+            errors: rawErrs,
+            warnings: [],
+          });
+        }
         const compiled = compileWorkflowGraphToSteps(body.graph, {
           defaultMaxRounds: body.defaultMaxRounds,
         });
@@ -1197,6 +1207,20 @@ export async function startServer(
             errors: compiled.errors,
             warnings: compiled.warnings,
           });
+        }
+        if (body.steps !== undefined) {
+          const eq = arePipelineStepsSemanticallyEqual(compiled.steps, body.steps, {
+            defaultMaxRounds: body.defaultMaxRounds ?? compiled.rejectBudget,
+          });
+          if (!eq.equal) {
+            const diffs = eq.diffs.map((d) => `graph 与 steps 语义冲突：${d}`);
+            return sendJson(res, 400, {
+              valid: false,
+              error: diffs[0],
+              errors: diffs,
+              warnings: compiled.warnings,
+            });
+          }
         }
         const normalized = normalizePipelineConfig({
           ...body,
@@ -1241,6 +1265,17 @@ export async function startServer(
         if (body.pipelineId?.trim() && !sourcePipeline) {
           return sendJson(res, 404, { valid: false, error: `未找到工作流「${body.pipelineId.trim()}」` });
         }
+        if (!sourcePipeline) {
+          const rawErrs = validateRawPipelineInput(body);
+          if (rawErrs.length > 0) {
+            return sendJson(res, 400, {
+              valid: false,
+              error: rawErrs[0],
+              errors: rawErrs,
+              warnings: [],
+            });
+          }
+        }
         const targetSteps = sourcePipeline ? sourcePipeline.steps : body.steps || [];
         const targetMax = sourcePipeline ? sourcePipeline.defaultMaxRounds : body.defaultMaxRounds;
         const targetGraph = sourcePipeline?.graph || body.graph;
@@ -1272,6 +1307,15 @@ export async function startServer(
           id: body.id?.trim() || 'draft-preview',
           name: body.name?.trim() || '未命名草稿',
         };
+        const rawErrs = validateRawPipelineInput(body);
+        if (rawErrs.length > 0) {
+          return sendJson(res, 200, {
+            valid: false,
+            errors: rawErrs,
+            warnings: [],
+            capabilities: computePipelineCapabilities(candidateBody),
+          });
+        }
         if (body.graph !== undefined) {
           const compiled = compileWorkflowGraphToSteps(body.graph, {
             defaultMaxRounds: body.defaultMaxRounds,
@@ -1465,6 +1509,14 @@ export async function startServer(
 
       if (method === 'POST' && pathname === '/api/pipelines') {
         const body = await readJsonBody<PipelineConfig>(req);
+        const rawErrs = validateRawPipelineInput(body);
+        if (rawErrs.length > 0) {
+          return sendJson(res, 400, {
+            error: rawErrs[0],
+            errors: rawErrs,
+            warnings: [],
+          });
+        }
         const targetId =
           body.id?.trim() || `custom-wf-${crypto.randomBytes(4).toString('hex')}`;
         if (!body.name?.trim() || (!Array.isArray(body.steps) && !body.graph)) {
@@ -1592,6 +1644,15 @@ export async function startServer(
           ) {
             return sendJson(res, 409, {
               error: `工作流「${existing.name}」已被其他操作更新（当前修订 r${existing.revision ?? 1}，提交基于 r${body.expectedRevision}），请刷新后重试。`,
+            });
+          }
+
+          const rawErrs = validateRawPipelineInput(body);
+          if (rawErrs.length > 0) {
+            return sendJson(res, 400, {
+              error: rawErrs[0],
+              errors: rawErrs,
+              warnings: [],
             });
           }
 

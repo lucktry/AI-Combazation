@@ -413,6 +413,172 @@ export interface PipelineValidationResult {
   capabilities: PipelineCapabilities;
 }
 
+const VALID_PURPOSES = new Set<PipelinePurpose>([
+  'code_dev',
+  'roundtable',
+  'code_review',
+  'single_ai',
+  'custom',
+]);
+const VALID_BINDING_MODES = new Set(['role', 'fixed']);
+const VALID_ON_FAILURE = new Set(['fail', 'review_failed', 'continue']);
+
+/**
+ * Validates raw incoming pipeline payload fields BEFORE normalizePipelineConfig
+ * so explicit invalid enums, wrong types, or invalid regexes are rejected instead of silently dropped.
+ */
+export function validateRawPipelineInput(raw: unknown): string[] {
+  const errors: string[] = [];
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return ['工作流请求体必须是有效的对象'];
+  }
+  const p = raw as Record<string, unknown>;
+  if (p.purpose !== undefined) {
+    if (typeof p.purpose !== 'string' || !VALID_PURPOSES.has(p.purpose as PipelinePurpose)) {
+      errors.push(`工作流字段 purpose 值非法：「${String(p.purpose)}」`);
+    }
+  }
+  for (const boolKey of ['readOnly', 'requiresDeliverableFiles', 'defaultAutoFinalFix'] as const) {
+    if (p[boolKey] !== undefined && typeof p[boolKey] !== 'boolean') {
+      errors.push(`工作流字段 ${boolKey} 必须是布尔值`);
+    }
+  }
+  for (const strKey of ['defaultTestCommand', 'defaultFinalReviewerId'] as const) {
+    if (p[strKey] !== undefined && typeof p[strKey] !== 'string') {
+      errors.push(`工作流字段 ${strKey} 必须是字符串`);
+    }
+  }
+  if (p.defaultMaxRounds !== undefined) {
+    if (
+      typeof p.defaultMaxRounds !== 'number' ||
+      !Number.isInteger(p.defaultMaxRounds) ||
+      p.defaultMaxRounds < 1 ||
+      p.defaultMaxRounds > 10
+    ) {
+      errors.push('工作流默认最大轮次（defaultMaxRounds）必须为 1–10 的整数');
+    }
+  }
+  if (p.defaultMaxFinalFixRounds !== undefined) {
+    if (
+      typeof p.defaultMaxFinalFixRounds !== 'number' ||
+      !Number.isInteger(p.defaultMaxFinalFixRounds) ||
+      p.defaultMaxFinalFixRounds < 0 ||
+      p.defaultMaxFinalFixRounds > 5
+    ) {
+      errors.push('审计官自动收尾轮次（defaultMaxFinalFixRounds）必须为 0–5 的整数');
+    }
+  }
+  if (p.defaultTimeoutSec !== undefined) {
+    if (
+      typeof p.defaultTimeoutSec !== 'number' ||
+      !Number.isInteger(p.defaultTimeoutSec) ||
+      p.defaultTimeoutSec < 10 ||
+      p.defaultTimeoutSec > 3600
+    ) {
+      errors.push('工作流默认超时时间（defaultTimeoutSec）必须为 10–3600 的整数');
+    }
+  }
+
+  if (p.steps !== undefined) {
+    if (!Array.isArray(p.steps)) {
+      errors.push('工作流字段 steps 必须是数组');
+    } else {
+      p.steps.forEach((rawStep, idx) => {
+        if (!rawStep || typeof rawStep !== 'object' || Array.isArray(rawStep)) {
+          errors.push(`第 ${idx + 1} 个步骤必须是对象`);
+          return;
+        }
+        const s = rawStep as Record<string, unknown>;
+        const label =
+          (typeof s.name === 'string' && s.name.trim()) ||
+          (typeof s.id === 'string' && s.id.trim()) ||
+          `第 ${idx + 1} 步`;
+        if (s.bindingMode !== undefined) {
+          if (typeof s.bindingMode !== 'string' || !VALID_BINDING_MODES.has(s.bindingMode)) {
+            errors.push(
+              `步骤「${label}」字段 bindingMode 值非法：「${String(s.bindingMode)}」（仅允许省略表示 legacy，或显式指定 "role" / "fixed"）`
+            );
+          }
+        }
+        if (s.onFailure !== undefined) {
+          if (typeof s.onFailure !== 'string' || !VALID_ON_FAILURE.has(s.onFailure)) {
+            errors.push(
+              `步骤「${label}」字段 onFailure 值非法或当前不支持：「${String(s.onFailure)}」（仅允许 "fail" / "review_failed" / "continue"）`
+            );
+          }
+        }
+        for (const boolKey of ['readOnly', 'strictReadOnly'] as const) {
+          if (s[boolKey] !== undefined && typeof s[boolKey] !== 'boolean') {
+            errors.push(`步骤「${label}」字段 ${boolKey} 必须是布尔值`);
+          }
+        }
+        for (const strKey of [
+          'id',
+          'name',
+          'agentId',
+          'roleSlot',
+          'promptTemplate',
+          'modelOverride',
+          'reasoningEffortOverride',
+          'systemPromptOverride',
+          'testCommand',
+          'loopTargetStepId',
+        ] as const) {
+          if (s[strKey] !== undefined && typeof s[strKey] !== 'string') {
+            errors.push(`步骤「${label}」字段 ${strKey} 必须是字符串`);
+          }
+        }
+        for (const rxKey of ['approvePattern', 'rejectPattern'] as const) {
+          if (s[rxKey] !== undefined) {
+            if (typeof s[rxKey] !== 'string') {
+              errors.push(`步骤「${label}」字段 ${rxKey} 必须是字符串`);
+            } else if ((s[rxKey] as string).trim()) {
+              try {
+                new RegExp((s[rxKey] as string).trim());
+              } catch (err) {
+                errors.push(
+                  `步骤「${label}」字段 ${rxKey} 不是合法正则表达式：${err instanceof Error ? err.message : String(err)}`
+                );
+              }
+            }
+          }
+        }
+        if (s.timeoutSec !== undefined) {
+          if (
+            typeof s.timeoutSec !== 'number' ||
+            !Number.isInteger(s.timeoutSec) ||
+            s.timeoutSec < 10 ||
+            s.timeoutSec > 3600
+          ) {
+            errors.push(`步骤「${label}」字段 timeoutSec 必须为 10–3600 的整数`);
+          }
+        }
+        if (s.maxRounds !== undefined) {
+          if (
+            typeof s.maxRounds !== 'number' ||
+            !Number.isInteger(s.maxRounds) ||
+            s.maxRounds < 1 ||
+            s.maxRounds > 10
+          ) {
+            errors.push(`步骤「${label}」字段 maxRounds 必须为 1–10 的整数`);
+          }
+        }
+        if (s.auditFormatRetryLimit !== undefined) {
+          if (
+            typeof s.auditFormatRetryLimit !== 'number' ||
+            !Number.isInteger(s.auditFormatRetryLimit) ||
+            s.auditFormatRetryLimit < 0 ||
+            s.auditFormatRetryLimit > 10
+          ) {
+            errors.push(`步骤「${label}」字段 auditFormatRetryLimit 必须为 0–10 的整数`);
+          }
+        }
+      });
+    }
+  }
+  return errors;
+}
+
 export function validatePipelineDefinition(
   pipeline: PipelineConfig,
   agents: AgentConfig[],

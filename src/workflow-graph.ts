@@ -143,6 +143,135 @@ export function normalizeWorkflowGraph(raw: WorkflowGraph): WorkflowGraph {
   };
 }
 
+const VALID_BINDING_MODES = new Set(['role', 'fixed']);
+const VALID_ON_FAILURE = new Set(['fail', 'review_failed', 'continue']);
+
+function checkRegexPattern(label: string, field: string, value: unknown, errors: string[]): void {
+  if (value === undefined) return;
+  if (typeof value !== 'string') {
+    errors.push(`节点「${label}」字段 ${field} 必须是字符串`);
+    return;
+  }
+  const trimmed = value.trim();
+  if (!trimmed) return;
+  try {
+    new RegExp(trimmed);
+  } catch (err) {
+    errors.push(
+      `节点「${label}」字段 ${field} 不是合法的正则表达式：${err instanceof Error ? err.message : String(err)}`
+    );
+  }
+}
+
+export function validateRawWorkflowGraphInput(rawGraph: unknown): string[] {
+  const errors: string[] = [];
+  if (!rawGraph || typeof rawGraph !== 'object' || Array.isArray(rawGraph)) {
+    return ['工作流图（graph）必须是有效的对象'];
+  }
+  const g = rawGraph as Record<string, unknown>;
+  if (g.viewport !== undefined) {
+    const vp = g.viewport as Record<string, unknown>;
+    if (
+      !vp ||
+      typeof vp !== 'object' ||
+      Array.isArray(vp) ||
+      typeof vp.x !== 'number' ||
+      !Number.isFinite(vp.x) ||
+      typeof vp.y !== 'number' ||
+      !Number.isFinite(vp.y) ||
+      typeof vp.zoom !== 'number' ||
+      !Number.isFinite(vp.zoom) ||
+      vp.zoom <= 0
+    ) {
+      errors.push('工作流图 viewport 必须包含有限数字 x、y 与大于 0 的 zoom');
+    }
+  }
+  if (Array.isArray(g.nodes)) {
+    g.nodes.forEach((rawNode, idx) => {
+      if (!rawNode || typeof rawNode !== 'object' || Array.isArray(rawNode)) {
+        errors.push(`第 ${idx + 1} 个节点必须是对象`);
+        return;
+      }
+      const n = rawNode as Record<string, unknown>;
+      const label = (typeof n.name === 'string' && n.name.trim()) || (typeof n.id === 'string' && n.id.trim()) || `第 ${idx + 1} 个节点`;
+      if (n.bindingMode !== undefined) {
+        if (typeof n.bindingMode !== 'string' || !VALID_BINDING_MODES.has(n.bindingMode)) {
+          errors.push(
+            `节点「${label}」字段 bindingMode 值非法：「${String(n.bindingMode)}」（仅允许省略表示 legacy，或显式指定 "role" / "fixed"）`
+          );
+        }
+      }
+      if (n.onFailure !== undefined) {
+        if (typeof n.onFailure !== 'string' || !VALID_ON_FAILURE.has(n.onFailure)) {
+          errors.push(
+            `节点「${label}」字段 onFailure 值非法或当前不支持：「${String(n.onFailure)}」（仅允许 "fail" / "review_failed" / "continue"）`
+          );
+        }
+      }
+      for (const boolKey of ['readOnly', 'strictReadOnly'] as const) {
+        if (n[boolKey] !== undefined && typeof n[boolKey] !== 'boolean') {
+          errors.push(`节点「${label}」字段 ${boolKey} 必须是布尔值`);
+        }
+      }
+      for (const strKey of [
+        'name',
+        'agentId',
+        'roleSlot',
+        'promptTemplate',
+        'modelOverride',
+        'reasoningEffortOverride',
+        'systemPromptOverride',
+        'testCommand',
+      ] as const) {
+        if (n[strKey] !== undefined && typeof n[strKey] !== 'string') {
+          errors.push(`节点「${label}」字段 ${strKey} 必须是字符串`);
+        }
+      }
+      checkRegexPattern(label, 'approvePattern', n.approvePattern, errors);
+      checkRegexPattern(label, 'rejectPattern', n.rejectPattern, errors);
+      if (n.timeoutSec !== undefined) {
+        if (typeof n.timeoutSec !== 'number' || !Number.isInteger(n.timeoutSec) || n.timeoutSec < 10 || n.timeoutSec > 3600) {
+          errors.push(`节点「${label}」字段 timeoutSec 必须为 10–3600 的整数`);
+        }
+      }
+      if (n.maxRounds !== undefined) {
+        if (typeof n.maxRounds !== 'number' || !Number.isInteger(n.maxRounds) || n.maxRounds < 1 || n.maxRounds > 10) {
+          errors.push(`节点「${label}」字段 maxRounds 必须为 1–10 的整数`);
+        }
+      }
+      if (n.auditFormatRetryLimit !== undefined) {
+        if (
+          typeof n.auditFormatRetryLimit !== 'number' ||
+          !Number.isInteger(n.auditFormatRetryLimit) ||
+          n.auditFormatRetryLimit < 0 ||
+          n.auditFormatRetryLimit > 10
+        ) {
+          errors.push(`节点「${label}」字段 auditFormatRetryLimit 必须为 0–10 的整数`);
+        }
+      }
+    });
+  }
+  if (Array.isArray(g.edges)) {
+    g.edges.forEach((rawEdge, idx) => {
+      if (!rawEdge || typeof rawEdge !== 'object' || Array.isArray(rawEdge)) {
+        errors.push(`第 ${idx + 1} 条连线必须是对象`);
+        return;
+      }
+      const e = rawEdge as Record<string, unknown>;
+      const elabel = (typeof e.id === 'string' && e.id.trim()) || `第 ${idx + 1} 条连线`;
+      if (e.label !== undefined && typeof e.label !== 'string') {
+        errors.push(`连线「${elabel}」字段 label 必须是字符串`);
+      }
+      if (e.maxRounds !== undefined) {
+        if (typeof e.maxRounds !== 'number' || !Number.isInteger(e.maxRounds) || e.maxRounds < 1 || e.maxRounds > 10) {
+          errors.push(`连线「${elabel}」字段 maxRounds 必须为 1–10 的整数`);
+        }
+      }
+    });
+  }
+  return errors;
+}
+
 export function compileWorkflowGraphToSteps(
   rawGraph: WorkflowGraph,
   options?: { defaultMaxRounds?: number }
@@ -158,6 +287,10 @@ export function compileWorkflowGraphToSteps(
       steps: [],
       graph: { schemaVersion: 1, nodes: [], edges: [] },
     };
+  }
+  const rawErrors = validateRawWorkflowGraphInput(rawGraph);
+  if (rawErrors.length > 0) {
+    errors.push(...rawErrors);
   }
   if ((rawGraph as { schemaVersion?: unknown }).schemaVersion !== undefined && rawGraph.schemaVersion !== 1) {
     errors.push(`不支持的工作流图 schemaVersion：「${String((rawGraph as { schemaVersion?: unknown }).schemaVersion)}」，仅支持 1`);

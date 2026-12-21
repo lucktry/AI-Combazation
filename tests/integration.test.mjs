@@ -2720,7 +2720,6 @@ process.stdin.on('end', () => {
               agentId: 'p28-audit-cli',
               testCommand: 'node -e "process.exit(7)"',
               loopTargetStepId: 'work',
-              onFailure: 'loop',
               promptTemplate: 'STEP_GATE_AUDIT {{prev_output}}',
             },
           ],
