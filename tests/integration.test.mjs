@@ -5645,60 +5645,122 @@ process.stdin.on('end',()=>{
         ]);
         assert.deepEqual([mixG.status, mixS.status].sort(), [200, 409], 'Mixed graph + legacy steps race must yield 1x 200 and 1x 409');
         const afterRace = (await apiJson(baseUrl, '/api/pipelines/p34-mix')).data.pipeline;
+        const mixWinner = mixG.status === 200 ? mixG.data.pipeline : mixS.data.pipeline;
         assert.equal(afterRace.revision, cur34.revision + 1);
+        assert.equal(afterRace.version, cur34.version + 1);
+        assert.equal(afterRace.steps[0].promptTemplate, mixG.status === 200 ? cur34.steps[0].promptTemplate : sWin[0].promptTemplate);
+        assert.deepEqual(afterRace.graph.nodes.find((n) => n.id === 'dev').position, mixG.status === 200 ? { x: 255, y: 75 } : cur34.graph.nodes.find((n) => n.id === 'dev').position);
+        assert.deepEqual(afterRace.steps, mixWinner.steps, 'In-memory steps must match race winner');
+        assert.deepEqual(afterRace.graph, mixWinner.graph, 'In-memory graph must match race winner');
         const diskCfg34 = JSON.parse(fs.readFileSync(path.join(tempDataDir, 'config.json'), 'utf8'));
         const diskP34 = diskCfg34.pipelines.find((p) => p.id === 'p34-mix');
         assert.equal(diskP34.revision, afterRace.revision, 'Disk revision must match winner in memory');
+        assert.deepEqual(diskP34.steps, mixWinner.steps, 'Disk steps must match race winner');
+        assert.deepEqual(diskP34.graph, mixWinner.graph, 'Disk graph must match race winner');
         assert.equal(diskP34.graph.edges.find((e) => e.id === 'entry-wire')?.label, 'QA_ENTRY');
 
-        // 34D: Shuffled graph execution + frozen snapshot across template update & restart
-        const shufDir = makeTempDir('combazation-p34-shuf-');
-        const shufLog = path.join(shufDir, 'shuf.log');
-        const shufFailFlag = path.join(shufDir, 'fail-once.flag');
-        fs.writeFileSync(shufFailFlag, '1', 'utf8');
-        await setMockCliAgent(
-          baseUrl,
-          'p34-shuf-1',
-          'Shuf1',
-          '开发工程师',
-          `const fs=require('fs');let d='';process.stdin.on('data',c=>d+=c);process.stdin.on('end',()=>{fs.appendFileSync(${JSON.stringify(shufLog)},'S1:'+(process.env.AI_COMBAZATION_MODEL||'')+'\\n');console.log('S1_OK');});`,
-          { cliModel: 'm-snap-1' }
-        );
-        await setMockCliAgent(
-          baseUrl,
-          'p34-shuf-2',
-          'Shuf2',
-          '通知者',
-          `const fs=require('fs');let d='';process.stdin.on('data',c=>d+=c);process.stdin.on('end',()=>{if(fs.existsSync(${JSON.stringify(shufFailFlag)})){fs.unlinkSync(${JSON.stringify(shufFailFlag)});process.exit(2);}fs.appendFileSync(${JSON.stringify(shufLog)},'S2:'+(d.includes('SNAP_V1_TOKEN')?'V1':'OTHER')+'\\n');console.log('S2_OK');});`
-        );
-        const shufGraph = {
-          schemaVersion: 1,
-          nodes: [
-            { id: 'end_shuf', kind: 'end', name: 'End', position: { x: 600, y: 0 } },
-            { id: 'step_b', kind: 'notify', name: 'B', position: { x: 400, y: 0 }, agentId: 'p34-shuf-2', bindingMode: 'fixed', promptTemplate: 'SNAP_V1_TOKEN {{prev_output}}' },
-            { id: 'start_shuf', kind: 'start', name: 'Start', position: { x: 0, y: 0 } },
-            { id: 'step_a', kind: 'work', name: 'A', position: { x: 200, y: 0 }, agentId: 'p34-shuf-1', bindingMode: 'fixed', promptTemplate: 'A {{input}}', modelOverride: 'm-frozen-A' },
-          ],
-          edges: [
-            { id: 'se3', source: 'step_b', sourcePort: 'out', target: 'end_shuf', targetPort: 'in' },
-            { id: 'se1', source: 'start_shuf', sourcePort: 'out', target: 'step_a', targetPort: 'in' },
-            { id: 'se2', source: 'step_a', sourcePort: 'out', target: 'step_b', targetPort: 'in' },
-          ],
-        };
-        const pShuf = (await apiJson(baseUrl, '/api/pipelines', { method: 'POST', body: JSON.stringify({ id: 'p34-shuf', name: 'Shuf', purpose: 'custom', graph: shufGraph }) })).data.pipeline;
-        const rShufFail = await waitForRunEnd(baseUrl, (await apiJson(baseUrl, '/api/runs', { method: 'POST', body: JSON.stringify({ pipelineId: 'p34-shuf', input: 'go', workspaceDir: shufDir }) })).data.run.id);
-        assert.equal(rShufFail.status, 'failed');
-        // Update template after failure -> new run uses V2, continued old run keeps frozen V1 & does NOT re-run step_a
-        const shufV2Graph = structuredClone(pShuf.graph);
-        shufV2Graph.nodes.find((n) => n.id === 'step_b').promptTemplate = 'NEW_V2_TOKEN {{prev_output}}';
-        await apiJson(baseUrl, '/api/pipelines/p34-shuf', { method: 'PUT', body: JSON.stringify({ expectedRevision: pShuf.revision, graph: shufV2Graph }) });
-        const rShufCont = await waitForRunEnd(baseUrl, (await apiJson(baseUrl, `/api/runs/${rShufFail.id}/retry`, { method: 'POST', body: JSON.stringify({ mode: 'continue_stage' }) })).data.run.id);
-        assert.equal(rShufCont.status, 'completed');
-        const rShufFresh = await waitForRunEnd(baseUrl, (await apiJson(baseUrl, '/api/runs', { method: 'POST', body: JSON.stringify({ pipelineId: 'p34-shuf', input: 'go2', workspaceDir: shufDir }) })).data.run.id);
-        assert.equal(rShufFresh.status, 'completed');
-        const shufLines = fs.readFileSync(shufLog, 'utf8').trim().split(/\r?\n/);
-        assert.deepEqual(shufLines, ['S1:m-frozen-A', 'S2:V1', 'S1:m-frozen-A', 'S2:OTHER'], 'Shuffled order, no step_a rerun, frozen V1 kept, fresh run sees V2');
-        try { fs.rmSync(shufDir, { recursive: true, force: true }); } catch {}
+        // 34D: REAL cross-restart failed-run recovery + concurrent graph/steps race on dedicated isolated dataDir
+        const r34dData = makeTempDir('combazation-p34d-data-');
+        const r34dWs = makeTempDir('combazation-p34d-ws-');
+        const r34dLog = path.join(r34dWs, 'events.log');
+        const r34dFlag = path.join(r34dWs, 'fail-once.flag');
+        fs.writeFileSync(r34dFlag, '1', 'utf8');
+        try {
+          let dHub = spawn(process.execPath, [bundlePath, '--port', '0', '--data-dir', r34dData, '--no-open'], { cwd: rootDir, windowsHide: true });
+          let dUrl = await waitForUrl(dHub);
+          try {
+            await setMockCliAgent(
+              dUrl,
+              'p34d-dev',
+              'DDev',
+              '开发工程师',
+              `const fs=require('fs');fs.appendFileSync(${JSON.stringify(r34dLog)},'DEV\\n');console.log('DEV_READY');`
+            );
+            for (const tag of ['A', 'B']) {
+              await setMockCliAgent(
+                dUrl,
+                `p34d-${tag}`,
+                `DAud-${tag}`,
+                '审计官',
+                `const fs=require('fs');let d='';process.stdin.on('data',c=>d+=c);process.stdin.on('end',()=>{
+                  fs.appendFileSync(${JSON.stringify(r34dLog)},'${tag}:'+(process.env.AI_COMBAZATION_MODEL||'')+':'+d.includes('TOK_${tag}')+':'+d.includes('DEV_READY')+'\\n');
+                  if('${tag}'==='A'&&fs.existsSync(${JSON.stringify(r34dFlag)})){fs.unlinkSync(${JSON.stringify(r34dFlag)});process.exit(2);}
+                  console.log('[VERDICT: APPROVE]\\nOK_${tag}');
+                });`
+              );
+            }
+            const tCmd = (t) => `${JSON.stringify(process.execPath)} -e "console.log('${t}')"`;
+            const dGraph = {
+              schemaVersion: 1,
+              nodes: [
+                { id: 'end_d', kind: 'end', name: 'End', position: { x: 600, y: 0 } },
+                { id: 'aud_d', kind: 'audit', name: 'Aud', position: { x: 400, y: 0 }, agentId: 'p34d-A', bindingMode: 'fixed', modelOverride: 'm-A', testCommand: tCmd('TA'), promptTemplate: 'TOK_A {{prev_output}} {{test_results}}' },
+                { id: 'start_d', kind: 'start', name: 'Start', position: { x: 0, y: 0 } },
+                { id: 'dev_d', kind: 'work', name: 'Dev', position: { x: 200, y: 0 }, agentId: 'p34d-dev', bindingMode: 'fixed', promptTemplate: 'DEV_ORIG {{input}}' },
+              ],
+              edges: [
+                { id: 'de3', source: 'aud_d', sourcePort: 'approve', target: 'end_d', targetPort: 'in' },
+                { id: 'de1', source: 'start_d', sourcePort: 'out', target: 'dev_d', targetPort: 'in' },
+                { id: 'de2', source: 'dev_d', sourcePort: 'out', target: 'aud_d', targetPort: 'in' },
+              ],
+            };
+            const dp1 = (await apiJson(dUrl, '/api/pipelines', { method: 'POST', body: JSON.stringify({ id: 'p34d-wf', name: 'DWF', purpose: 'custom', defaultAutoFinalFix: false, graph: dGraph }) })).data.pipeline;
+            const dFailRun = await waitForRunEnd(dUrl, (await apiJson(dUrl, '/api/runs', { method: 'POST', body: JSON.stringify({ pipelineId: 'p34d-wf', expectedPipelineVersion: dp1.version, input: 'go', workspaceDir: r34dWs }) })).data.run.id);
+            assert.equal(dFailRun.status, 'failed');
+            assert.deepEqual(fs.readFileSync(r34dLog, 'utf8').trim().split(/\r?\n/), ['DEV', 'A:m-A:true:true']);
+
+            // Concurrent graph PUT vs legacy steps PUT on same revision
+            const nextG = structuredClone(dp1.graph);
+            Object.assign(nextG.nodes.find((n) => n.id === 'aud_d'), { agentId: 'p34d-B', modelOverride: 'm-B', testCommand: tCmd('TB'), promptTemplate: 'TOK_B {{prev_output}} {{test_results}}' });
+            nextG.nodes.find((n) => n.id === 'dev_d').position.x = 1100;
+            const nextS = structuredClone(dp1.steps);
+            Object.assign(nextS[1], { agentId: 'p34d-B', modelOverride: 'm-B', testCommand: tCmd('TB'), promptTemplate: 'TOK_B {{prev_output}} {{test_results}}' });
+            nextS[0].promptTemplate = 'DEV_ALT {{input}}';
+            const [da, db] = await Promise.all([
+              apiJson(dUrl, '/api/pipelines/p34d-wf', { method: 'PUT', body: JSON.stringify({ expectedRevision: dp1.revision, graph: nextG }) }),
+              apiJson(dUrl, '/api/pipelines/p34d-wf', { method: 'PUT', body: JSON.stringify({ expectedRevision: dp1.revision, steps: nextS }) }),
+            ]);
+            assert.deepEqual([da.status, db.status].sort(), [200, 409]);
+            const dWinner = (da.status === 200 ? da : db).data.pipeline;
+
+            // Kill Hub and RESTART using the EXACT same dataDir (including runs/)
+            dHub.kill();
+            await new Promise((r) => dHub.once('exit', () => r()));
+            dHub = spawn(process.execPath, [bundlePath, '--port', '0', '--data-dir', r34dData, '--no-open'], { cwd: rootDir, windowsHide: true });
+            dUrl = await waitForUrl(dHub);
+
+            const dRestoredP = (await apiJson(dUrl, '/api/pipelines/p34d-wf')).data.pipeline;
+            const dDiskP = JSON.parse(fs.readFileSync(path.join(r34dData, 'config.json'), 'utf8')).pipelines.find((x) => x.id === 'p34d-wf');
+            assert.deepEqual(dRestoredP.steps, dWinner.steps);
+            assert.deepEqual(dRestoredP.graph, dWinner.graph);
+            assert.deepEqual(dDiskP.steps, dWinner.steps);
+            assert.deepEqual(dDiskP.graph, dWinner.graph);
+            assert.equal((await apiJson(dUrl, `/api/runs/${dFailRun.id}`)).data.run.status, 'failed');
+
+            // Continue frozen failed run across restart -> MUST NOT rerun dev_d, MUST use A/m-A/TOK_A/TA
+            const dCont = await waitForRunEnd(dUrl, (await apiJson(dUrl, `/api/runs/${dFailRun.id}/retry`, { method: 'POST', body: JSON.stringify({ mode: 'continue_stage' }) })).data.run.id);
+            assert.equal(dCont.status, 'completed');
+            const dContTestLogs = dCont.logs.filter((l) => l.agentId === 'hub' && l.text.startsWith('[测试结果] exit=0')).map((l) => l.text).join('|');
+            assert.ok(dContTestLogs.includes('TA'), `Continued run must execute frozen test TA, got: ${dContTestLogs}`);
+
+            // Fresh run after restart -> MUST use updated B/m-B/TOK_B/TB
+            const dFresh = await waitForRunEnd(dUrl, (await apiJson(dUrl, '/api/runs', { method: 'POST', body: JSON.stringify({ pipelineId: 'p34d-wf', expectedPipelineVersion: dRestoredP.version, input: 'go2', workspaceDir: r34dWs }) })).data.run.id);
+            assert.equal(dFresh.status, 'completed');
+            const dFreshTestLogs = dFresh.logs.filter((l) => l.agentId === 'hub' && l.text.startsWith('[测试结果] exit=0')).map((l) => l.text).join('|');
+            assert.ok(dFreshTestLogs.includes('TB'), `Fresh run must execute updated test TB, got: ${dFreshTestLogs}`);
+            assert.deepEqual(
+              fs.readFileSync(r34dLog, 'utf8').trim().split(/\r?\n/),
+              ['DEV', 'A:m-A:true:true', 'A:m-A:true:true', 'DEV', 'B:m-B:true:true'],
+              'Cross-restart continue must keep frozen A without rerunning dev_d; fresh run must use B'
+            );
+          } finally {
+            dHub.kill();
+            await new Promise((r) => dHub.once('exit', () => r()));
+          }
+        } finally {
+          try { fs.rmSync(r34dData, { recursive: true, force: true }); } catch {}
+          try { fs.rmSync(r34dWs, { recursive: true, force: true }); } catch {}
+        }
 
         // 34E: Raw enum/type validation & unified dual-input conflict without echoing sensitive prompt body
         const secretPrompt = 'SENSITIVE_PROMPT_TEXT_DO_NOT_ECHO_34E';
@@ -5743,7 +5805,136 @@ process.stdin.on('end',()=>{
           try { fs.rmSync(r34Dir, { recursive: true, force: true }); } catch {}
         }
 
-        console.log('[test] PASS Scenario 34: P2.1-B1 Alternating Saves, Budget Sync, Mixed Concurrency, Frozen Snapshot & Raw/Dual Validation');
+        // 34F: Exact regex whitespace, global timeout inheritance, onFailure triad & legacy strict contrast
+        await setMockCliAgent(baseUrl, 'p34f-aud-ok', 'AudOk', '审计官', 'console.log("QA_OK")');
+        await setMockCliAgent(baseUrl, 'p34f-aud-no', 'AudNo', '审计官', 'console.log("QA_NO")');
+        await setMockCliAgent(baseUrl, 'p34f-fail', 'Fail', '开发者', 'console.error("BOOM");process.exit(2)');
+        await setMockCliAgent(baseUrl, 'p34f-notify', 'Notify', '通知', 'require("fs").writeFileSync("p34f-next.txt","ok");console.log("NEXT_DONE")');
+
+        // 34F-1: approvePattern & rejectPattern exact whitespace semantics
+        const rxBaseSteps = [
+          { id: 'd', name: 'D', stepType: 'work', agentId: 'p34-dev', bindingMode: 'fixed', promptTemplate: 'D {{input}}' },
+          { id: 'q', name: 'Q', stepType: 'audit', agentId: 'p34f-aud-ok', bindingMode: 'fixed', promptTemplate: '{{prev_output}}', approvePattern: '^QA_OK', rejectPattern: '^QA_NO', auditFormatRetryLimit: 0, loopTargetStepId: 'd', maxRounds: 1 },
+        ];
+        const rxG = (await apiJson(baseUrl, '/api/pipelines/decompile-graph', { method: 'POST', body: JSON.stringify({ steps: rxBaseSteps, defaultMaxRounds: 1 }) })).data.graph;
+        const pRx = (await apiJson(baseUrl, '/api/pipelines', { method: 'POST', body: JSON.stringify({ id: 'p34f-rx', name: 'RX', purpose: 'custom', defaultMaxRounds: 1, defaultAutoFinalFix: false, graph: rxG }) })).data.pipeline;
+        const rxBefore = await waitForRunEnd(baseUrl, (await apiJson(baseUrl, '/api/runs', { method: 'POST', body: JSON.stringify({ pipelineId: 'p34f-rx', expectedPipelineVersion: pRx.version, input: 'x', workspaceDir: ws34 }) })).data.run.id);
+        assert.equal(rxBefore.status, 'completed');
+
+        const rxAppSpace = structuredClone(pRx.graph);
+        rxAppSpace.nodes.find((n) => n.id === 'q').approvePattern = '^QA_OK ';
+        const rxDualA = await apiJson(baseUrl, '/api/pipelines/compile-graph', { method: 'POST', body: JSON.stringify({ graph: rxAppSpace, steps: pRx.steps, defaultMaxRounds: 1, validateAgents: false }) });
+        assert.equal(rxDualA.status, 400, 'approvePattern trailing space mismatch must return 400');
+        const rxPutA = await apiJson(baseUrl, '/api/pipelines/p34f-rx', { method: 'PUT', body: JSON.stringify({ expectedRevision: pRx.revision, graph: rxAppSpace }) });
+        assert.equal(rxPutA.status, 200);
+        assert.equal(rxPutA.data.layoutOnly, false, 'approvePattern trailing space change is semantic');
+        assert.equal(rxPutA.data.pipeline.version, pRx.version + 1);
+        const rxStale = await apiJson(baseUrl, '/api/runs', { method: 'POST', body: JSON.stringify({ pipelineId: 'p34f-rx', expectedPipelineVersion: pRx.version, input: 'stale', workspaceDir: ws34 }) });
+        assert.equal(rxStale.status, 409, 'Stale expectedPipelineVersion after regex change must return 409');
+        const rxAfterA = await waitForRunEnd(baseUrl, (await apiJson(baseUrl, '/api/runs', { method: 'POST', body: JSON.stringify({ pipelineId: 'p34f-rx', expectedPipelineVersion: rxPutA.data.pipeline.version, input: 'x', workspaceDir: ws34 }) })).data.run.id);
+        assert.equal(rxAfterA.status, 'review_failed');
+
+        // Also test rejectPattern leading/trailing space semantics
+        const rxRejSpace = structuredClone(rxPutA.data.pipeline.graph);
+        rxRejSpace.nodes.find((n) => n.id === 'q').agentId = 'p34f-aud-no';
+        rxRejSpace.nodes.find((n) => n.id === 'q').rejectPattern = '^QA_NO ';
+        const rxDualR = await apiJson(baseUrl, '/api/pipelines/compile-graph', { method: 'POST', body: JSON.stringify({ graph: rxRejSpace, steps: rxPutA.data.pipeline.steps, defaultMaxRounds: 1, validateAgents: false }) });
+        assert.equal(rxDualR.status, 400, 'rejectPattern trailing space mismatch must return 400');
+        const rxPutR = await apiJson(baseUrl, '/api/pipelines/p34f-rx', { method: 'PUT', body: JSON.stringify({ expectedRevision: rxPutA.data.pipeline.revision, graph: rxRejSpace }) });
+        assert.equal(rxPutR.status, 200);
+        assert.equal(rxPutR.data.layoutOnly, false, 'rejectPattern trailing space change is semantic');
+        assert.equal(rxPutR.data.pipeline.version, rxPutA.data.pipeline.version + 1);
+        assert.equal(rxPutR.data.pipeline.steps[1].rejectPattern, '^QA_NO ');
+
+        // 34F-2: Global defaultTimeoutSec inheritance, fixed override, null restore & no-op
+        const prevGlobalTimeout = (await apiJson(baseUrl, '/api/settings')).data.settings.defaultTimeoutSec;
+        try {
+          await apiJson(baseUrl, '/api/settings', { method: 'PUT', body: JSON.stringify({ defaultTimeoutSec: 123 }) });
+          const tInherit = (await apiJson(baseUrl, '/api/pipelines', { method: 'POST', body: JSON.stringify({ id: 'p34f-t-inh', name: 'TInh', purpose: 'custom', defaultAutoFinalFix: false, steps: [{ id: 's1', name: 'S1', stepType: 'work', agentId: 'p34-dev', bindingMode: 'fixed', promptTemplate: '{{input}}' }] }) })).data.pipeline;
+          const tFixed = (await apiJson(baseUrl, '/api/pipelines', { method: 'POST', body: JSON.stringify({ id: 'p34f-t-fix', name: 'TFix', purpose: 'custom', defaultTimeoutSec: 456, defaultAutoFinalFix: false, steps: [{ id: 's1', name: 'S1', stepType: 'work', agentId: 'p34-dev', bindingMode: 'fixed', promptTemplate: '{{input}}' }] }) })).data.pipeline;
+          const rInh1 = await waitForRunEnd(baseUrl, (await apiJson(baseUrl, '/api/runs', { method: 'POST', body: JSON.stringify({ pipelineId: 'p34f-t-inh', input: '1', workspaceDir: ws34 }) })).data.run.id);
+          const rFix1 = await waitForRunEnd(baseUrl, (await apiJson(baseUrl, '/api/runs', { method: 'POST', body: JSON.stringify({ pipelineId: 'p34f-t-fix', input: '1', workspaceDir: ws34 }) })).data.run.id);
+          assert.equal(rInh1.pipelineSnapshot.policy.timeoutSec, 123);
+          assert.equal(rFix1.pipelineSnapshot.policy.timeoutSec, 456);
+
+          await apiJson(baseUrl, '/api/settings', { method: 'PUT', body: JSON.stringify({ defaultTimeoutSec: 234 }) });
+          const rInh2 = await waitForRunEnd(baseUrl, (await apiJson(baseUrl, '/api/runs', { method: 'POST', body: JSON.stringify({ pipelineId: 'p34f-t-inh', input: '2', workspaceDir: ws34 }) })).data.run.id);
+          const rFix2 = await waitForRunEnd(baseUrl, (await apiJson(baseUrl, '/api/runs', { method: 'POST', body: JSON.stringify({ pipelineId: 'p34f-t-fix', input: '2', workspaceDir: ws34 }) })).data.run.id);
+          assert.equal(rInh2.pipelineSnapshot.policy.timeoutSec, 234, 'Inherited template must follow global timeout update');
+          assert.equal(rFix2.pipelineSnapshot.policy.timeoutSec, 456, 'Fixed template must stay fixed');
+
+          // Restore inheritance via null -> bumps version
+          const tRestore = await apiJson(baseUrl, '/api/pipelines/p34f-t-fix', { method: 'PUT', body: JSON.stringify({ defaultTimeoutSec: null }) });
+          assert.equal(tRestore.status, 200);
+          assert.equal(tRestore.data.pipeline.defaultTimeoutSec, undefined);
+          assert.equal(tRestore.data.pipeline.version, tFixed.version + 1);
+          const rFixRestored = await waitForRunEnd(baseUrl, (await apiJson(baseUrl, '/api/runs', { method: 'POST', body: JSON.stringify({ pipelineId: 'p34f-t-fix', input: '3', workspaceDir: ws34 }) })).data.run.id);
+          assert.equal(rFixRestored.pipelineSnapshot.policy.timeoutSec, 234);
+
+          // No-op null save on already-inherited graph-backed pipeline preserves version (layoutOnly=true)
+          const tG = (await apiJson(baseUrl, '/api/pipelines/decompile-graph', { method: 'POST', body: JSON.stringify({ steps: tInherit.steps, defaultMaxRounds: 1 }) })).data.graph;
+          const tGCreated = (await apiJson(baseUrl, '/api/pipelines', { method: 'POST', body: JSON.stringify({ id: 'p34f-t-g', name: 'TG', purpose: 'custom', defaultAutoFinalFix: false, graph: tG }) })).data.pipeline;
+          const tGNoop = await apiJson(baseUrl, '/api/pipelines/p34f-t-g', { method: 'PUT', body: JSON.stringify({ defaultTimeoutSec: null, steps: tGCreated.steps }) });
+          assert.equal(tGNoop.status, 200);
+          assert.equal(tGNoop.data.layoutOnly, true);
+          assert.equal(tGNoop.data.pipeline.version, tGCreated.version);
+        } finally {
+          await apiJson(baseUrl, '/api/settings', { method: 'PUT', body: JSON.stringify({ defaultTimeoutSec: prevGlobalTimeout || 900 }) });
+        }
+
+        // 34F-3: onFailure policy triad (fail / review_failed / continue) & audit continue rejection
+        for (const policy of ['fail', 'review_failed', 'continue']) {
+          const pWs = path.join(ws34, `pol-${policy}`);
+          fs.mkdirSync(pWs, { recursive: true });
+          const pid = `p34f-pol-${policy.replaceAll('_', '-')}`;
+          const pCreated = await apiJson(baseUrl, '/api/pipelines', {
+            method: 'POST',
+            body: JSON.stringify({
+              id: pid,
+              name: pid,
+              purpose: 'custom',
+              defaultAutoFinalFix: false,
+              requiresDeliverableFiles: false,
+              steps: [
+                { id: 'opt', name: 'Opt', stepType: 'work', agentId: 'p34f-fail', bindingMode: 'fixed', onFailure: policy, promptTemplate: 'OPT {{input}}' },
+                { id: 'nxt', name: 'Nxt', stepType: 'notify', agentId: 'p34f-notify', bindingMode: 'fixed', promptTemplate: 'NXT {{input}} [{{prev_output}}]' },
+              ],
+            }),
+          });
+          assert.equal(pCreated.status, 201);
+          const pRun = await waitForRunEnd(baseUrl, (await apiJson(baseUrl, '/api/runs', { method: 'POST', body: JSON.stringify({ pipelineId: pid, input: 'go', workspaceDir: pWs }) })).data.run.id);
+          const nextRan = fs.existsSync(path.join(pWs, 'p34f-next.txt'));
+          if (policy === 'continue') {
+            assert.equal(pRun.status, 'completed');
+            assert.equal(nextRan, true, 'Downstream notify must execute when work has onFailure=continue');
+            assert.equal(pRun.nodeExecutions.find((e) => e.stepId === 'opt')?.status, 'failed', 'Failed node execution must still be recorded as failed');
+            assert.ok(pRun.messages.some((m) => m.metadata?.kind === 'step_failure_continued'), 'System failure trace message must be preserved');
+            assert.equal(pRun.continuationState?.stepOutputs?.opt?.content, '', 'Missing output must be persisted as empty string');
+          } else {
+            assert.equal(nextRan, false);
+            assert.equal(pRun.status, policy === 'fail' ? 'failed' : 'review_failed');
+          }
+        }
+        const audCont = await apiJson(baseUrl, '/api/pipelines', {
+          method: 'POST',
+          body: JSON.stringify({
+            id: 'p34f-aud-cont',
+            name: 'AC',
+            purpose: 'custom',
+            steps: [{ id: 'a1', name: 'A1', stepType: 'audit', agentId: 'p34f-aud-ok', bindingMode: 'fixed', onFailure: 'continue', promptTemplate: '{{input}}' }],
+          }),
+        });
+        assert.equal(audCont.status, 400, 'Audit step with onFailure=continue must stay rejected');
+
+        // 34F-4: Legacy strict-validation contrast (invalid rejected 400, omitted accepted)
+        assert.equal((await apiJson(baseUrl, '/api/pipelines', { method: 'POST', body: JSON.stringify({ id: 'p34f-bad-purp', name: 'BP', purpose: 'general', steps: [{ id: 's1', name: 'S1', stepType: 'work', agentId: 'p34-dev', promptTemplate: 'x' }] }) })).status, 400);
+        assert.equal((await apiJson(baseUrl, '/api/pipelines', { method: 'POST', body: JSON.stringify({ id: 'p34f-bad-onf', name: 'BO', purpose: 'custom', steps: [{ id: 's1', name: 'S1', stepType: 'work', agentId: 'p34-dev', onFailure: 'loop', promptTemplate: 'x' }] }) })).status, 400);
+        const omittedOk = await apiJson(baseUrl, '/api/pipelines', { method: 'POST', body: JSON.stringify({ id: 'p34f-omit-ok', name: 'OO', steps: [{ id: 's1', name: 'S1', stepType: 'work', agentId: 'p34-dev', promptTemplate: 'x' }] }) });
+        assert.equal(omittedOk.status, 201, 'Omitted purpose/onFailure/bindingMode must stay accepted with canonical defaults');
+        assert.equal(omittedOk.data.pipeline.purpose, 'custom');
+        assert.equal(omittedOk.data.pipeline.steps[0].bindingMode, undefined);
+
+        console.log('[test] PASS Scenario 34: P2.1-B1 Alternating Saves, Budget Sync, Mixed Concurrency, Cross-Restart Recovery, Regex/Timeout/Continue Semantics & Validation');
       } finally {
         try { fs.rmSync(ws34, { recursive: true, force: true }); } catch {}
       }

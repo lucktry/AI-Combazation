@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import os from 'node:os';
@@ -14,8 +15,14 @@ const argv = process.argv.slice(2);
 const seedIdx = argv.indexOf('--seed');
 const SEED = seedIdx >= 0 && argv[seedIdx + 1] ? Number(argv[seedIdx + 1]) : 20261222;
 const replayIdx = argv.indexOf('--replay');
-const REPLAY_ID = replayIdx >= 0 ? argv[replayIdx + 1] : null;
-const RUN_MINIMIZER_DEMO = argv.includes('--minimize') || !REPLAY_ID;
+const HAS_REPLAY_FLAG = replayIdx >= 0;
+const REPLAY_ID = HAS_REPLAY_FLAG ? (argv[replayIdx + 1] ?? '') : null;
+const PRINT_DIGESTS = argv.includes('--digests');
+const RUN_MINIMIZER_DEMO = argv.includes('--minimize') || !HAS_REPLAY_FLAG;
+if (HAS_REPLAY_FLAG && (!REPLAY_ID || REPLAY_ID.startsWith('--'))) {
+  console.error('FAIL --replay requires a non-empty caseId argument');
+  process.exit(1);
+}
 
 function mulberry32(seed) {
   let a = seed >>> 0;
@@ -395,24 +402,37 @@ try {
   const wg = reqMod(wgBundle);
   const pe = reqMod(peBundle);
 
-  const rng = mulberry32(SEED);
   const validCases = makeValidCorpus(SEED);
-  const filteredValid = REPLAY_ID ? validCases.filter((c) => c.id === REPLAY_ID) : validCases;
+  validCases.forEach((c, origIdx) => {
+    c.origIdx = origIdx;
+  });
+  const invalidCases = makeInvalidCorpus();
+  const filteredValid = HAS_REPLAY_FLAG ? validCases.filter((c) => c.id === REPLAY_ID) : validCases;
+  const filteredInvalid = HAS_REPLAY_FLAG ? invalidCases.filter((c) => c.id === REPLAY_ID) : invalidCases;
+  if (HAS_REPLAY_FLAG && filteredValid.length + filteredInvalid.length === 0) {
+    console.error(`FAIL unknown replay caseId: ${REPLAY_ID} (seed=${SEED})`);
+    process.exit(1);
+  }
 
   let validPassed = 0;
   let altChainsPassed = 0;
-  for (let idx = 0; idx < filteredValid.length; idx++) {
-    const c = filteredValid[idx];
-    const gShuffled = buildGraphFromCase(c, rng, true);
+  for (const c of filteredValid) {
+    const origIdx = c.origIdx;
+    const caseRng = mulberry32((SEED ^ Math.imul(origIdx + 1, 0x9e3779b1)) >>> 0);
+    const gShuffled = buildGraphFromCase(c, caseRng, true);
     const compiled = wg.compileWorkflowGraphToSteps(gShuffled, { defaultMaxRounds: c.defaultMaxRounds });
     if (!compiled.valid) {
-      console.error(`FAIL valid case ${c.id} (seed=${SEED}). Replay: node tests/workflow-graph-corpus.test.mjs --seed ${SEED} --replay ${c.id}`);
+      console.error(`FAIL valid case ${c.id} (seed=${SEED}, idx=${origIdx}). Replay: node tests/workflow-graph-corpus.test.mjs --seed ${SEED} --replay ${c.id}`);
       console.error('Errors:', compiled.errors);
+      if (argv.includes('--minimize') || HAS_REPLAY_FLAG) {
+        const minG = minimizeFailingGraph(gShuffled, (trial) => !wg.compileWorkflowGraphToSteps(trial, { defaultMaxRounds: c.defaultMaxRounds }).valid);
+        console.error('Minimized real failure graph nodes:', minG.nodes.map((n) => `${n.id}:${n.kind}`));
+      }
       process.exit(1);
     }
     const diffs = formatStructuralDiff(c.steps, compiled.steps);
     if (diffs.length > 0) {
-      console.error(`FAIL structural diff on ${c.id} (seed=${SEED}). Replay: node tests/workflow-graph-corpus.test.mjs --seed ${SEED} --replay ${c.id}`);
+      console.error(`FAIL structural diff on ${c.id} (seed=${SEED}, idx=${origIdx}). Replay: node tests/workflow-graph-corpus.test.mjs --seed ${SEED} --replay ${c.id}`);
       console.error(diffs.join('\n'));
       process.exit(1);
     }
@@ -431,8 +451,10 @@ try {
       if (rejEdge) assert.equal(rejEdge.label, c.customRejectLabel, `${c.id} lost custom reject label`);
     }
 
-    // Alternating edit chain on every 5th case (prompt edit -> insert node -> delete node -> budget sync)
-    if (idx % 5 === 0) {
+    // Alternating edit chain on every 5th case (by original index so --replay matches full run identically)
+    const runAltChain = origIdx % 5 === 0;
+    const insertedId = runAltChain ? `ins_${origIdx}` : null;
+    if (runAltChain) {
       const editedSteps = structuredClone(compiled.steps);
       editedSteps[0].promptTemplate = `UPDATED_PROMPT_${c.id} {{input}}`;
       const sPrompt = wg.syncWorkflowGraphFromSteps(editedSteps, syncedNoop.graph, c.defaultMaxRounds);
@@ -440,7 +462,7 @@ try {
       assert.equal(sPrompt.graph.edges.find((e) => e.source === c.startId).id, c.entryEdgeId);
 
       // Insert a new notify node right before end
-      const inserted = [...editedSteps, { id: `ins_${idx}`, name: 'Inserted', stepType: 'notify', agentId: 'a-ins', bindingMode: 'fixed', promptTemplate: 'INS {{prev_output}}' }];
+      const inserted = [...editedSteps, { id: insertedId, name: 'Inserted', stepType: 'notify', agentId: 'a-ins', bindingMode: 'fixed', promptTemplate: 'INS {{prev_output}}' }];
       const sIns = wg.syncWorkflowGraphFromSteps(inserted, sPrompt.graph, c.defaultMaxRounds);
       assert.equal(sIns.valid, true);
       assert.equal(new Set(sIns.graph.edges.map((e) => e.id)).size, sIns.graph.edges.length, 'Inserted edge IDs must be unique');
@@ -448,8 +470,8 @@ try {
       // Delete inserted node -> edge returns to original topology cleanly without residual edges
       const sDel = wg.syncWorkflowGraphFromSteps(editedSteps, sIns.graph, c.defaultMaxRounds);
       assert.equal(sDel.valid, true);
-      assert.ok(!sDel.graph.nodes.some((n) => n.id === `ins_${idx}`), 'Deleted node must not remain');
-      assert.ok(!sDel.graph.edges.some((e) => e.source === `ins_${idx}` || e.target === `ins_${idx}`), 'Deleted edges must not remain');
+      assert.ok(!sDel.graph.nodes.some((n) => n.id === insertedId), 'Deleted node must not remain');
+      assert.ok(!sDel.graph.edges.some((e) => e.source === insertedId || e.target === insertedId), 'Deleted edges must not remain');
       assert.equal(sDel.graph.edges.find((e) => e.source === c.startId).label, c.entryEdgeLabel);
 
       // Budget sync on loop cases
@@ -463,12 +485,18 @@ try {
       }
       altChainsPassed++;
     }
+    if (HAS_REPLAY_FLAG || PRINT_DIGESTS) {
+      const digest = crypto
+        .createHash('sha256')
+        .update(JSON.stringify({ id: c.id, origIdx, gShuffled, steps: compiled.steps, runAltChain, insertedId }))
+        .digest('hex')
+        .slice(0, 16);
+      console.log(`[corpus] DIGEST ${c.id} idx=${origIdx} alt=${runAltChain} inserted=${insertedId || 'none'} sha256=${digest}`);
+    }
     validPassed++;
   }
 
   // Invalid counterexamples (37 cases)
-  const invalidCases = makeInvalidCorpus();
-  const filteredInvalid = REPLAY_ID ? invalidCases.filter((c) => c.id === REPLAY_ID) : invalidCases;
   let invalidPassed = 0;
   for (const ic of filteredInvalid) {
     const spec = ic.build();
@@ -536,7 +564,7 @@ try {
     });
     const minExecCount = minimized.nodes.filter((n) => n.kind !== 'start' && n.kind !== 'end').length;
     assert.equal(minExecCount, 1, `Minimizer should shrink 8-node fault to 1 node, got ${minExecCount}`);
-    console.log(`[corpus] PASS minimizer self-test: 8 exec nodes -> ${minExecCount} exec node (n5)`);
+    console.log(`[corpus] PASS minimizer-demo (synthetic 8-node fault -> ${minExecCount} exec node n5)`);
   }
 
   // Bounded performance benchmark (Bonus #2)
