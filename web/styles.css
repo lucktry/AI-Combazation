@@ -2766,13 +2766,14 @@ pre,
 
 .wfc-stage {
   position: relative;
-  width: 1600px;
-  height: 900px;
+  min-width: 1600px;
+  min-height: 900px;
 }
 
 .wfc-svg {
   position: absolute;
   inset: 0;
+  overflow: visible;
   pointer-events: none;
 }
 

@@ -270,6 +270,24 @@
       return { x: x + w, y: y + h / 2 };
     }
 
+    function computeStageSize() {
+      let maxX = 1600;
+      let maxY = 900;
+      if (ctx?.graph?.nodes) {
+        for (const n of ctx.graph.nodes) {
+          const x = (Number(n.position?.x) || 0) + 220;
+          const y = (Number(n.position?.y) || 0) + 180;
+          if (x + 360 > maxX) maxX = x + 360;
+          if (y + 260 > maxY) maxY = y + 260;
+        }
+      }
+      if (ctx?.connecting) {
+        if (ctx.connecting.mx + 200 > maxX) maxX = Math.ceil(ctx.connecting.mx + 200);
+        if (ctx.connecting.my + 200 > maxY) maxY = Math.ceil(ctx.connecting.my + 200);
+      }
+      return { w: Math.ceil(maxX), h: Math.ceil(maxY) };
+    }
+
     function buildEdgesSvg() {
       if (!ctx) return '';
       const paths = [];
@@ -311,8 +329,9 @@
           paths.push(`<path class="wfc-edge-temp" d="M ${p1.x} ${p1.y} L ${p2.x} ${p2.y}" />`);
         }
       }
+      const sz = computeStageSize();
       return `
-        <svg class="wfc-svg" width="1600" height="900">
+        <svg class="wfc-svg" width="${sz.w}" height="${sz.h}">
           <defs>
             <marker id="wfc-arrow-fwd" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
               <path d="M 0 0 L 10 5 L 0 10 z" fill="var(--primary)" />
@@ -619,7 +638,7 @@
               </div>
             </div>
             <div class="wfc-center" id="wfcStageWrap" onmousemove="window.workflowCanvas.onStageMouseMove(event)" onmouseup="window.workflowCanvas.onStageMouseUp(event)" ondragover="window.workflowCanvas.onStageDragOver(event)" ondrop="window.workflowCanvas.onStageDrop(event)">
-              <div class="wfc-stage" id="wfcStage" style="transform:scale(${zoom});transform-origin:0 0;">
+              <div class="wfc-stage" id="wfcStage" style="width:${computeStageSize().w}px;height:${computeStageSize().h}px;transform:scale(${zoom});transform-origin:0 0;">
                 ${buildEdgesSvg()}
                 ${nodesHtml}
               </div>
@@ -1158,6 +1177,12 @@
           };
           const el = document.querySelector(`[data-node-id="${CSS.escape(dragState.id)}"]`);
           if (el) { el.style.left = `${n.position.x}px`; el.style.top = `${n.position.y}px`; }
+          const stage = document.getElementById('wfcStage');
+          if (stage) {
+            const sz = computeStageSize();
+            stage.style.width = `${sz.w}px`;
+            stage.style.height = `${sz.h}px`;
+          }
           const svg = document.querySelector('#wfcStage svg.wfc-svg');
           if (svg) svg.outerHTML = buildEdgesSvg();
         }
@@ -1167,6 +1192,9 @@
         if (rect) {
           ctx.connecting.mx = (ev.clientX - rect.left) / zoom;
           ctx.connecting.my = (ev.clientY - rect.top) / zoom;
+          const sz = computeStageSize();
+          stage.style.width = `${sz.w}px`;
+          stage.style.height = `${sz.h}px`;
           const svg = document.querySelector('#wfcStage svg.wfc-svg');
           if (svg) svg.outerHTML = buildEdgesSvg();
         }
