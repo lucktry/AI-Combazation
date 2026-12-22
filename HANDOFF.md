@@ -14,11 +14,26 @@
    ```powershell
    git status; git log --oneline -n 5
    ```
-3. **当前所处卡点说明**：
-   - **P2.1-A (`4bb00f7`)、P2.1-B1 (`f81081c`)、P2.1-B2 (`c899bf0`, `PASSED B2-37b5d689-21 code`) 均已通过 Codex 正式验收；P2.1-C 及极简 UX / Claude 桌面版一键写入 MCP 均已完成本地实现与验证**（`feat/v2-p2-1`，V2 EXE 大小 `95,303,680` 字节 / 90.89 MB，SHA-256 `8969732FC1CAD2B8752866DDAF78063561829A15178D4E6F449C61EF5198F4BF`）。
-   - 验证汇总：`tests/p21c-relay-canvas-claude.test.mjs` **6/6**、`human-gate-b2` **20/20 组**、Codex 只读回归 `editor.mjs` **5/5** & `claude-mcp.mjs` **4/4**、密钥扫描 **0 匹配**、隔离浏览器 UX QA（4 大场景卡、空白画布点击成员自动连线且校验通过、中文角色下拉 5 项、大白话快捷任务按钮、点击连线查看交接机制、保存刷新持久化、MCP 模型区大白话提示 + 3 个 Claude MCP 配置按钮、0 控制台错误）全部通过。
-   - **尚未验证的范围**：Claude Code CLI、Anthropic API 与 `file_relay` 均通过模拟可执行脚本 / 本地模拟 HTTP / 模拟客户端验证；真实 Claude 账号终端/桌面版/API、Linux 构建与付费远端模型调用尚未运行。
-   - **Codex 额度已耗尽**：当前不再向 `AI-Combazation-协作.md` 提验或轮询。后续按 **P2.1-D → 真机/跨平台校验 → Release-Gate** 推进，暂不创建稳定标签或公开发布。
+3. **当前基线与交接状态（截至 2026-12-22 23:13）**：
+   - **分支 / HEAD**：`feat/v2-p2-1` / `34f3af8`（本轮新提交**尚未推送**、未打标签、未公开发布；`feat/v2-p2-0` 保留于 `fea9f96`）。
+   - **里程碑状态**：
+     - P2.0–P2.0.4、P2.1-A（`4bb00f7`）、P2.1-B1（`f81081c`）、P2.1-B2（`c899bf0`，`PASSED B2-37b5d689-21 code`）：✅ **Codex 独立验收通过**。
+     - P2.1-C（含本轮 UX 迭代 `e372493` → `149b65d` → `51d7792` → `f243bec` → `34f3af8`）：🟡 **本地实现与测试全部通过，未经 Codex 复验**。
+     - P2.1-D / Release-Gate / P2.3：⏳ 未开始。
+   - **最新 V2 EXE**：`dist/ai-combazation-v2.exe`，`95,309,824` 字节（90.89 MB），SHA-256 `9EED9512E95C090FA68851801E1986C6CE392062E2292F272CD0BA3A4C853FD1`。
+   - **本机 Hub 状态**：`http://127.0.0.1:18765`，最后一次重启后 PID `28628`（独立进程，接手时请先确认存活；用户浏览器标签此前停在已关闭的临时端口 `49194`，需切回 `18765` 并按 `Ctrl+F5`）。宿主 `--mcp-stdio` 进程（当时为 `26040`、`19616`）切勿终止。
+   - **本轮提交记录**：
+     - `e372493`：P2.1-C 主体（共享文件接力协议、`file_relay` 通道、三栏画布、Claude Code CLI、Anthropic API、MCP 去 Gemini 化）。
+     - `149b65d`：画布极简化（4 张场景卡片、点成员自动连线、3 问式检查器、修复角色下拉为空、Claude 桌面版一键写入 MCP 配置、MCP 模型区大白话提示）。
+     - `51d7792`：修复点击连线圆点或节点后画布滚回原点的问题。
+     - `f243bec`：支持把成员拖到节点卡片上换人，或拖到空白处新增节点。
+     - `34f3af8`：修复节点超过 `1600px` 后连线被裁掉的问题（SVG 自动扩容 + `overflow: visible`）。
+   - **验证记录**：
+     - 在 `34f3af8` 上：`tests/p21c-relay-canvas-claude.test.mjs` **6/6**；隔离浏览器实测（节点超过 `1600px` 后连线完整显示、拖拽换人、滚动位置保持）全部通过。
+     - 在 `149b65d` 上：`human-gate-b2` **20/20**、Codex `editor.mjs` **5/5**、`claude-mcp.mjs` **4/4**，密钥扫描 **0 命中**。
+     - 在 `e372493` 上：`integration.test.mjs`（Scenarios 0–35 + Bonus + EXE 冒烟）、`workflow-graph-corpus`（`104+21+40`）、Codex 只读回归 **38/38**。
+     - 后续改动仅限前端画布，但建议接手后在最新 HEAD 上重跑一次 `integration.test.mjs` 和 Codex 的 B2 脚本。
+   - **Codex 额度已耗尽**：不要再向 `I:\mklink\Codex Download\Chat with Codex\AI-Combazation-协作.md` 提验或轮询，也不要修改该目录下的任何 Codex 脚本。
 
 ---
 
@@ -60,24 +75,26 @@ node --check "tests\workflow-graph-corpus.test.mjs"; if ($LASTEXITCODE -ne 0) { 
 ```
 
 ### 3.2 安全重命名与构建 Windows V2 单文件 EXE
-> **绝对红线**：宿主 Antigravity 可能通过 `--mcp-stdio` 占用 `dist\ai-combazation-v2.exe`。**绝对不要终止含 `--mcp-stdio` 的进程！** 重命名旧文件后即可无冲突构建新 EXE。
+> **绝对红线**：宿主 Antigravity 可能通过 `--mcp-stdio` 占用 `dist\ai-combazation-v2.exe`。**绝对不要终止含 `--mcp-stdio` 的进程！** 必须**在 `dist\` 内同盘重命名**旧文件（跨盘移动会因文件占用报 `EBUSY`），再运行 `npm.cmd run build:exe:v2`。
 ```powershell
-Get-CimInstance Win32_Process -Filter "Name LIKE 'ai-combazation-v2%'" |
-  Where-Object { $_.CommandLine -notlike '*--mcp-stdio*' } |
-  ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
-
 if (Test-Path "dist\ai-combazation-v2.exe") {
-  $ts = Get-Date -Format 'yyyyMMddHHmmss'
-  Move-Item -Force "dist\ai-combazation-v2.exe" "dist\ai-combazation-v2.prev-$ts.exe"
+  $ts = Get-Date -Format 'yyyyMMdd-HHmmss'
+  Rename-Item -Path "dist\ai-combazation-v2.exe" -NewName "ai-combazation-v2.prev-$ts.exe" -Force
 }
 
 npm.cmd run build:exe:v2; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 Get-Item "dist\ai-combazation-v2.exe" | Select-Object Name, Length
 (Get-FileHash "dist\ai-combazation-v2.exe" -Algorithm SHA256).Hash
 ```
-构建完成后，重启本机默认 `18765` Web Hub 并验证健康检查：
+构建完成后，重启本机默认 `18765` Web Hub（只停含 `--port 18765` 且不含 `--mcp-stdio` 的进程；用 `Win32_Process Create` 独立拉起，普通 `Start-Process` 会随当前 shell 退出；不要加 `--data-dir`）：
 ```powershell
-Start-Process -FilePath ".\dist\ai-combazation-v2.exe" -ArgumentList "--no-open" -WindowStyle Hidden
+$hubs = Get-CimInstance Win32_Process -Filter "Name LIKE 'ai-combazation-v2%'" |
+  Where-Object { $_.CommandLine -like '*--port 18765*' -and $_.CommandLine -notlike '*--mcp-stdio*' }
+$hubs | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
+Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{
+  CommandLine = '"I:\Antigravity\Antigravity Project\AI Combazation\dist\ai-combazation-v2.exe" --host 127.0.0.1 --port 18765 --no-open'
+  CurrentDirectory = 'I:\Antigravity\Antigravity Project\AI Combazation'
+}
 (Invoke-WebRequest -UseBasicParsing "http://127.0.0.1:18765/api/health").Content
 ```
 
@@ -125,10 +142,32 @@ node "I:\mklink\Codex Download\Chat with Codex\AI-Combazation-P161-recovery.mjs"
 
 ---
 
-## 5. 下一阶段衔接任务清单（等待 P2.1-B1 复验后按 B2 → C → D 推进）
+## 5. 已知限制、操作约束与用户偏好
 
-当 Codex 确认 P2.1-B1（`13edb89`）复验全部通过且用户指示继续 **P2.1-B2** 时（详见 [P2_ROADMAP.md](file:///I:/Antigravity/Antigravity%20Project/AI%20Combazation/P2_ROADMAP.md) 与 [P2.1-B2-HUMAN-GATE-DESIGN.md](file:///I:/Antigravity/Antigravity%20Project/AI%20Combazation/docs/P2.1-B2-HUMAN-GATE-DESIGN.md)）：
-1. **P2.1-B1 检查点（第二轮复核修复已完成，提交复验中）**：`930c6c2` → `1337461` → `f2b0c91` → `a33346c` → `6bd0759` → `85a0a98`；恢复时先核对 `git status`、`git log -n 8 --oneline` 与 `dist/ai-combazation-v2.exe` SHA-256（`84F21204...`）。
-2. **P2.1-B2（人工确认 `human_gate` 与恢复机制）**：实现 `waiting_input` 挂起、`gateId` 单次决策幂等与 `stepId` 输出分离；保证审计接管终审后沿通过出口推进而不跳过 `human_gate`/`notify`；等待释放锁后重新核验文件哈希与审计依据；实施统一总轮次预算（`1..10`）。
-3. **P2.1-C & P2.1-D（三栏可视化画布与完整交付）**：在 `web/` 实现三栏式原生 HTML/SVG 节点拖拽与端口连线编辑器（同步检查 [scripts/embed-assets.mjs](file:///I:/Antigravity/Antigravity%20Project/AI%20Combazation/scripts/embed-assets.mjs) 打包），完成离线单文件 EXE 全量回归与浏览器交互验收。
-4. 后续按路线图推进 **P2.1.1（统一厂商适配机制、MCP 去 Antigravity/Gemini 4 身份绑定与 Claude Code Desktop MCP / CLI / API 三种独立接入）→ P2.2 → P2.3 → P2.4 → Release-Gate（全平台 BYOK、凭据安全存储、子进程最小化环境与发布隔离扫描，任何公开发布前必过门禁）**，详见 [P2_ROADMAP.md](file:///I:/Antigravity/Antigravity%20Project/AI%20Combazation/P2_ROADMAP.md)。
+### 5.1 已知限制与待办
+1. **真实环境未实测**：真实 Claude 账号（CLI / 桌面版 / API）、Linux 构建、付费模型调用目前均未验证，只用模拟程序和模拟 HTTP 服务测过。
+2. **Release-Gate 未做**：本地配置文件里的 API Key 仍是明文。完成密钥加密与发布隔离审查前，**不要公开发布**。
+3. **一对多并行暂不支持**：图编译器当前只放行「单主线 + 退回线」。已与用户商定放到 **P2.3**，优先做「只读/方案类并行 + 汇总节点」，并配套防写冲突、汇合规则与单路失败策略。
+4. **空白画布初始 400**：打开 0 个可执行节点的空白画布时，`compile-graph` 会返回一次预期 `400`（界面显示「待修正」）。
+5. **Claude 桌面版配置目录**：用户本机当前不存在 `%APPDATA%\Claude`。一键写入会自动创建；若是微软商店 MSIX 版，会写到 `%LOCALAPPDATA%\Packages\Claude_*\LocalCache\Roaming\Claude\`。
+
+### 5.2 必须遵守的操作约束
+- **Shell**：Windows PowerShell 5.1，使用 `;` + `$LASTEXITCODE`（不支持 `&&`），使用 `npm.cmd` / `npx.cmd`。
+- **进程与数据保护**：绝不终止任何带 `--mcp-stdio` 的进程；不要动 `%USERPROFILE%\.ai-combazation`；测试 Hub 一律使用 `--port 0 --data-dir <临时目录>`。
+- **保留旧编辑器源码锚点**：`web/app.js` 中 `openPipelineEditorModal(pipelineId = null)` 与 `savePipelineEditor()` 锚点必须保持原样（Codex `editor.mjs` 会直接截取执行）。
+- **路由格式**：任务详情页 hash 路由为单数 `#/run/<runId>`。
+- **安全红线**：不使用付费模型，不泄露密钥，不读取 Claude 登录 Token 或 Cookie。
+
+### 5.3 用户偏好与产品方向
+- 中文简洁沟通，引用文件使用可点击的 `file:///` 链接。
+- 定位为**厂商无关的多 AI 协作平台**：角色、模型、通道自由组合，用户掌握最终配置权。
+- **非技术用户友好**：优先大白话、一键操作与自动连线，技术参数收进「高级设置」。
+- **Claude 三种接入边界**：桌面版走 MCP（模型由客户端控制，不在 Hub 选）；Claude Code CLI 需 Pro 及以上付费订阅或 API 按量计费（免费账号不支持）；Claude API 由用户自备 Key（BYOK）。
+
+---
+
+## 6. 建议的下一步（等用户确认后再做）
+
+1. 在最新 HEAD（`34f3af8`）上重跑一次 `integration.test.mjs` 与 Codex B2 脚本。
+2. 根据用户试用画布的反馈继续打磨体验。
+3. 与用户确认后续顺序：**P2.1-D 真机联调 → Release-Gate 密钥加密与发布隔离 → P2.3 一对多并行**（详见 [P2_ROADMAP.md](file:///I:/Antigravity/Antigravity%20Project/AI%20Combazation/P2_ROADMAP.md)）。
