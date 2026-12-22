@@ -8225,6 +8225,10 @@
                           <input type="number" class="input input-sm" min="1" max="10" value="${st.maxRounds ?? ed.defaultMaxRounds ?? 3}" oninput="window.appUI.setPipelineStepField(${idx}, 'maxRounds', Number(this.value) || 3)" />
                         </div>
                       </div>
+                      <div class="field-group" style="margin-top:6px;">
+                        <label class="field-label">审批说明（可选，原样保留）</label>
+                        <textarea id="wfStepPrompt_${idx}" class="input" rows="2" placeholder="可选：提示人工确认时重点核查的交付物说明..." oninput="window.appUI.setPipelineStepField(${idx}, 'promptTemplate', this.value)">${escapeHtml(st.promptTemplate || '')}</textarea>
+                      </div>
                     `
                         : `
                     <div class="advanced-grid">
@@ -8372,8 +8376,18 @@
         defaultMaxRounds: Number(ed.defaultMaxRounds) || 3,
         defaultAutoFinalFix: Boolean(ed.defaultAutoFinalFix),
         defaultMaxFinalFixRounds: ed.defaultAutoFinalFix
-          ? Math.min(5, Math.max(1, Number(ed.defaultMaxFinalFixRounds) || 2))
-          : 0,
+          ? Math.min(
+              5,
+              Math.max(
+                1,
+                Number.isFinite(Number(ed.defaultMaxFinalFixRounds)) && Number(ed.defaultMaxFinalFixRounds) > 0
+                  ? Math.trunc(Number(ed.defaultMaxFinalFixRounds))
+                  : 2
+              )
+            )
+          : Number.isFinite(Number(ed.defaultMaxFinalFixRounds)) && Number(ed.defaultMaxFinalFixRounds) >= 0
+            ? Math.min(5, Math.trunc(Number(ed.defaultMaxFinalFixRounds)))
+            : 0,
         defaultTimeoutSec: payloadTimeout,
         defaultTestCommand: (ed.defaultTestCommand || '').trim() || undefined,
         defaultRoles: ed.defaultRoles && Object.keys(ed.defaultRoles).length > 0 ? ed.defaultRoles : undefined,
@@ -8382,12 +8396,15 @@
           if (s.stepType === 'human_gate') {
             const target = (s.loopTargetStepId || '').trim() || undefined;
             return {
+              ...s,
               id: (s.id || '').trim(),
               name: (s.name || '').trim(),
               stepType: 'human_gate',
-              promptTemplate: '',
+              agentId: typeof s.agentId === 'string' ? s.agentId.trim() : '',
+              promptTemplate: typeof s.promptTemplate === 'string' ? s.promptTemplate : '',
               loopTargetStepId: target,
               maxRounds: target ? Number(s.maxRounds) || ed.defaultMaxRounds || 3 : undefined,
+              timeoutSec: s.timeoutSec ? Number(s.timeoutSec) : undefined,
             };
           }
           return {

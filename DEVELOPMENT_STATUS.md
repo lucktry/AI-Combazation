@@ -1,6 +1,6 @@
 # AI Combazation 开发状态报告（DEVELOPMENT_STATUS）
 
-> 更新时间：2026-12-22 | 当前分支：`feat/v2-p2-1` | 所属基线：P2.0.4 (`fea9f96`) → P2.1-A (`4bb00f7`, ✅ 已验收) → Release-Gate 文档 (`684faea`) → P2.1-B1 (`f81081c`, ✅ 已验收) → P2.1-B2 设计 (`a891e57`, ✅ 已批准) → P2.1-B2 实现及 Codex 复验修复（提交等待 Codex 终验）
+> 更新时间：2026-12-22 | 当前分支：`feat/v2-p2-1` | 所属基线：P2.0.4 (`fea9f96`) → P2.1-A (`4bb00f7`, ✅ 已验收) → Release-Gate 文档 (`684faea`) → P2.1-B1 (`f81081c`, ✅ 已验收) → P2.1-B2 设计 (`a891e57`, ✅ 已批准) → P2.1-B2 实现及编辑器无损保存修复（提交等待 Codex 终验）
 
 ---
 
@@ -16,7 +16,7 @@
 | **稳定前提基线** | `29db5ac` / `fea9f96`（P2.0.4）、`4bb00f7`（P2.1-A）、`f81081c`（P2.1-B1） |
 | **前期里程碑标签** | `v1.0.0` (`1f1db90`)、`v2.0-p1.6.2` (`2839c11`)（P2.0.2–P2.1 暂未创建稳定标签或公开发布，待 Release-Gate 与全阶段验收） |
 | **V2 单文件产物** | `dist/ai-combazation-v2.exe` |
-| **产物大小 / SHA-256** | `95,143,936` 字节（90.74 MB） / `840DC398DB8C7A82661EE968D75A990060B2B852D2F8688F71B9DAB4D7B41FBB` |
+| **产物大小 / SHA-256** | `95,145,472` 字节（90.74 MB） / `3D74C753C957C04CA9736C322A7F3114E60D9E360FF880903D9FDD627715B417` |
 | **本机 Hub 运行状态** | 未改动默认 `18765` Hub、试用 `18800` Hub 与宿主 `--mcp-stdio` 进程；全部测试与浏览器验收均在独立 `--port` / `--data-dir` 隔离运行 |
 
 ---
@@ -111,17 +111,17 @@
 
 ---
 
-## 8. 最新实测验证结果（对应 P2.1-B2 第二轮修复与 V2 EXE `840DC398...`）
+## 8. 最新实测验证结果（对应 P2.1-B2 无损保存修复与 V2 EXE `3D74C753...`）
 
 | 验证项 | 命令 / 对象 | 结果 | 详情 |
 |---|---|---|---|
 | **TypeScript 类型检查** | `npx.cmd tsc --noEmit` | ✅ **0 错误** | 覆盖全部 `src/**/*.ts` |
 | **JS 语法检查** | `node --check web/app.js; tests/human-gate-b2.test.mjs; tests/workflow-graph-corpus.test.mjs; tests/integration.test.mjs` | ✅ **通过** | 全部 exit 0 |
-| **Codex B2 独立脚本（4 份，只读）** | `P21B2-gate` (`8/8`) + `P21B2-edges` (`8/8`) + `P21B2-crash` (`10/10`) + `P21B2-resume` (`3/3`) | ✅ **29/29 全通过（0 不一致）** | 覆盖 Window #8 尾节点 `completed`、中间节点 `completed`、`reject` `committed+preparing`、`>500` 条记录 `decision_recorded` 扫描 |
-| **P2.1-B2 全量专项套件** | `node tests/human-gate-b2.test.mjs` | ✅ **19/19 组通过** | 覆盖 `B2-01..B2-27` |
+| **Codex B2 独立脚本（5 份，只读）** | `P21B2-gate` (`8/8`) + `P21B2-edges` (`8/8`) + `P21B2-crash` (`10/10`) + `P21B2-resume` (`3/3`) + `P21B2-editor` (`5/5`) | ✅ **34/34 全通过（0 不一致）** | 含无改动保存 `human_gate` 说明、`defaultMaxFinalFixRounds=2`、图结构与版本号 `v1->1` 保持不变 |
+| **P2.1-B2 全量专项套件** | `node tests/human-gate-b2.test.mjs` | ✅ **20/20 组通过** | 覆盖 `B2-01..B2-28`（含 `B2-28` 编辑器无损往返） |
 | **图编译器语料库** | `node tests/workflow-graph-corpus.test.mjs --seed 20261222` | ✅ **104/104 + 21 + 40/40** | 含无成员 `human_gate` 往返 |
 | **官方全量集成测试** | `node tests/integration.test.mjs` | ✅ **Scenarios 0–35 + Bonus + EXE 冒烟/单实例** | 含 `34D-2` 与 Scenario 35 |
-| **隔离无头浏览器 QA** | 隔离新 V2 EXE | ✅ **全部通过** | 审批卡片（退回→新 `gateId`→批准完成、`clipboard_relay` 隔离）+ 旧版编辑器 `human_gate` 识别与退回边保留；0 控制台报错、0 HTTP 4xx/5xx |
+| **隔离无头浏览器 QA** | 隔离 V2 EXE | ✅ **全部通过** | 审批卡片 + 旧版编辑器 `human_gate` 识别与退回边保留；0 控制台报错、0 HTTP 4xx/5xx |
 | **密钥扫描** | `git grep` + `dist/bundle.cjs` | ✅ **0 命中** | 未发现泄露凭据 |
 | **Codex 浏览器圆桌实测** | `AI-Combazation-P21A-ui.mjs`（`http://127.0.0.1:58036/#/home`） | ✅ **1/1 通过 (`Mismatches: 0/1`, 0 控制台/网络报错)** | 工作台三下拉默认显示 `qa-arch / qa-aud / qa-coord`，按序完成 `run_1e4d1eb23fd2` |
 | **图编译器语料库与确定性重放** | `node tests/workflow-graph-corpus.test.mjs --seed 20261222` | ✅ **104/104 合法 + 21 链 + 37/37 异常通过** | `gen-041` (`alt=true`) 单跑与全跑 SHA-256 一致（`c2af232980ce05da`）；未知/缺参 `--replay` 非零退出；演示缩减器与真实失败缩减已明确区分 |

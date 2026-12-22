@@ -1,6 +1,6 @@
 # AI Combazation P2 演进路线图与设计规范（P2_ROADMAP）
 
-> 说明：P2 总体方案与分段节奏已根据 Codex 独立审查（`AI-Combazation-P21-review-fea9f96.md`）修订：P2.0.4 稳定基线保留于 `feat/v2-p2-0` (`fea9f96`)；P2.1 拆分为 **P2.1-A → P2.1-B1 → P2.1-B2 → P2.1-C → P2.1-D**，后续接 **P2.1.1 → P2.2 → P2.3 → P2.4 → Release-Gate**。**当前 P2.1-A（`4bb00f7`）与 P2.1-B1（`f81081c`）均已验收通过；P2.1-B2 设计已批准（`a891e57`）、Stage 2 实现与全量验证已完成（`a89fc9b` → `af92ff4` → `6253ba8`），等待 Codex 独立复验后方可启动 P2.1-C。**
+> 说明：P2 总体方案与分段节奏已根据 Codex 独立审查（`AI-Combazation-P21-review-fea9f96.md`）修订：P2.0.4 稳定基线保留于 `feat/v2-p2-0` (`fea9f96`)；P2.1 拆分为 **P2.1-A → P2.1-B1 → P2.1-B2 → P2.1-C → P2.1-D**，后续接 **P2.1.1 → P2.2 → P2.3 → P2.4 → Release-Gate**。**当前 P2.1-A（`4bb00f7`）与 P2.1-B1（`f81081c`）均已验收通过；P2.1-B2 设计已批准（`a891e57`）、实现与编辑器无损保存修复已完成，等待 Codex 终验后方可启动 P2.1-C。**
 
 ---
 

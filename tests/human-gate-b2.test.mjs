@@ -1256,6 +1256,62 @@ async function main() {
           void log27;
         }
       });
+      // B2-28: Lossless legacy editor round-trip (preserve human_gate promptTemplate, valid optional fields, graph edges & retained defaultMaxFinalFixRounds)
+      await runCase('B2-28', 'legacy editor lossless save preserves human_gate promptTemplate, graph edges, and retained final-fix budget', async () => {
+        const vm = require('node:vm');
+        const { isDeepStrictEqual } = require('node:util');
+        const d = makeTempDir('comb-b2-28-data-');
+        let h = spawnHub(d);
+        try {
+          const u = await waitForUrl(h);
+          await setMockCliAgent(u, 'e28-dev', 'E28Dev', '开发者', 'console.log("ok")');
+          const appSrc = fs.readFileSync(path.join(rootDir, 'web', 'app.js'), 'utf8');
+          const start = appSrc.indexOf('state.pipelineEditor = existing', appSrc.indexOf('openPipelineEditorModal(pipelineId = null)'));
+          const end = appSrc.indexOf('error:', start);
+          const save = appSrc.indexOf('const rawTimeout =', appSrc.indexOf('async savePipelineEditor()'));
+          const done = appSrc.indexOf('ed.saving = true;', save);
+          assert.ok(start > 0 && end > start && save > end && done > save, 'Legacy editor source anchors must exist');
+          const makePayload = new vm.Script(
+            'const state={};' + appSrc.slice(start, end) + 'error:""}:null; const ed=state.pipelineEditor;' + appSrc.slice(save, done) + 'JSON.stringify(payload)'
+          );
+          const gBase = {
+            schemaVersion: 1,
+            viewport: { x: 12, y: 24, zoom: 1.1 },
+            nodes: [
+              { id: '__start__', kind: 'start', name: 'Start', position: { x: 0, y: 0 } },
+              { id: 'dev', kind: 'work', name: 'Dev', position: { x: 200, y: 0 }, agentId: 'e28-dev', bindingMode: 'fixed', promptTemplate: '{{input}}' },
+              { id: 'gate', kind: 'human_gate', name: 'Gate', position: { x: 400, y: 0 }, promptTemplate: '确认这次交付物' },
+              { id: '__end__', kind: 'end', name: 'End', position: { x: 600, y: 0 } },
+            ],
+            edges: [
+              { id: 'e0', source: '__start__', sourcePort: 'out', target: 'dev', targetPort: 'in' },
+              { id: 'e1', source: 'dev', sourcePort: 'out', target: 'gate', targetPort: 'in' },
+              { id: 'e2', source: 'gate', sourcePort: 'approve', target: '__end__', targetPort: 'in' },
+              { id: 'e3', source: 'gate', sourcePort: 'reject', target: 'dev', targetPort: 'in', maxRounds: 2 },
+            ],
+          };
+          const created = await createPipeline(u, {
+            id: 'e28-wf',
+            name: 'E28',
+            purpose: 'custom',
+            defaultMaxRounds: 2,
+            defaultAutoFinalFix: false,
+            defaultMaxFinalFixRounds: 2,
+            graph: gBase,
+          });
+          const payload = JSON.parse(makePayload.runInNewContext({ existing: structuredClone(created) }, { timeout: 1000 }));
+          const upd = await apiJson(u, `/api/pipelines/${created.id}`, { method: 'PUT', body: JSON.stringify(payload) });
+          assert.equal(upd.status, 200);
+          assert.equal(upd.data.layoutOnly, true, 'Unchanged legacy editor save must stay layoutOnly=true');
+          assert.equal(upd.data.pipeline.version, created.version, 'Unchanged save must NOT bump execution version');
+          assert.equal(upd.data.pipeline.steps[1].promptTemplate, '确认这次交付物');
+          assert.equal(upd.data.pipeline.defaultMaxFinalFixRounds, 2);
+          assert.ok(isDeepStrictEqual(upd.data.pipeline.graph, created.graph), 'Graph must stay identical on unchanged save');
+        } finally {
+          await stopHub(h);
+          rmDirSafe(d);
+        }
+      });
     } finally {
       await stopHub(mainHub);
       rmDirSafe(mainData);
