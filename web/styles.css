@@ -2530,3 +2530,58 @@ pre,
   overflow-y: auto;
   line-height: 1.5;
 }
+
+/* P2.1-B2: Minimal Human Gate Approval Card */
+.human-gate-card {
+  border-color: var(--warning);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.human-gate-card.invalidated {
+  border-color: var(--error);
+}
+
+.human-gate-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.human-gate-banner {
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--warning-soft);
+  color: var(--text);
+  font-size: 12.5px;
+}
+
+.human-gate-banner.info {
+  background: var(--info-soft);
+}
+
+.human-gate-banner.error {
+  background: var(--error-soft);
+}
+
+.human-gate-facts {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 8px;
+}
+
+.human-gate-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.human-gate-abort-btn {
+  color: var(--error);
+  border-color: var(--error-soft);
+}

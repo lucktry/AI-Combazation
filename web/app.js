@@ -870,6 +870,13 @@
         };
       }
       case 'waiting_input':
+        if (run.waitingSource === 'human_gate') {
+          return {
+            label: run.humanGate?.status === 'decision_recorded' ? '门禁核验中' : '等待人工确认',
+            badge: 'badge-warning',
+            dot: 'dot-warning',
+          };
+        }
         return { label: '等待人工处理', badge: 'badge-warning', dot: 'dot-warning' };
       case 'completed':
         if (run.forceApproved) return { label: '人工强制放行', badge: 'badge-warning', dot: 'dot-warning' };
@@ -2407,21 +2414,23 @@
           m.round === run.round
       );
     const frozenStepBinding = findFrozenForStep();
-    const currentAgentId =
-      (run.errorInfo?.failedAgentId) ||
-      (run.lastFailure?.stepId === currentStepId && run.lastFailure?.round === run.round
-        ? run.lastFailure?.agentId
-        : '') ||
-      (stepPhase === 'preparing'
-        ? frozenStepBinding?.agentId ||
-          (snap?.steps || []).find((s) => s.id === currentStepId)?.agentId ||
-          ''
-        : sameStepExec?.agentId ||
-          sameStepDispatch?.toAgentId ||
-          frozenStepBinding?.agentId ||
-          (snap?.steps || []).find((s) => s.id === currentStepId)?.agentId ||
-          '');
+    const currentStepMeta = (snap?.steps || []).find((s) => s.id === currentStepId);
+    const isCurrentHumanGate = currentStepMeta?.stepType === 'human_gate';
+    const currentAgentId = isCurrentHumanGate
+      ? ''
+      : (run.errorInfo?.failedAgentId) ||
+        (run.lastFailure?.stepId === currentStepId && run.lastFailure?.round === run.round
+          ? run.lastFailure?.agentId
+          : '') ||
+        (stepPhase === 'preparing'
+          ? frozenStepBinding?.agentId || currentStepMeta?.agentId || ''
+          : sameStepExec?.agentId ||
+            sameStepDispatch?.toAgentId ||
+            frozenStepBinding?.agentId ||
+            currentStepMeta?.agentId ||
+            '');
     const currentAgent = currentAgentId ? getAgent(currentAgentId) : null;
+    const currentActorLabel = isCurrentHumanGate ? '人工确认' : currentAgent?.name || currentAgentId;
 
     const stages = buildDynamicStages(run);
     const stageStateLabel = {
@@ -2476,7 +2485,7 @@
               </div>
               <div class="meta-strip" style="margin-top:8px;">
                 <span class="meta-item">${icon('folder', 'svg-icon-sm')}<span>${escapeHtml(run.workspaceDir || '未指定独立项目目录')}</span></span>
-                <span class="meta-item">${icon('users', 'svg-icon-sm')}<span>当前成员：${escapeHtml(currentAgent?.name || currentAgentId)}</span></span>
+                <span class="meta-item">${icon('users', 'svg-icon-sm')}<span>当前成员：${escapeHtml(currentActorLabel || '未指定')}</span></span>
                 <span class="meta-item">${icon('refresh', 'svg-icon-sm')}<span>第 ${run.round || 1} / ${run.maxRounds || 1} 轮</span></span>
                 <span class="meta-item">${icon('clock', 'svg-icon-sm')}<span>累计耗时：${escapeHtml(elapsedText)}</span></span>
                 <span class="meta-item"><span>最后活动：${escapeHtml(formatRelativeTime(run.updatedAt))}</span></span>
@@ -2622,7 +2631,7 @@
                   <div style="display:flex;flex-wrap:wrap;gap:12px;align-items:center;font-size:12.5px;">
                     <span><strong>${runCaps.purpose === 'roundtable' ? '圆桌轮次' : '常规开发'}：</strong>第 ${run.round || 1} / ${run.maxRounds || 1} 轮</span>
                     ${runCaps.supportsAutoFinalFix ? `<span><strong>自动收尾：</strong>${escapeHtml(finalStatusText)}</span>` : ''}
-                    <span><strong>当前执行：</strong>${escapeHtml(currentAgent?.name || currentAgentId)}（${escapeHtml(currentStatusHint)}）</span>
+                    <span><strong>当前执行：</strong>${escapeHtml(currentActorLabel || '未指定')}（${escapeHtml(currentStatusHint)}）</span>
                     <span><strong>下一阶段：</strong>${escapeHtml(nextStageText)}</span>
                     ${run.stopAfterCurrentRound ? `<span class="badge badge-warning">已设定本轮后停止</span>` : ''}
                     ${run.skipToManualReview ? `<span class="badge badge-warning">待进入人工验收</span>` : ''}
@@ -2866,6 +2875,104 @@
         `;
               })()
             : ''
+        }
+
+        <!-- HUMAN GATE APPROVAL CARD (P2.1-B2: strictly waitingSource === 'human_gate') -->
+        ${
+          run.status === 'waiting_input' && run.waitingSource === 'human_gate' && run.humanGate
+            ? (() => {
+                const hg = run.humanGate;
+                const basis = hg.artifactBasis || {};
+                const changed = Array.isArray(basis.changedFiles) ? basis.changedFiles : [];
+                const isVerifying = hg.status === 'decision_recorded';
+                const isBusy = Boolean(state.humanGateBusyId === hg.gateId);
+                const disableActions = isBusy || isVerifying;
+                const remainingBudget = Math.max(0, (run.maxRounds || 1) - (run.round || 1));
+                const testSummary = basis.lastTestCommand
+                  ? `${basis.lastTestCommand}（退出码 ${basis.lastTestExitCode ?? '未知'}）`
+                  : '未记录自动测试';
+                const auditSummary = basis.lastAuditVerdict
+                  ? `${basis.lastAuditVerdict}${basis.lastAuditExecutionId ? ` · ${basis.lastAuditExecutionId}` : ''}`
+                  : '未记录 AI 审计结论';
+                return `
+                  <div class="card human-gate-card" data-human-gate-card="true" data-gate-id="${escapeHtml(hg.gateId)}">
+                    <div class="human-gate-head">
+                      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                        <span class="badge badge-warning">${isVerifying ? '核验中' : '待人工确认'}</span>
+                        <strong>${escapeHtml(hg.stepName || hg.stepId)}</strong>
+                        <span class="muted" style="font-size:12px;">第 ${hg.round || run.round || 1} / ${run.maxRounds || 1} 轮（剩余可返工 ${remainingBudget} 轮）</span>
+                      </div>
+                      <span class="subtle mono" style="font-size:11.5px;">${escapeHtml(hg.gateId)}</span>
+                    </div>
+                    ${
+                      isVerifying
+                        ? `<div class="human-gate-banner info">已记录决定（${escapeHtml(hg.decision?.action || '')}），正在重新加锁并核验工作区成果摘要，请稍候...</div>`
+                        : `<div class="human-gate-banner">已释放工作区目录锁等待人工确认；批准提交前将重新校验全部文件 SHA-256 摘要，如期间成果发生改动将自动作废旧批准。</div>`
+                    }
+                    <div class="human-gate-facts">
+                      <div class="fact-box">
+                        <div class="fact-label">变更文件</div>
+                        <div class="fact-val">${changed.length} 个（快照共 ${basis.fileCount ?? 0} 项）</div>
+                      </div>
+                      <div class="fact-box">
+                        <div class="fact-label">最近测试结果</div>
+                        <div class="fact-val" style="font-size:12.5px;">${escapeHtml(testSummary)}</div>
+                      </div>
+                      <div class="fact-box">
+                        <div class="fact-label">最近 AI 审计</div>
+                        <div class="fact-val" style="font-size:12.5px;">${escapeHtml(auditSummary)}</div>
+                      </div>
+                    </div>
+                    ${
+                      changed.length > 0
+                        ? `<details class="collapsible-tech"><summary>查看变更文件列表（${changed.length}）</summary><pre class="code-block">${escapeHtml(changed.slice(0, 60).join('\n'))}${changed.length > 60 ? `\n... 其余 ${changed.length - 60} 个文件` : ''}</pre></details>`
+                        : ''
+                    }
+                    <div class="field-group" style="margin-top:4px;">
+                      <label class="field-label" for="humanGateNote_${escapeHtml(hg.gateId)}">人工批注（可选）</label>
+                      <textarea id="humanGateNote_${escapeHtml(hg.gateId)}" class="textarea" rows="3" placeholder="填写审核意见、批准说明或退回修改要求..." ${disableActions ? 'disabled' : ''}>${escapeHtml(hg.decision?.note || '')}</textarea>
+                    </div>
+                    <div class="human-gate-actions">
+                      <button type="button" class="btn btn-primary btn-sm" data-gate-action="approve" ${disableActions ? 'disabled' : ''} onclick="window.appUI.submitHumanGateDecision(${jsArg(run.id)}, ${jsArg(hg.gateId)}, 'approve')">批准并继续</button>
+                      ${
+                        hg.hasRejectEdge
+                          ? `<button type="button" class="btn btn-secondary btn-sm" data-gate-action="reject" ${disableActions ? 'disabled' : ''} onclick="window.appUI.submitHumanGateDecision(${jsArg(run.id)}, ${jsArg(hg.gateId)}, 'reject')">退回修改</button>`
+                          : ''
+                      }
+                      <button type="button" class="btn btn-secondary btn-sm human-gate-abort-btn" data-gate-action="abort" ${isBusy ? 'disabled' : ''} onclick="window.appUI.submitHumanGateDecision(${jsArg(run.id)}, ${jsArg(hg.gateId)}, 'abort')">中止任务</button>
+                    </div>
+                  </div>
+                `;
+              })()
+            : run.status === 'review_failed' &&
+                run.humanGate &&
+                (run.humanGate.status === 'invalidated' || run.humanGate.postCommitVerificationFailed)
+              ? (() => {
+                  const hg = run.humanGate;
+                  const reason =
+                    hg.postCommitVerificationFailed?.reason ||
+                    hg.invalidatedReason ||
+                    '工作区成果已发生变化或基线缺失，原批准依据已失效，禁止继续放行。';
+                  const changed = hg.postCommitVerificationFailed?.changedFiles || [];
+                  return `
+                    <div class="card human-gate-card invalidated" data-human-gate-invalidated="true">
+                      <div class="human-gate-head">
+                        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                          <span class="badge badge-error">${hg.postCommitVerificationFailed ? '提交后复核阻断' : '门禁批准已作废'}</span>
+                          <strong>${escapeHtml(hg.stepName || hg.stepId)}</strong>
+                        </div>
+                        <span class="subtle mono" style="font-size:11.5px;">${escapeHtml(hg.gateId)}</span>
+                      </div>
+                      <div class="human-gate-banner error">${escapeHtml(reason)}</div>
+                      ${
+                        changed.length > 0
+                          ? `<details class="collapsible-tech"><summary>发生变化的路径（${changed.length}）</summary><pre class="code-block">${escapeHtml(changed.slice(0, 40).join('\n'))}</pre></details>`
+                          : ''
+                      }
+                    </div>
+                  `;
+                })()
+              : ''
         }
 
         <!-- PENDING MANUAL / BRIDGE / CLIPBOARD TASK CARD (Preserves all 6+1 adapters) -->
@@ -6660,6 +6767,31 @@
         showToast('已复制提示词到系统剪贴板', 'success');
       } catch (err) {
         showToast(err.message, 'error');
+      }
+    },
+
+    async submitHumanGateDecision(runId, gateId, action) {
+      if (state.humanGateBusyId === gateId) return;
+      const noteEl = document.getElementById(`humanGateNote_${gateId}`);
+      const note = noteEl ? noteEl.value : '';
+      state.humanGateBusyId = gateId;
+      renderCurrentPage();
+      try {
+        const res = await api(
+          `/api/runs/${encodeURIComponent(runId)}/gates/${encodeURIComponent(gateId)}/decide`,
+          {
+            method: 'POST',
+            body: JSON.stringify({ action, note }),
+          }
+        );
+        const label =
+          action === 'approve' ? '已提交批准并开始核验成果' : action === 'reject' ? '已提交退回修改决定' : '已中止任务';
+        showToast(res?.idempotent ? '该决定已提交（幂等响应）' : label, 'success');
+      } catch (err) {
+        showToast(err.message || '门禁操作失败', 'error');
+      } finally {
+        state.humanGateBusyId = null;
+        await refreshStateSilent();
       }
     },
 
