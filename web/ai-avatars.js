@@ -1,13 +1,15 @@
 /* ==========================================================================
-   AI Combazation — Original Offline Anime-Style AI Persona Avatars
-   100% original crafted SVG illustrations (zero external URLs / zero downloads).
+   AI Combazation — Unified Offline AI Persona Avatars, Local Artwork Pack,
+   Per-Character Face Framing, Full Portrait & Third-Party Attribution Viewer.
+   Priority: 1) User Custom Upload  2) Optional Local Offline Artwork Pack
+             3) Project Original Offline SVG Fallback (ordinary build / unknown)
    Visual appearance only: never changes role, model, adapter, or dispatch.
    ========================================================================== */
 (function () {
   'use strict';
 
   const PERSONA_META = {
-    codex: {
+    gpt: {
       label: 'GPT / Codex 拟人',
       accent: '#34d399',
       bgA: '#0b2926',
@@ -175,9 +177,61 @@
     },
   };
 
-  const uriCache = new Map();
+  // Extended persona labels for all 11 vendors (unknown/non-pack falls back to original SVG)
+  const EXTENDED_LABELS = {
+    gpt: 'GPT / Codex 娘',
+    codex: 'GPT / Codex 娘',
+    gemini: 'Gemini 娘',
+    claude: 'Claude 娘',
+    deepseek: 'DeepSeek 娘',
+    glm: 'GLM 娘',
+    grok: 'Grok 娘',
+    kimi: 'Kimi 娘',
+    llama: 'Llama 娘',
+    minimax: 'MiniMax 娘',
+    qwen: 'Qwen 娘',
+    seed: 'Seed / 豆包娘',
+    generic: '通用 AI 拟人',
+  };
 
-  function escAttr(v) {
+  // Per-character CSS face framing for the 11 full-body artworks so avatars focus cleanly on faces
+  const FACE_FRAMING = {
+    gpt: { pos: '49% 11%', origin: '49% 16%', scale: 1.75 },
+    gemini: { pos: '50% 12%', origin: '50% 18%', scale: 1.65 },
+    claude: { pos: '50% 6%', origin: '50% 12%', scale: 1.9 },
+    deepseek: { pos: '49% 10%', origin: '49% 16%', scale: 1.7 },
+    glm: { pos: '51% 10%', origin: '51% 16%', scale: 1.85 },
+    grok: { pos: '57% 17%', origin: '57% 23%', scale: 1.85 },
+    kimi: { pos: '51% 10%', origin: '51% 16%', scale: 1.85 },
+    llama: { pos: '49% 13%', origin: '49% 13%', scale: 2.85 },
+    minimax: { pos: '48% 12%', origin: '48% 12%', scale: 2.75 },
+    qwen: { pos: '51% 10%', origin: '51% 16%', scale: 1.8 },
+    seed: { pos: '49% 9%', origin: '49% 15%', scale: 1.85 },
+  };
+
+  const uriCache = new Map();
+  let hoverTimer = null;
+
+  function getPackManifest() {
+    const raw = window.__AI_GIRLS_PACK__;
+    if (raw && typeof raw === 'object') return raw;
+    return {
+      enabled: false,
+      count: 0,
+      disclaimer: '当前为普通离线构建，未内嵌第三方实图素材，默认使用项目原创离线 SVG 拟人头像。',
+      noticesHeader: '',
+      items: [],
+    };
+  }
+
+  function getPackItem(key) {
+    const norm = key === 'codex' ? 'gpt' : key;
+    const manifest = getPackManifest();
+    if (!manifest.enabled || !Array.isArray(manifest.items)) return null;
+    return manifest.items.find((it) => it && it.key === norm) || null;
+  }
+
+  function escHtml(v) {
     return String(v ?? '')
       .replaceAll('&', '&amp;')
       .replaceAll('<', '&lt;')
@@ -195,19 +249,28 @@
       agent.config?.apiFormat,
       agent.config?.model,
       agent.config?.cliModel,
+      agent.config?.modelDisplayName,
     ]
       .filter(Boolean)
       .join(' ')
       .toLowerCase();
     if (/claude|anthropic|sonnet|opus|haiku/.test(hay)) return 'claude';
     if (/gemini|hydrogen|google|antigravity/.test(hay)) return 'gemini';
-    if (/deepseek|dsh|fish/.test(hay)) return 'deepseek';
-    if (/codex|gpt|openai|astra/.test(hay)) return 'codex';
+    if (/deepseek|dsh|whale|鲸|大肥鱼|fish/.test(hay)) return 'deepseek';
+    if (/codex|gpt|openai|chatgpt|astra|\bo1\b|\bo3\b|\bo4\b/.test(hay)) return 'gpt';
+    if (/\bglm\b|zhipu|chatglm|智谱|bigmodel/.test(hay)) return 'glm';
+    if (/grok|\bxai\b/.test(hay)) return 'grok';
+    if (/kimi|moonshot|月之暗面/.test(hay)) return 'kimi';
+    if (/llama|meta-llama/.test(hay)) return 'llama';
+    if (/minimax|abab|海螺/.test(hay)) return 'minimax';
+    if (/qwen|tongyi|通义|千问|dashscope/.test(hay)) return 'qwen';
+    if (/\bseed\b|doubao|豆包|bytedance|volc|火山/.test(hay)) return 'seed';
     return 'generic';
   }
 
   function getSvgDataUri(persona) {
-    const key = PERSONA_META[persona] ? persona : 'generic';
+    const norm = persona === 'codex' ? 'gpt' : persona;
+    const key = PERSONA_META[norm] ? norm : 'generic';
     if (!uriCache.has(key)) {
       const compact = PERSONA_META[key].svg.replace(/\s+/g, ' ').trim();
       uriCache.set(key, `data:image/svg+xml;charset=utf-8,${encodeURIComponent(compact)}`);
@@ -215,28 +278,317 @@
     return uriCache.get(key);
   }
 
-  function getAvatarSrc(agent) {
+  function getAvatarInfo(agent) {
+    const persona = detectPersona(agent);
+    const svgFallback = getSvgDataUri(persona);
     if (agent && agent.avatarFile && agent.id) {
       const v = agent.avatarUpdatedAt || '1';
-      return `/api/agents/${encodeURIComponent(agent.id)}/avatar?v=${encodeURIComponent(v)}`;
+      const url = `/api/agents/${encodeURIComponent(agent.id)}/avatar?v=${encodeURIComponent(v)}`;
+      return {
+        source: 'custom',
+        persona,
+        src: url,
+        fullSrc: url,
+        fallback: svgFallback,
+        packItem: null,
+        framing: null,
+      };
     }
-    return getSvgDataUri(detectPersona(agent));
+    const packItem = getPackItem(persona);
+    if (packItem) {
+      return {
+        source: 'pack',
+        persona,
+        src: packItem.url,
+        fullSrc: packItem.url,
+        fallback: svgFallback,
+        packItem,
+        framing: FACE_FRAMING[persona] || { pos: '50% 12%', origin: '50% 16%', scale: 1.75 },
+      };
+    }
+    return {
+      source: 'svg',
+      persona,
+      src: svgFallback,
+      fullSrc: svgFallback,
+      fallback: svgFallback,
+      packItem: null,
+      framing: null,
+    };
+  }
+
+  function getAvatarSrc(agent) {
+    return getAvatarInfo(agent).src;
   }
 
   function getPersonaLabel(agentOrPersona) {
     const key = typeof agentOrPersona === 'string' ? agentOrPersona : detectPersona(agentOrPersona);
-    return (PERSONA_META[key] || PERSONA_META.generic).label;
+    const pack = getPackItem(key);
+    if (pack) return `${pack.displayName}（本地实图）`;
+    return EXTENDED_LABELS[key] || PERSONA_META.generic.label;
   }
 
   function renderAvatarHtml(agent, opts = {}) {
-    const persona = detectPersona(agent);
+    const info = getAvatarInfo(agent);
     const size = Number(opts.size) || 32;
     const cls = opts.className ? ` ${opts.className}` : '';
-    const src = getAvatarSrc(agent);
-    const fallback = getSvgDataUri(persona);
-    const alt = agent?.name || getPersonaLabel(persona);
-    return `<span class="ai-avatar-wrap persona-${escAttr(persona)}${cls}" data-persona="${escAttr(persona)}" data-custom-avatar="${agent?.avatarFile ? '1' : '0'}" style="width:${size}px;height:${size}px;"><img class="ai-avatar-img" src="${escAttr(src)}" alt="${escAttr(alt)}" width="${size}" height="${size}" draggable="false" onerror="this.onerror=null;this.src='${escAttr(fallback)}';" /></span>`;
+    const alt = agent?.name || EXTENDED_LABELS[info.persona] || 'AI 成员';
+    const isPack = info.source === 'pack';
+    const isCustom = info.source === 'custom';
+    const imgCls = isPack ? 'ai-avatar-img ai-avatar-pack-img' : 'ai-avatar-img';
+    const imgStyle = isPack && info.framing
+      ? `style="--ai-obj-pos:${info.framing.pos};--ai-origin:${info.framing.origin};--ai-scale:${info.framing.scale};"`
+      : '';
+    const clickAttr = opts.interactive
+      ? `onclick="event.stopPropagation();window.aiAvatars.openPortraitFromEl(this)" role="button" tabindex="0"`
+      : '';
+    const interactiveCls = opts.interactive ? ' ai-avatar-clickable' : '';
+    const titleTip = isPack
+      ? `${alt} · 点击头像查看完整立绘与署名`
+      : isCustom
+        ? `${alt} · 用户自定义头像（点击查看大图）`
+        : `${alt} · 原创离线拟人头像`;
+
+    return `<span class="ai-avatar-wrap persona-${escHtml(info.persona)}${cls}${interactiveCls}" data-persona="${escHtml(info.persona)}" data-avatar-source="${escHtml(info.source)}" data-custom-avatar="${isCustom ? '1' : '0'}" data-pack-key="${escHtml(info.packItem?.key || '')}" data-portrait-name="${escHtml(alt)}" data-portrait-src="${escHtml(info.fullSrc)}" data-portrait-key="${escHtml(info.persona)}" title="${escHtml(titleTip)}" style="width:${size}px;height:${size}px;" ${clickAttr}><img class="${imgCls}" ${imgStyle} src="${escHtml(info.src)}" alt="${escHtml(alt)}" width="${size}" height="${size}" draggable="false" onerror="this.onerror=null;this.classList.remove('ai-avatar-pack-img');this.style.removeProperty('--ai-scale');this.src='${escHtml(info.fallback)}';" /></span>`;
   }
+
+  function hideHoverPreview() {
+    clearTimeout(hoverTimer);
+    hoverTimer = null;
+    document.getElementById('aiAvatarHoverCard')?.remove();
+  }
+
+  function showHoverPreviewForEl(el) {
+    if (!el || window.__aiAvatarSuppressHover) return;
+    if (document.getElementById('aiPortraitModal') || document.getElementById('aiNoticesModal')) return;
+    const src = el.dataset.portraitSrc || el.querySelector('img')?.getAttribute('src');
+    const source = el.dataset.avatarSource || 'svg';
+    const packKey = el.dataset.packKey || '';
+    const name = el.dataset.portraitName || 'AI 成员';
+    if (!src) return;
+    const packItem = packKey ? getPackItem(packKey) : null;
+    const r = el.getBoundingClientRect();
+
+    let card = document.getElementById('aiAvatarHoverCard');
+    if (!card) {
+      card = document.createElement('div');
+      card.id = 'aiAvatarHoverCard';
+      card.className = 'ai-avatar-hover-card';
+      document.body.appendChild(card);
+    }
+
+    const creatorsText = packItem?.creators?.length ? packItem.creators.join('；') : '';
+    const subText =
+      source === 'pack' && creatorsText
+        ? `署名：${creatorsText}`
+        : source === 'custom'
+          ? '用户本地自定义头像'
+          : '项目原创离线 SVG 拟人头像';
+
+    card.innerHTML = `
+      <div class="ai-hover-img-box">
+        <img src="${escHtml(src)}" alt="${escHtml(name)}" draggable="false" />
+      </div>
+      <div class="ai-hover-meta">
+        <strong class="truncate">${escHtml(name)}</strong>
+        <div class="ai-hover-sub">${escHtml(subText)}</div>
+        <div class="ai-hover-tip">点头像看完整立绘与署名</div>
+      </div>
+    `;
+
+    const cardW = 196;
+    const cardH = 276;
+    let left = r.right + 12;
+    if (left + cardW > window.innerWidth - 12) {
+      left = Math.max(12, r.left - cardW - 12);
+    }
+    let top = r.top - 10;
+    if (top + cardH > window.innerHeight - 12) {
+      top = Math.max(12, window.innerHeight - cardH - 12);
+    }
+    card.style.left = `${Math.round(left)}px`;
+    card.style.top = `${Math.round(top)}px`;
+  }
+
+  function closePortraitModal() {
+    document.getElementById('aiPortraitModal')?.remove();
+  }
+
+  function closeNoticesModal() {
+    document.getElementById('aiNoticesModal')?.remove();
+  }
+
+  function formatLicenseLine(item) {
+    if (!item) return '';
+    const parts = [];
+    if (item.licenseIdentifier) parts.push(item.licenseIdentifier);
+    if (item.licenseStatus) parts.push(item.licenseStatus);
+    return parts.join(' / ') || '见原作者声明';
+  }
+
+  function openPortraitModal(opts = {}) {
+    hideHoverPreview();
+    closePortraitModal();
+    const persona = opts.persona || 'generic';
+    const source = opts.source || (getPackItem(persona) ? 'pack' : 'svg');
+    const packItem = source === 'pack' ? getPackItem(opts.packKey || persona) : null;
+    const src = opts.src || packItem?.url || getSvgDataUri(persona);
+    const name = opts.name || packItem?.displayName || EXTENDED_LABELS[persona] || 'AI 成员';
+
+    const sourceBadge =
+      source === 'custom'
+        ? '<span class="badge badge-primary">用户本地自定义头像</span>'
+        : source === 'pack'
+          ? '<span class="badge badge-success">本地离线实图立绘（非 MIT）</span>'
+          : '<span class="badge badge-muted">项目原创离线 SVG 头像</span>';
+
+    let creditHtml = '';
+    if (packItem) {
+      creditHtml = `
+        <div class="ai-portrait-credits">
+          <div class="ai-credit-row"><span class="ai-credit-k">角色与图目</span><span class="ai-credit-v">${escHtml(packItem.displayName)} · ${escHtml(packItem.title || packItem.previewPath)}</span></div>
+          <div class="ai-credit-row"><span class="ai-credit-k">作者署名</span><span class="ai-credit-v"><strong>${escHtml((packItem.creators || []).join('；'))}</strong></span></div>
+          <div class="ai-credit-row"><span class="ai-credit-k">许可协议</span><span class="ai-credit-v mono">${escHtml(formatLicenseLine(packItem))}</span></div>
+          ${packItem.licenseNote ? `<div class="ai-credit-row"><span class="ai-credit-k">许可说明</span><span class="ai-credit-v">${escHtml(packItem.licenseNote)}</span></div>` : ''}
+          <div class="ai-credit-row"><span class="ai-credit-k">作品来源</span><span class="ai-credit-v mono" style="word-break:break-all;">${escHtml(packItem.sourceUrl || '—')}</span></div>
+          ${packItem.licenseEvidenceUrl ? `<div class="ai-credit-row"><span class="ai-credit-k">许可声明</span><span class="ai-credit-v mono" style="word-break:break-all;">${escHtml(packItem.licenseEvidenceUrl)}</span></div>` : ''}
+          <div class="ai-credit-row"><span class="ai-credit-k">上游供应方</span><span class="ai-credit-v mono">${escHtml(packItem.supplier || '—')} @ ${escHtml((packItem.supplierTreeSha || '').slice(0, 12) || '—')}</span></div>
+          <div class="ai-credit-row"><span class="ai-credit-k">预览 SHA-256</span><span class="ai-credit-v mono" style="word-break:break-all;">${escHtml(packItem.sha256)}</span></div>
+          ${packItem.originalSha256 ? `<div class="ai-credit-row"><span class="ai-credit-k">原图 SHA-256</span><span class="ai-credit-v mono" style="word-break:break-all;">${escHtml(packItem.originalSha256)}</span></div>` : ''}
+          <div class="ai-credit-note">第三方图像保留原始字节与原作者条款，仅限本地离线自用，不按项目 MIT 许可处理。</div>
+        </div>
+      `;
+    } else if (source === 'custom') {
+      creditHtml = `<div class="ai-portrait-credits"><div class="ai-credit-note">当前显示的是用户从本机上传的自定义头像，仅保存在本地数据目录，不会上传或跨工作流传递。</div></div>`;
+    } else {
+      creditHtml = `<div class="ai-portrait-credits"><div class="ai-credit-note">当前使用项目内置原创离线 SVG 拟人头像（未命中或未内嵌第三方实图素材时自动兜底）。</div></div>`;
+    }
+
+    const modal = document.createElement('div');
+    modal.id = 'aiPortraitModal';
+    modal.className = 'ai-portrait-modal-backdrop';
+    modal.setAttribute('role', 'dialog');
+    modal.setAttribute('aria-modal', 'true');
+    modal.innerHTML = `
+      <div class="ai-portrait-modal-card" onclick="event.stopPropagation()">
+        <div class="ai-portrait-modal-head">
+          <div style="display:flex;align-items:center;gap:8px;min-width:0;">
+            <strong class="truncate" style="font-size:15px;">${escHtml(name)}</strong>
+            ${sourceBadge}
+          </div>
+          <div style="display:flex;align-items:center;gap:6px;">
+            <button type="button" class="btn btn-secondary btn-xs" onclick="window.aiAvatars.openNoticesModal()">全部素材署名</button>
+            <button type="button" class="btn btn-ghost btn-xs" onclick="window.aiAvatars.closePortraitModal()" aria-label="关闭">✕</button>
+          </div>
+        </div>
+        <div class="ai-portrait-modal-body">
+          <div class="ai-portrait-full-stage">
+            <img class="ai-portrait-full-img" src="${escHtml(src)}" alt="${escHtml(name)}" draggable="false" />
+          </div>
+          ${creditHtml}
+        </div>
+      </div>
+    `;
+    modal.addEventListener('click', () => closePortraitModal());
+    document.body.appendChild(modal);
+  }
+
+  function openPortraitFromEl(el) {
+    if (!el) return;
+    openPortraitModal({
+      name: el.dataset.portraitName || '',
+      src: el.dataset.portraitSrc || el.querySelector('img')?.getAttribute('src') || '',
+      source: el.dataset.avatarSource || 'svg',
+      persona: el.dataset.portraitKey || el.dataset.persona || 'generic',
+      packKey: el.dataset.packKey || '',
+    });
+  }
+
+  function openNoticesModal() {
+    hideHoverPreview();
+    closeNoticesModal();
+    const manifest = getPackManifest();
+    const items = Array.isArray(manifest.items) ? manifest.items : [];
+
+    const listHtml = items.length
+      ? `<div class="ai-notices-list">
+          ${items
+            .map(
+              (it) => `
+            <div class="ai-notice-item" data-notice-key="${escHtml(it.key)}">
+              <div class="ai-notice-thumb" onclick="window.aiAvatars.openPortraitModal({ name: '${escHtml(it.displayName)}', src: '${escHtml(it.url)}', source: 'pack', persona: '${escHtml(it.key)}', packKey: '${escHtml(it.key)}' })" title="点击查看完整立绘">
+                <img class="ai-avatar-img ai-avatar-pack-img" style="--ai-obj-pos:${(FACE_FRAMING[it.key] || {}).pos || '50% 12%'};--ai-origin:${(FACE_FRAMING[it.key] || {}).origin || '50% 16%'};--ai-scale:${(FACE_FRAMING[it.key] || {}).scale || 1.75};" src="${escHtml(it.url)}" alt="${escHtml(it.displayName)}" draggable="false" />
+              </div>
+              <div class="ai-notice-body">
+                <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                  <strong>${escHtml(it.displayName)}</strong>
+                  <span class="badge badge-muted mono">${escHtml(it.previewPath)}</span>
+                  <span class="badge badge-muted mono">${escHtml(formatLicenseLine(it))}</span>
+                </div>
+                <div class="ai-notice-line"><strong>署名：</strong>${escHtml((it.creators || []).join('；'))}</div>
+                <div class="ai-notice-line"><strong>来源：</strong><span class="mono">${escHtml(it.sourceUrl)}</span> · 供应方 <span class="mono">${escHtml(it.supplier)}</span> (${escHtml((it.supplierTreeSha || '').slice(0, 10))})</div>
+                <div class="ai-notice-line"><strong>SHA-256：</strong><span class="mono">${escHtml(it.sha256)}</span></div>
+                ${it.licenseNote ? `<div class="ai-notice-line muted">${escHtml(it.licenseNote)}</div>` : ''}
+              </div>
+            </div>
+          `
+            )
+            .join('')}
+        </div>`
+      : `<div class="ai-credit-note" style="padding:16px;">${escHtml(manifest.disclaimer)}</div>`;
+
+    const modal = document.createElement('div');
+    modal.id = 'aiNoticesModal';
+    modal.className = 'ai-portrait-modal-backdrop';
+    modal.setAttribute('role', 'dialog');
+    modal.setAttribute('aria-modal', 'true');
+    modal.innerHTML = `
+      <div class="ai-portrait-modal-card ai-notices-modal-card" onclick="event.stopPropagation()">
+        <div class="ai-portrait-modal-head">
+          <div style="display:flex;align-items:center;gap:8px;min-width:0;">
+            <strong style="font-size:15px;">AI 拟人立绘素材署名与第三方许可</strong>
+            <span class="badge ${manifest.enabled ? 'badge-success' : 'badge-muted'}">${manifest.enabled ? `已内嵌 ${items.length} 张本地实图` : '普通构建（原创 SVG）'}</span>
+          </div>
+          <button type="button" class="btn btn-ghost btn-xs" onclick="window.aiAvatars.closeNoticesModal()" aria-label="关闭">✕</button>
+        </div>
+        <div class="ai-notices-disclaimer">
+          ${escHtml(manifest.disclaimer)}
+          ${manifest.noticesHeader ? `<div class="muted" style="margin-top:4px;font-size:11.5px;white-space:pre-line;">${escHtml(manifest.noticesHeader)}</div>` : ''}
+        </div>
+        ${listHtml}
+      </div>
+    `;
+    modal.addEventListener('click', () => closeNoticesModal());
+    document.body.appendChild(modal);
+  }
+
+  // Global non-blocking hover preview & Esc close for portrait/notices modals
+  document.addEventListener('mouseover', (ev) => {
+    if (window.__aiAvatarSuppressHover) return;
+    const wrap = ev.target?.closest?.('.ai-avatar-wrap');
+    if (!wrap) return;
+    if (ev.relatedTarget && wrap.contains(ev.relatedTarget)) return;
+    clearTimeout(hoverTimer);
+    hoverTimer = setTimeout(() => showHoverPreviewForEl(wrap), 220);
+  });
+
+  document.addEventListener('mouseout', (ev) => {
+    const wrap = ev.target?.closest?.('.ai-avatar-wrap');
+    if (!wrap) return;
+    if (ev.relatedTarget && wrap.contains(ev.relatedTarget)) return;
+    hideHoverPreview();
+  });
+
+  document.addEventListener('mousedown', () => {
+    hideHoverPreview();
+  });
+
+  document.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Escape') {
+      if (document.getElementById('aiNoticesModal')) closeNoticesModal();
+      else if (document.getElementById('aiPortraitModal')) closePortraitModal();
+    }
+  });
 
   async function verifyLocalImageFile(file) {
     if (!file || file.size <= 0) {
@@ -278,10 +630,20 @@
 
   window.aiAvatars = {
     detectPersona,
+    getPackManifest,
+    getPackItem,
     getSvgDataUri,
+    getAvatarInfo,
     getAvatarSrc,
     getPersonaLabel,
     renderAvatarHtml,
+    openPortraitModal,
+    openPortraitFromEl,
+    closePortraitModal,
+    openNoticesModal,
+    closeNoticesModal,
+    hideHoverPreview,
     verifyLocalImageFile,
+    FACE_FRAMING,
   };
 })();

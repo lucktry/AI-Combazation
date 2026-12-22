@@ -3957,7 +3957,7 @@
                 <div class="card agent-card">
                   <div class="agent-card-head">
                     <div style="display:flex;align-items:center;gap:11px;min-width:0;">
-                      ${window.aiAvatars ? window.aiAvatars.renderAvatarHtml(agent, { size: 42 }) : `<div class="chat-avatar" style="background:${escapeHtml(agent.color || '#3b82f6')};width:40px;height:40px;font-size:13px;">${escapeHtml(agentMonogram(agent))}</div>`}
+                      ${window.aiAvatars ? window.aiAvatars.renderAvatarHtml(agent, { size: 44, interactive: true }) : `<div class="chat-avatar" style="background:${escapeHtml(agent.color || '#3b82f6')};width:40px;height:40px;font-size:13px;">${escapeHtml(agentMonogram(agent))}</div>`}
                       <div style="min-width:0;">
                         <div style="font-weight:650;font-size:15.5px;" class="truncate">${escapeHtml(agent.name)}</div>
                         <div style="display:flex;align-items:center;gap:6px;margin-top:2px;">
@@ -4154,6 +4154,7 @@
             <p class="page-desc">统一管理 AI 成员、自动发现本机 CLI 与 API 可用模型、配置推理等级，并支持同一客户端创建多个不同角色的 AI 成员。</p>
           </div>
           <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            <button id="teamAvatarNoticesBtn" class="btn btn-ghost btn-sm" onclick="window.aiAvatars && window.aiAvatars.openNoticesModal()" title="查看本地 AI 拟人立绘署名与第三方许可">立绘署名</button>
             <button class="btn btn-secondary btn-sm" onclick="window.appUI.redetectClients()">${icon('refresh', 'svg-icon-sm')}<span>重新检测客户端</span></button>
             <button class="btn btn-primary btn-sm" onclick="window.appUI.openAgentModal(null)">${icon('plus', 'svg-icon-sm')}<span>添加 AI 成员</span></button>
           </div>
@@ -7640,6 +7641,7 @@
         window.workflowCanvas = window.createWorkflowCanvasController({
           api,
           getAgents: () => state.agents,
+          getDefaultRoles: () => state.settings?.defaultRoles || {},
           getRoles: () => [
           { id: 'developer', label: '开发工程师' },
           { id: 'auditor', label: '代码审计员' },

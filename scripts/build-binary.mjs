@@ -8,22 +8,28 @@ const rootDir = process.cwd();
 const distDir = path.join(rootDir, 'dist');
 fs.mkdirSync(distDir, { recursive: true });
 
-function parseOutName(argv) {
+function parseFlagValue(argv, flagName) {
   for (let i = 0; i < argv.length; i += 1) {
-    if (argv[i] === '--out-name' && argv[i + 1]) {
+    if (argv[i] === flagName && argv[i + 1]) {
       return argv[i + 1].trim();
     }
-    if (argv[i].startsWith('--out-name=')) {
-      return argv[i].slice('--out-name='.length).trim();
+    if (argv[i].startsWith(`${flagName}=`)) {
+      return argv[i].slice(flagName.length + 1).trim();
     }
   }
-  return 'ai-combazation';
+  return '';
 }
 
-const outBaseName = parseOutName(process.argv.slice(2)) || 'ai-combazation';
+const cliArgs = process.argv.slice(2);
+const outBaseName = parseFlagValue(cliArgs, '--out-name') || 'ai-combazation';
+const aiGirlsDir = parseFlagValue(cliArgs, '--ai-girls-dir') || (process.env.AI_GIRLS_ATLAS_DIR || '').trim();
 
 console.log('[build] 1/5 Embedding web and bridge assets...');
-execFileSync(process.execPath, [path.join(rootDir, 'scripts', 'embed-assets.mjs')], {
+const embedArgs = [path.join(rootDir, 'scripts', 'embed-assets.mjs')];
+if (aiGirlsDir) {
+  embedArgs.push('--ai-girls-dir', aiGirlsDir);
+}
+execFileSync(process.execPath, embedArgs, {
   stdio: 'inherit',
   cwd: rootDir,
 });

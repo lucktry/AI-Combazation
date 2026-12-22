@@ -6,7 +6,12 @@ import os from 'node:os';
 import path from 'node:path';
 import { WebSocket, WebSocketServer } from 'ws';
 import { dispatchToAgent } from './adapters';
-import { getAssetText } from './assets';
+import {
+  getAssetText,
+  getEmbeddedAiGirlAsset,
+  getEmbeddedAiGirlsManifest,
+  getEmbeddedAiGirlsManifestScript,
+} from './assets';
 import {
   createWorkspaceCheckpoint,
   diffCheckpointWithCurrent,
@@ -822,10 +827,30 @@ export async function startServer(
         if (!js) return sendText(res, 404, 'web/app.js not found');
         return sendText(res, 200, js, 'application/javascript; charset=utf-8');
       }
+      if (method === 'GET' && pathname === '/ai-avatars-manifest.js') {
+        return sendText(res, 200, getEmbeddedAiGirlsManifestScript(), 'application/javascript; charset=utf-8');
+      }
       if (method === 'GET' && pathname === '/ai-avatars.js') {
         const js = getAssetText('web/ai-avatars.js');
         if (!js) return sendText(res, 404, 'web/ai-avatars.js not found');
         return sendText(res, 200, js, 'application/javascript; charset=utf-8');
+      }
+      if (method === 'GET' && pathname === '/api/avatar-pack') {
+        return sendJson(res, 200, getEmbeddedAiGirlsManifest());
+      }
+      if (method === 'GET' && pathname.startsWith('/assets/ai-girls/')) {
+        const key = decodeURIComponent(pathname.slice('/assets/ai-girls/'.length)).replace(/\.(jpg|jpeg|webp|png)$/i, '');
+        const asset = getEmbeddedAiGirlAsset(key);
+        if (!asset) return sendText(res, 404, 'Artwork asset not embedded in this build');
+        res.writeHead(200, {
+          'Content-Type': asset.mime,
+          'Content-Length': asset.buffer.length,
+          'Cache-Control': 'public, max-age=86400',
+          'X-Content-Type-Options': 'nosniff',
+          ETag: `"${asset.sha256}"`,
+        });
+        res.end(asset.buffer);
+        return;
       }
       if (method === 'GET' && pathname === '/workflow-canvas.js') {
         const js = getAssetText('web/workflow-canvas.js');

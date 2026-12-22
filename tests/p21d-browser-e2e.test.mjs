@@ -23,6 +23,7 @@
  * Never touches ~/.ai-combazation, 18765, 18800, or --mcp-stdio.
  */
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -1292,18 +1293,55 @@ export { claimRelayHandoff, submitRelayHandoff } from ${JSON.stringify(path.join
     const browser = new HeadlessBrowser(browserBin);
     try {
       const baseUrl = await waitForUrl(hubProc);
-      for (const [id, name] of [
+      const allSeedMembers = [
         ['qa-codex', 'Codex'],
         ['qa-gemini', 'Gemini'],
         ['qa-claude', 'Claude'],
         ['qa-deepseek', 'DeepSeek'],
+        ['qa-glm', 'GLM-4.5'],
+        ['qa-grok', 'Grok-3'],
+        ['qa-kimi', 'Kimi-K2'],
+        ['qa-llama', 'Llama-4'],
+        ['qa-minimax', 'MiniMax-M1'],
+        ['qa-qwen', 'Qwen-3'],
+        ['qa-seed', 'Seed豆包'],
         ['qa-custom', 'MyBot'],
-      ]) {
+      ];
+      for (const [id, name] of allSeedMembers) {
         const r = await apiJson(baseUrl, '/api/agents', {
           method: 'POST',
           body: JSON.stringify({ id, name, role: '开发工程师', adapter: 'file_relay', config: { cliTimeoutSec: 60 } }),
         });
         assert.ok(r.status === 200 || r.status === 201);
+      }
+
+      // Inspect /api/avatar-pack (works cleanly for BOTH artwork-pack build AND ordinary fallback build)
+      const packRes = await apiJson(baseUrl, '/api/avatar-pack');
+      assert.equal(packRes.status, 200);
+      const avatarPack = packRes.data;
+      const expectedKeys = ['gpt', 'gemini', 'claude', 'deepseek', 'glm', 'grok', 'kimi', 'llama', 'minimax', 'qwen', 'seed'];
+      if (avatarPack.enabled) {
+        assert.equal(avatarPack.count, 11, `Expected 11 embedded artworks, got ${avatarPack.count}`);
+        for (const k of expectedKeys) {
+          const item = avatarPack.items.find((it) => it.key === k);
+          assert.ok(item, `Missing manifest entry for ${k}`);
+          const imgRes = await fetch(`${baseUrl}${item.url}`);
+          assert.equal(imgRes.status, 200, `Embedded asset ${item.url} must return 200`);
+          assert.equal(imgRes.headers.get('x-content-type-options'), 'nosniff');
+          const rawBuf = Buffer.from(await imgRes.arrayBuffer());
+          const actualSha = crypto.createHash('sha256').update(rawBuf).digest('hex');
+          assert.equal(actualSha, item.sha256, `SHA-256 mismatch for served ${item.url}`);
+        }
+        const dsItem = avatarPack.items.find((it) => it.key === 'deepseek');
+        assert.ok(
+          (dsItem.creators || []).some((c) => c.includes('上善无形')) &&
+            (dsItem.creators || []).some((c) => c.includes('ZipZipPipe')),
+          `DeepSeek dual attribution missing: ${JSON.stringify(dsItem.creators)}`
+        );
+      } else {
+        assert.equal(avatarPack.count, 0);
+        const missRes = await fetch(`${baseUrl}/assets/ai-girls/gpt`);
+        assert.equal(missRes.status, 404, 'Ordinary build without pack must return 404 for /assets/ai-girls/gpt');
       }
 
       // Custom local avatar API validation: reject SVG/text/oversized/truncated (400), accept valid PNG/JPEG/WebP (200),
@@ -1452,40 +1490,89 @@ export { claimRelayHandoff, submitRelayHandoff } from ${JSON.stringify(path.join
       assert.ok(blankBanner.hintText.includes('从左侧拖入一位 AI 成员开始'), `Unexpected blank hint text: ${blankBanner.hintText}`);
       assert.equal(blankBanner.hasRawTerms, false, 'Blank canvas must NOT expose raw technical fields (sourcePort / work / audit / notify)');
 
-      // Check 5 distinct original anime personas & custom local PNG avatar in left sidebar
-      const personas = await browser.eval(`Array.from(document.querySelectorAll('.wfc-member-btn')).map(b => ({
-        id: b.dataset.agentId,
-        persona: b.querySelector('.ai-avatar-wrap')?.dataset.persona,
-        custom: b.querySelector('.ai-avatar-wrap')?.dataset.customAvatar,
-        src: b.querySelector('.ai-avatar-img')?.getAttribute('src') || ''
-      }))`);
+      // Check all 11 matched vendors + custom local PNG override + unknown vendor SVG fallback in sidebar
+      const personas = await browser.eval(`Array.from(document.querySelectorAll('.wfc-member-btn')).map(b => {
+        const wrap = b.querySelector('.ai-avatar-wrap');
+        const img = b.querySelector('.ai-avatar-img');
+        return {
+          id: b.dataset.agentId,
+          persona: wrap?.dataset.persona,
+          source: wrap?.dataset.avatarSource,
+          custom: wrap?.dataset.customAvatar,
+          packKey: wrap?.dataset.packKey || '',
+          src: img?.getAttribute('src') || '',
+          complete: Boolean(img?.complete),
+          naturalW: img?.naturalWidth || 0,
+          hasPackClass: Boolean(img?.classList?.contains('ai-avatar-pack-img')),
+        };
+      })`);
       const byId = Object.fromEntries(personas.map((x) => [x.id, x]));
-      assert.equal(byId['qa-codex'].persona, 'codex');
+      assert.equal(byId['qa-codex'].persona, 'gpt');
       assert.equal(byId['qa-gemini'].persona, 'gemini');
       assert.equal(byId['qa-claude'].persona, 'claude');
       assert.equal(byId['qa-claude'].custom, '1');
+      assert.equal(byId['qa-claude'].source, 'custom');
       assert.ok(byId['qa-claude'].src.startsWith('/api/agents/qa-claude/avatar'));
       assert.equal(byId['qa-deepseek'].persona, 'deepseek');
+      assert.equal(byId['qa-glm'].persona, 'glm');
+      assert.equal(byId['qa-grok'].persona, 'grok');
+      assert.equal(byId['qa-kimi'].persona, 'kimi');
+      assert.equal(byId['qa-llama'].persona, 'llama');
+      assert.equal(byId['qa-minimax'].persona, 'minimax');
+      assert.equal(byId['qa-qwen'].persona, 'qwen');
+      assert.equal(byId['qa-seed'].persona, 'seed');
       assert.equal(byId['qa-custom'].persona, 'generic');
-      assert.ok(byId['qa-codex'].src.startsWith('data:image/svg+xml'));
-      assert.notEqual(byId['qa-codex'].src, byId['qa-gemini'].src);
-      assert.notEqual(byId['qa-gemini'].src, byId['qa-deepseek'].src);
+      assert.equal(byId['qa-custom'].source, 'svg');
+      assert.ok(byId['qa-custom'].src.startsWith('data:image/svg+xml'));
+      if (avatarPack.enabled) {
+        for (const [id, key] of [
+          ['qa-codex', 'gpt'],
+          ['qa-gemini', 'gemini'],
+          ['qa-deepseek', 'deepseek'],
+          ['qa-glm', 'glm'],
+          ['qa-grok', 'grok'],
+          ['qa-kimi', 'kimi'],
+          ['qa-llama', 'llama'],
+          ['qa-minimax', 'minimax'],
+          ['qa-qwen', 'qwen'],
+          ['qa-seed', 'seed'],
+        ]) {
+          assert.equal(byId[id].source, 'pack', `${id} must use local embedded artwork pack`);
+          assert.equal(byId[id].packKey, key);
+          assert.equal(byId[id].src, `/assets/ai-girls/${key}`);
+          assert.equal(byId[id].hasPackClass, true, `${id} must apply per-character face-framing class`);
+          assert.ok(byId[id].complete && byId[id].naturalW > 0, `${id} image must load offline cleanly`);
+        }
+      } else {
+        assert.equal(byId['qa-codex'].source, 'svg');
+        assert.ok(byId['qa-codex'].src.startsWith('data:image/svg+xml'));
+        assert.notEqual(byId['qa-codex'].src, byId['qa-gemini'].src);
+        assert.notEqual(byId['qa-gemini'].src, byId['qa-deepseek'].src);
+      }
 
       // Verify right inspector starts collapsed for concise 1366x768 workspace
       assert.equal(await browser.eval(`Boolean(document.getElementById('wfcInspector'))`), false, 'Inspector should start collapsed on blank canvas');
 
+      const scrollIntoSidebar = async (sel) => {
+        await browser.eval(`(() => { const el = document.querySelector(${JSON.stringify(sel)}); if (el) el.scrollIntoView({ block: 'center', inline: 'nearest' }); })()`);
+        await new Promise((r) => setTimeout(r, 60));
+      };
+
       const getRect = (sel) =>
         browser.eval(`(() => { const el = document.querySelector(${JSON.stringify(sel)}); if (!el) return null; const r = el.getBoundingClientRect(); return { x: r.x, y: r.y, w: r.width, h: r.height, cx: r.x + r.width/2, cy: r.y + r.height/2 }; })()`);
 
-      async function realDragMember(agentId, tx, ty, opts = {}) {
-        const m = await getRect(`.wfc-member-btn[data-agent-id="${agentId}"]`);
-        assert.ok(m, `Member button ${agentId} must exist`);
-        await browser.mouseMove(m.cx, m.cy, 0);
-        await browser.mouseDown(m.cx, m.cy);
+      async function realDragSelector(sel, tx, ty, opts = {}) {
+        await scrollIntoSidebar(sel);
+        const m = await getRect(sel);
+        assert.ok(m, `Draggable card ${sel} must exist`);
+        const sx = opts.startOffsetX !== undefined ? Math.round(m.x + opts.startOffsetX) : Math.round(m.cx);
+        const sy = opts.startOffsetY !== undefined ? Math.round(m.y + opts.startOffsetY) : Math.round(m.cy);
+        await browser.mouseMove(sx, sy, 0);
+        await browser.mouseDown(sx, sy);
         const steps = 16;
         for (let i = 1; i <= steps; i++) {
-          const px = Math.round(m.cx + ((tx - m.cx) * i) / steps);
-          const py = Math.round(m.cy + ((ty - m.cy) * i) / steps);
+          const px = Math.round(sx + ((tx - sx) * i) / steps);
+          const py = Math.round(sy + ((ty - sy) * i) / steps);
           await browser.mouseMove(px, py, 1);
         }
         await browser.mouseMove(tx + 1, ty + 1, 1);
@@ -1494,6 +1581,7 @@ export { claimRelayHandoff, submitRelayHandoff } from ${JSON.stringify(path.join
           hasGhost: Boolean(document.getElementById('wfcDragGhost')),
           hasPreview: Boolean(document.getElementById('wfcDropPreview')),
           hasDropTarget: Boolean(document.querySelector('#wfcStage .wfc-node.drop-target')),
+          hasDropInvalid: Boolean(document.querySelector('#wfcStage .wfc-node.drop-invalid')),
           hasHelper: Boolean(document.querySelector('#wfcStage .wfc-helper-line')),
         })`);
         if (opts.shot) await browser.screenshot(path.join(shotsDir, opts.shot));
@@ -1503,12 +1591,69 @@ export { claimRelayHandoff, submitRelayHandoff } from ${JSON.stringify(path.join
         return midInfo;
       }
 
-      // 1) Drag Codex to blank canvas center-bottom (same coordinates as Codex D-QA/drag.mjs!)
+      async function realDragMember(agentId, tx, ty, opts = {}) {
+        return realDragSelector(`.wfc-member-btn[data-agent-id="${agentId}"]`, tx, ty, opts);
+      }
+
+      const realClick = async (cx, cy) => {
+        await browser.mouseMove(cx, cy, 0);
+        await browser.mouseDown(cx, cy);
+        await browser.mouseUp(cx, cy);
+        await new Promise((r) => setTimeout(r, 160));
+      };
+
+      // 0) Click DeepSeek avatar directly (no drag) -> opens full portrait & dual-attribution modal WITHOUT adding a node!
+      await scrollIntoSidebar('.wfc-member-btn[data-agent-id="qa-deepseek"]');
+      const dsAvatarRect = await getRect('.wfc-member-btn[data-agent-id="qa-deepseek"] .ai-avatar-wrap');
+      assert.ok(dsAvatarRect, 'DeepSeek avatar element must exist');
+      await realClick(dsAvatarRect.cx, dsAvatarRect.cy);
+      await browser.waitForSelector('#aiPortraitModal');
+      const portraitInfo = await browser.eval(`(() => {
+        const m = document.getElementById('aiPortraitModal');
+        const img = m?.querySelector('.ai-portrait-full-img');
+        return {
+          text: m?.innerText || '',
+          imgLoaded: Boolean(img && img.complete && img.naturalWidth > 0),
+          nodeCount: document.querySelectorAll('#wfcStage .wfc-node').length,
+        };
+      })()`);
+      assert.equal(portraitInfo.imgLoaded, true, 'Full portrait image must load inside modal');
+      assert.equal(portraitInfo.nodeCount, 2, 'Clicking avatar for portrait must NOT add a canvas node');
+      if (avatarPack.enabled) {
+        assert.ok(
+          portraitInfo.text.includes('上善无形') && portraitInfo.text.includes('ZipZipPipe'),
+          `DeepSeek portrait modal must display dual attribution: ${portraitInfo.text}`
+        );
+      }
+      await browser.screenshot(path.join(shotsDir, '07-portrait-modal-deepseek.png'));
+      await browser.pressEscape();
+      await new Promise((r) => setTimeout(r, 120));
+      assert.equal(await browser.eval(`Boolean(document.getElementById('aiPortraitModal'))`), false, 'Esc must close portrait modal');
+
+      // Open full third-party notices modal via visible topbar button
+      await browser.eval(`document.getElementById('wfcNoticesBtn').click()`);
+      await browser.waitForSelector('#aiNoticesModal');
+      const noticesInfo = await browser.eval(`({
+        text: document.getElementById('aiNoticesModal')?.innerText || '',
+        itemCount: document.querySelectorAll('#aiNoticesModal .ai-notice-item').length,
+      })`);
+      if (avatarPack.enabled) {
+        assert.equal(noticesInfo.itemCount, 11, 'Notices modal must list all 11 embedded artworks');
+        assert.ok(noticesInfo.text.includes('不按本项目 MIT 许可处理') && noticesInfo.text.includes('上善无形'));
+      }
+      await browser.screenshot(path.join(shotsDir, '08-notices-modal.png'));
+      await browser.pressEscape();
+      await new Promise((r) => setTimeout(r, 120));
+
+      // 1) Drag Codex starting FROM THE AVATAR itself (proving avatar both opens portrait on click AND drags whole card on move!)
       const wrap = await getRect('#wfcStageWrap');
       const targetX = Math.round(wrap.x + wrap.w * 0.47);
       const targetY = Math.round(wrap.y + wrap.h * 0.65);
-      const dragMid = await realDragMember('qa-codex', targetX, targetY, { shot: '02-drag-moving-ghost.png' });
-      assert.equal(dragMid.hasGhost, true, 'Floating drag ghost must appear while dragging');
+      const dragMid = await realDragMember('qa-codex', targetX, targetY, {
+        startOffsetX: 22,
+        shot: '02-drag-moving-ghost.png',
+      });
+      assert.equal(dragMid.hasGhost, true, 'Floating drag ghost must appear when dragging from avatar');
       assert.equal(dragMid.hasPreview, true, 'Blank-area drop preview must appear while dragging');
       await browser.screenshot(path.join(shotsDir, '03-dropped-codex.png'));
 
@@ -1516,8 +1661,19 @@ export { claimRelayHandoff, submitRelayHandoff } from ${JSON.stringify(path.join
       const placed = await browser.eval(`(() => {
         const el = Array.from(document.querySelectorAll('#wfcStage .wfc-node')).find(n => !n.classList.contains('start') && !n.classList.contains('end'));
         const r = el.getBoundingClientRect();
-        return { id: el.dataset.nodeId, text: el.innerText.trim(), cx: r.x + r.width/2, cy: r.y + r.height/2, left: parseInt(el.style.left, 10), top: parseInt(el.style.top, 10) };
+        return {
+          id: el.dataset.nodeId,
+          bindingMode: el.dataset.bindingMode,
+          agentId: el.dataset.agentId,
+          text: el.innerText.trim(),
+          cx: r.x + r.width/2,
+          cy: r.y + r.height/2,
+          left: parseInt(el.style.left, 10),
+          top: parseInt(el.style.top, 10),
+        };
       })()`);
+      assert.equal(placed.bindingMode, 'fixed', 'Member card drop must bind fixed member');
+      assert.equal(placed.agentId, 'qa-codex');
       assert.match(placed.text, /Codex/i);
       assert.ok(Math.abs(placed.cx - targetX) < 35 && Math.abs(placed.cy - targetY) < 35, `Pointer-accurate drop failed: offset dx=${Math.round(placed.cx - targetX)}, dy=${Math.round(placed.cy - targetY)}`);
       assert.equal(placed.left % 20, 0, `Dropped x=${placed.left} must snap to 20px grid`);
@@ -1531,9 +1687,13 @@ export { claimRelayHandoff, submitRelayHandoff } from ${JSON.stringify(path.join
       const edgesBefore = await browser.eval(`document.querySelectorAll('#wfcStage .wfc-edge').length`);
       assert.equal(edgesBefore, 2);
 
-      // 2) Drag Gemini onto existing Codex node -> highlight + replace, preserve edges, NO "Codex" leftover
+      // 2) Drag Gemini starting from the RIGHT EDGE/BLANK AREA of the card onto existing Codex node -> highlight + replace, preserve edges
       const nodeRect = await getRect(`.wfc-node[data-node-id="${placed.id}"]`);
-      const repMid = await realDragMember('qa-gemini', nodeRect.cx, nodeRect.cy, { shot: '04-drag-replace-hover.png' });
+      const gemCardRect = await getRect(`.wfc-member-btn[data-agent-id="qa-gemini"]`);
+      const repMid = await realDragMember('qa-gemini', nodeRect.cx, nodeRect.cy, {
+        startOffsetX: Math.max(10, Math.round(gemCardRect.w - 8)),
+        shot: '04-drag-replace-hover.png',
+      });
       assert.equal(repMid.hasDropTarget, true, 'Hovering replaceable node must highlight drop-target');
       assert.equal(await browser.eval(`document.querySelectorAll('#wfcStage .wfc-node').length`), 3);
       assert.equal(await browser.eval(`document.querySelectorAll('#wfcStage .wfc-edge').length`), edgesBefore, 'Replacement must preserve all edges');
@@ -1546,8 +1706,87 @@ export { claimRelayHandoff, submitRelayHandoff } from ${JSON.stringify(path.join
       const afterUndoText = await browser.eval(`document.querySelector('.wfc-node[data-node-id="${placed.id}"]').innerText`);
       assert.match(afterUndoText, /Codex/i);
 
+      // 2b) Whole-card drag of ROLE big card「开发工程师」from role subtitle area -> creates role-bound work node at pointer!
+      const devRoleSel = '.wfc-role-btn[data-role-slot="developer"]';
+      await scrollIntoSidebar(devRoleSel);
+      const devRoleCard = await getRect(devRoleSel);
+      assert.ok(devRoleCard, '开发工程师 role big card must exist in left sidebar');
+      const roleDropX = Math.round(wrap.x + wrap.w * 0.72);
+      const roleDropY = Math.round(wrap.y + wrap.h * 0.65);
+      const roleMid = await realDragSelector(devRoleSel, roleDropX, roleDropY, {
+        startOffsetX: Math.round(devRoleCard.w * 0.65),
+        startOffsetY: Math.round(devRoleCard.h * 0.74),
+      });
+      assert.equal(roleMid.hasGhost, true, 'Role card drag must show ghost');
+      assert.equal(roleMid.hasPreview, true, 'Role card drag must show drop preview');
+      const roleNode = await browser.eval(`(() => {
+        const els = Array.from(document.querySelectorAll('#wfcStage .wfc-node')).filter(n => n.dataset.roleSlot === 'developer' && n.dataset.bindingMode === 'role');
+        const el = els[els.length - 1];
+        if (!el) return null;
+        const r = el.getBoundingClientRect();
+        return { id: el.dataset.nodeId, kind: el.className, text: el.innerText.trim(), cx: r.x + r.width/2, cy: r.y + r.height/2 };
+      })()`);
+      assert.ok(roleNode, 'Dragging 开发工程师 card must create role-bound developer node');
+      assert.ok(roleNode.text.includes('开发工程师'), `Role node must show 开发工程师: ${roleNode.text}`);
+      assert.ok(Math.abs(roleNode.cx - roleDropX) < 35 && Math.abs(roleNode.cy - roleDropY) < 35, 'Role card drop must be pointer-accurate');
+
+      // Drag ROLE card「代码审计员」onto existing wired node -> semantic replace to bindingMode="role", preserves edges, then Undo
+      const audRoleSel = '.wfc-role-btn[data-role-slot="auditor"]';
+      const wiredRect = await getRect(`.wfc-node[data-node-id="${placed.id}"]`);
+      const roleRepMid = await realDragSelector(audRoleSel, wiredRect.cx, wiredRect.cy);
+      assert.equal(roleRepMid.hasDropTarget, true, 'Dragging role card onto work node must highlight drop-target');
+      assert.equal(await browser.eval(`document.querySelectorAll('#wfcStage .wfc-edge').length`), edgesBefore, 'Role replace must preserve all edges');
+      const afterRoleRep = await browser.eval(`(() => {
+        const el = document.querySelector('.wfc-node[data-node-id="${placed.id}"]');
+        return { mode: el.dataset.bindingMode, slot: el.dataset.roleSlot, text: el.innerText };
+      })()`);
+      assert.equal(afterRoleRep.mode, 'role');
+      assert.equal(afterRoleRep.slot, 'auditor');
+      await browser.eval(`window.workflowCanvas.undo()`); // undo auditor replace
+      await browser.eval(`window.workflowCanvas.undo()`); // undo developer role drop (back to 3 nodes)
+      assert.equal(await browser.eval(`document.querySelectorAll('#wfcStage .wfc-node').length`), 3);
+
+      // 2c) Single real click on 开发工程师 role card text body must add EXACTLY 1 node (never duplicate!), then undo
+      await scrollIntoSidebar(devRoleSel);
+      const devRoleClickRect = await getRect(devRoleSel);
+      await realClick(Math.round(devRoleClickRect.x + devRoleClickRect.w * 0.65), Math.round(devRoleClickRect.cy));
+      assert.equal(await browser.eval(`document.querySelectorAll('#wfcStage .wfc-node').length`), 4, 'Single click on role card must add exactly 1 node (no duplicate)');
+      await browser.eval(`window.workflowCanvas.undo()`);
+      assert.equal(await browser.eval(`document.querySelectorAll('#wfcStage .wfc-node').length`), 3);
+
+      // 2d) Whole-card drag of ADD-STEP big cards (human_gate & notify) at 120% ZOOM!
+      await browser.eval(`(() => { window.workflowCanvas.zoomBy(0.2); window.workflowCanvas.toggleInspector(false); })()`); // zoom to 120%
+      const gateCardSel = '.wfc-palette-btn[data-step-kind="human_gate"]';
+      const gateDropX = Math.round(wrap.x + wrap.w * 0.62);
+      const gateDropY = Math.round(wrap.y + wrap.h * 0.68);
+      await realDragSelector(gateCardSel, gateDropX, gateDropY, { startOffsetX: 28, startOffsetY: 16 });
+      const gatePlaced = await browser.eval(`(() => {
+        const el = document.querySelector('#wfcStage .wfc-node.human_gate');
+        if (!el) return null;
+        const r = el.getBoundingClientRect();
+        return { id: el.dataset.nodeId, cx: r.x + r.width/2, cy: r.y + r.height/2 };
+      })()`);
+      assert.ok(gatePlaced, 'Dragging 等我点头确认 big card must create human_gate node');
+      assert.ok(
+        Math.abs(gatePlaced.cx - gateDropX) < 40 && Math.abs(gatePlaced.cy - gateDropY) < 40,
+        `Zoomed (120%) step-card drop must remain pointer-accurate: dx=${Math.round(gatePlaced.cx - gateDropX)}, dy=${Math.round(gatePlaced.cy - gateDropY)}`
+      );
+
+      // Drag notify step card onto an existing node (invalid target) -> drop-invalid, 0 nodes added
+      const notifyCardSel = '.wfc-palette-btn[data-step-kind="notify"]';
+      const invalidDropRect = await getRect(`.wfc-node[data-node-id="${placed.id}"]`);
+      const invMid = await realDragSelector(notifyCardSel, invalidDropRect.cx, invalidDropRect.cy);
+      assert.equal(invMid.hasDropInvalid, true, 'Dragging step card onto existing node must mark drop-invalid');
+      assert.equal(await browser.eval(`document.querySelectorAll('#wfcStage .wfc-node').length`), 4, 'Invalid step drop must not add node');
+      await browser.screenshot(path.join(shotsDir, '05-role-and-step-drag.png'));
+
+      // Undo human_gate (also restores pre-zoom 100% snapshot) before continuing
+      await browser.eval(`window.workflowCanvas.undo()`);
+      assert.equal(await browser.eval(`document.querySelectorAll('#wfcStage .wfc-node').length`), 3);
+      assert.ok((await browser.eval(`document.querySelector('.wfc-float-bar').innerText`)).includes('100%'), 'Undo should restore 100% zoom');
+
       // 3) Drag Claude & cancel with Escape -> 0 ghost, 0 added nodes
-      await realDragMember('qa-claude', targetX, targetY - 90, { escape: true, shot: '05-drag-escape-cancel.png' });
+      await realDragMember('qa-claude', targetX, targetY - 90, { escape: true, shot: '05b-drag-escape-cancel.png' });
       assert.equal(await browser.eval(`document.querySelectorAll('#wfcStage .wfc-node').length`), 3, 'Escape cancel must not add node');
       assert.equal(await browser.eval(`Boolean(document.getElementById('wfcDragGhost') || document.getElementById('wfcDropPreview'))`), false, 'No residual ghost after Escape');
 
@@ -1620,13 +1859,6 @@ export { claimRelayHandoff, submitRelayHandoff } from ${JSON.stringify(path.join
         return info;
       };
 
-      const realClick = async (cx, cy) => {
-        await browser.mouseMove(cx, cy, 0);
-        await browser.mouseDown(cx, cy);
-        await browser.mouseUp(cx, cy);
-        await new Promise((r) => setTimeout(r, 120));
-      };
-
       // Ensure inspector is expanded, scroll 400px, assert & click zoomIn / zoomOut / autoConnect / fitView
       await browser.eval(`window.workflowCanvas.toggleInspector(true)`);
       const expandedFloat = await assertFloatBarPinned('inspector-expanded-scroll-400');
@@ -1652,10 +1884,14 @@ export { claimRelayHandoff, submitRelayHandoff } from ${JSON.stringify(path.join
       const scrollAfterFit = await browser.eval(`document.getElementById('wfcStageWrap')?.scrollLeft ?? -1`);
       assert.equal(scrollAfterFit, 0, `Clicking pinned '适应' must reset scrollLeft to 0, got ${scrollAfterFit}`);
 
-      // Reset Claude avatar in UI via inspector/API & screenshot final state
+      // Reset Claude avatar in UI via inspector/API & verify Team view avatars + notices entry
       await browser.eval(`window.workflowCanvas.resetAvatar('qa-claude')`);
       await waitUntil(() => browser.eval(`document.querySelector('.wfc-member-btn[data-agent-id="qa-claude"] .ai-avatar-wrap')?.dataset.customAvatar === '0'`), 'qa-claude avatar reset to default');
-      await browser.screenshot(path.join(shotsDir, '07-final-1366x768.png'));
+      await browser.eval(`window.workflowCanvas.close()`);
+      await browser.eval(`window.location.hash = '#/team'`);
+      await browser.waitForSelector('#teamAvatarNoticesBtn');
+      await new Promise((r) => setTimeout(r, 300));
+      await browser.screenshot(path.join(shotsDir, '09-team-avatars-1366x768.png'));
 
       assert.equal(browser.consoleErrors.length, 0, `Console errors: ${browser.consoleErrors.join('; ')}`);
       assert.equal(browser.pageErrors.length, 0, `Page errors: ${browser.pageErrors.join('; ')}`);

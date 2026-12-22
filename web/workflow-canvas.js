@@ -83,9 +83,9 @@
     return { w: NODE_W, h: NODE_H };
   }
 
-  function avatarHtml(agent, size = 32, extraClass = '') {
+  function avatarHtml(agent, size = 32, extraClass = '', interactive = false) {
     if (window.aiAvatars && typeof window.aiAvatars.renderAvatarHtml === 'function') {
-      return window.aiAvatars.renderAvatarHtml(agent, { size, className: extraClass });
+      return window.aiAvatars.renderAvatarHtml(agent, { size, className: extraClass, interactive });
     }
     const initials = esc(String(agent?.name || 'AI').slice(0, 2));
     return `<span class="ai-avatar-wrap ${extraClass}" style="width:${size}px;height:${size}px;display:inline-flex;align-items:center;justify-content:center;font-weight:700;font-size:12px;">${initials}</span>`;
@@ -192,12 +192,14 @@
   }
 
   function createController(opts) {
-    const { api, getAgents, getRoles, toast, onSaved, onUseInHome, onAgentsChanged } = opts;
+    const { api, getAgents, getRoles, getDefaultRoles, toast, onSaved, onUseInHome, onAgentsChanged } = opts;
     let ctx = null;
     let validateTimer = null;
     let dragState = null; // existing node move drag
     let panState = null; // blank-area pan
-    let memberDrag = null; // pointer-based sidebar member drag
+    let memberDrag = null; // pointer-based sidebar whole-card drag (member / role / step)
+    let suppressNextClickUntil = 0;
+    let lastNodeDraggedAt = 0;
 
     function pushHistory() {
       if (!ctx) return;
@@ -331,6 +333,35 @@
     function roleLabel(roleSlot) {
       const r = normalizedRoles().find((x) => x.id === roleSlot);
       return r ? r.label : DEFAULT_ROLE_LABELS[roleSlot] || roleSlot || '默认角色';
+    }
+
+    function resolveRoleDefaultAgent(roleSlot) {
+      const agents = getAgents();
+      if (!agents.length) return null;
+      const defaults = typeof getDefaultRoles === 'function' ? (getDefaultRoles() || {}) : {};
+      const boundId = defaults[roleSlot];
+      if (boundId) {
+        const found = agents.find((a) => a.id === boundId);
+        if (found) return found;
+      }
+      const lbl = roleLabel(roleSlot);
+      const byRole = agents.find((a) => String(a.role || '').includes(lbl) || (roleSlot === 'auditor' && /审计|review|qa/i.test(a.role || '')));
+      return byRole || agents[0] || null;
+    }
+
+    function defaultKindForRole(roleSlot) {
+      return roleSlot === 'auditor' || roleSlot === 'reviewer' ? 'audit' : 'work';
+    }
+
+    function defaultTaskNameForRole(roleSlot) {
+      const map = {
+        developer: '开发任务',
+        auditor: '代码复验',
+        architect: '架构设计',
+        coordinator: '统筹拆解',
+        reviewer: '方案复审',
+      };
+      return map[roleSlot] || roleLabel(roleSlot);
     }
 
     function portPos(node, side) {
@@ -645,11 +676,12 @@
                 boundAgent
                   ? `
                 <div class="wfc-avatar-bar">
-                  ${avatarHtml(boundAgent, 36)}
+                  ${avatarHtml(boundAgent, 36, '', true)}
                   <div style="flex:1;min-width:0;">
                     <div class="truncate" style="font-size:12px;font-weight:600;">${esc(boundAgent.name)}</div>
                     <div class="subtle" style="font-size:11px;">${boundAgent.avatarFile ? '已使用本地自定义头像' : esc(window.aiAvatars?.getPersonaLabel?.(boundAgent) || '原创拟人头像')}</div>
                   </div>
+                  <button type="button" class="btn btn-ghost btn-xs" onclick="window.aiAvatars && window.aiAvatars.openPortraitFromEl(this.parentElement.querySelector('.ai-avatar-wrap'))" title="查看完整立绘与署名">立绘</button>
                   <label class="btn btn-secondary btn-xs" style="cursor:pointer;margin:0;" title="上传本地 PNG/JPEG/WebP 头像（≤512KB）">
                     换头像
                     <input type="file" accept="image/png,image/jpeg,image/webp" style="display:none;" onchange="window.workflowCanvas.uploadAvatar('${esc(boundAgent.id)}', this)" />
@@ -789,7 +821,9 @@
           const sel = ctx.selectedNodeId === n.id;
           const isEndp = n.kind === 'start' || n.kind === 'end';
           const isGate = n.kind === 'human_gate';
-          const ag = !isEndp && !isGate && n.bindingMode !== 'role' ? getAgentById(n.agentId) : null;
+          const ag = !isEndp && !isGate
+            ? (n.bindingMode === 'role' ? resolveRoleDefaultAgent(n.roleSlot) : getAgentById(n.agentId))
+            : null;
           const who = isGate
             ? '人工确认'
             : n.bindingMode === 'role'
@@ -800,9 +834,12 @@
             <div
               class="wfc-node ${esc(n.kind)} ${sel ? 'selected' : ''}${droppedCls}"
               data-node-id="${esc(n.id)}"
+              data-binding-mode="${esc(n.bindingMode || '')}"
+              data-role-slot="${esc(n.roleSlot || '')}"
+              data-agent-id="${esc(n.agentId || '')}"
               style="left:${Number(n.position?.x) || 0}px;top:${Number(n.position?.y) || 0}px;"
               onmousedown="window.workflowCanvas.onNodeMouseDown(event, '${esc(n.id)}')"
-              onclick="window.workflowCanvas.selectNode('${esc(n.id)}')"
+              onclick="window.workflowCanvas.selectNode('${esc(n.id)}', event)"
             >
               ${n.kind !== 'start' ? `<div class="wfc-port wfc-port-in" data-port="in" title="拖到这里连接" onmousedown="event.stopPropagation();event.preventDefault()" onclick="event.stopPropagation()" onmouseup="window.workflowCanvas.onPortMouseUp(event, '${esc(n.id)}', 'in')"></div>` : ''}
               ${
@@ -852,6 +889,7 @@
               <button type="button" class="btn btn-secondary btn-xs" onclick="window.workflowCanvas.autoLayout()">整理排版</button>
               <button type="button" class="btn btn-secondary btn-xs" onclick="window.workflowCanvas.undo()">撤销</button>
               <button type="button" class="btn btn-secondary btn-xs" onclick="window.workflowCanvas.redo()">重做</button>
+              <button type="button" id="wfcNoticesBtn" class="btn btn-ghost btn-xs" onclick="window.aiAvatars && window.aiAvatars.openNoticesModal()" title="查看本地 AI 拟人立绘署名与第三方许可">立绘署名</button>
               <button type="button" id="wfcToggleInspBtn" class="btn btn-ghost btn-xs" onclick="window.workflowCanvas.toggleInspector()" title="展开或收起右侧属性栏">${inspOpen ? '收起属性' : '属性'}</button>
               <button type="button" id="wfcSaveBtn" class="btn btn-secondary btn-sm" onclick="window.workflowCanvas.save(false)">保存工作流</button>
               ${ctx.isEdit ? `<button type="button" id="wfcSaveAsBtn" class="btn btn-secondary btn-sm" onclick="window.workflowCanvas.saveAsNew()">另存为模板</button>` : ''}
@@ -860,11 +898,11 @@
           </div>
           <div class="wfc-body ${inspOpen ? 'inspector-open' : 'inspector-collapsed'}">
             <div class="wfc-left">
-              <div class="wfc-left-title">AI 成员（拖上画布 · 拖到卡片换人）</div>
+              <div class="wfc-left-title">AI 成员（整卡拖上画布 · 拖到卡片换人）</div>
               <div class="wfc-members">
                 ${agents
                   .map(
-                    (a) => `<button type="button" class="wfc-member-btn" data-agent-id="${esc(a.id)}" onmousedown="window.workflowCanvas.onMemberMouseDown(event, '${esc(a.id)}')" title="拖到画布空白处放置，拖到已有节点换人，或单击直接加入">
+                    (a) => `<button type="button" class="wfc-member-btn wfc-draggable-card" data-drag-kind="member" data-agent-id="${esc(a.id)}" onmousedown="window.workflowCanvas.onMemberMouseDown(event, '${esc(a.id)}')" onclick="window.workflowCanvas.onSidebarCardClick(event, 'member', '${esc(a.id)}')" title="整卡可拖：拖到空白建节点，拖到已有节点换人，点头像看立绘，单击直接加入">
                       ${avatarHtml(a, 34, 'wfc-member-avatar')}
                       <span class="wfc-member-info">
                         <strong class="truncate">${esc(a.name)}</strong>
@@ -874,11 +912,27 @@
                   )
                   .join('')}
               </div>
-              <div class="wfc-left-title" style="margin-top:14px;">加一个环节（点一下自动连好）</div>
+              <div class="wfc-left-title" style="margin-top:12px;">按角色拖入（整卡拖入 · 按职责绑定）</div>
+              <div class="wfc-roles">
+                ${normalizedRoles()
+                  .map((r) => {
+                    const defAg = resolveRoleDefaultAgent(r.id);
+                    const sub = defAg ? `按职责绑定 · 默认 ${defAg.name}` : '按职责绑定 · 自动匹配';
+                    return `<button type="button" class="wfc-role-btn wfc-draggable-card" data-drag-kind="role" data-role-slot="${esc(r.id)}" onmousedown="window.workflowCanvas.onRoleMouseDown(event, '${esc(r.id)}')" onclick="window.workflowCanvas.onSidebarCardClick(event, 'role', '${esc(r.id)}')" title="整卡可拖：拖到空白按角色建节点，拖到已有节点切换为按该角色执行，单击直接加入">
+                      ${avatarHtml(defAg || { id: r.id, name: r.label }, 32, 'wfc-role-avatar')}
+                      <span class="wfc-member-info">
+                        <strong class="truncate">${esc(r.label)}</strong>
+                        <span class="subtle truncate" style="font-size:11px;">${esc(sub)}</span>
+                      </span>
+                    </button>`;
+                  })
+                  .join('')}
+              </div>
+              <div class="wfc-left-title" style="margin-top:12px;">加一个环节（整卡拖入或点一下加入）</div>
               <div class="wfc-palette">
                 ${['work', 'audit', 'human_gate', 'notify']
                   .map(
-                    (k) => `<button type="button" class="wfc-palette-btn" style="flex-direction:column;align-items:flex-start;gap:2px;" onclick="window.workflowCanvas.addNode('${k}')">
+                    (k) => `<button type="button" class="wfc-palette-btn wfc-draggable-card" data-drag-kind="step" data-step-kind="${k}" style="flex-direction:column;align-items:flex-start;gap:2px;" onmousedown="window.workflowCanvas.onStepMouseDown(event, '${k}')" onclick="window.workflowCanvas.onSidebarCardClick(event, 'step', '${k}')" title="整卡可拖到画布空白处放置，或单击自动加入">
                       <strong>+ ${esc(KIND_META[k].label)}</strong>
                       <span class="subtle" style="font-size:11px;font-weight:400;">${esc(KIND_META[k].sub)}</span>
                     </button>`
@@ -1003,10 +1057,11 @@
     }
 
     function cleanupMemberDragDom() {
+      window.__aiAvatarSuppressHover = false;
       document.getElementById('wfcDragGhost')?.remove();
       document.getElementById('wfcDropPreview')?.remove();
       clearHelperLines();
-      document.querySelectorAll('.wfc-member-btn.dragging').forEach((el) => el.classList.remove('dragging'));
+      document.querySelectorAll('.wfc-draggable-card.dragging, .wfc-member-btn.dragging').forEach((el) => el.classList.remove('dragging'));
       document.querySelectorAll('.wfc-node.drop-target, .wfc-node.drop-invalid').forEach((el) => {
         el.classList.remove('drop-target', 'drop-invalid');
         el.removeAttribute('data-drop-hint');
@@ -1062,9 +1117,9 @@
         position: hasExplicitPos ? { x: extra.position.x, y: extra.position.y } : { x: 200 + (count % 4) * 230, y: 160 },
         ...(kind !== 'human_gate'
           ? {
-              agentId: extra.agentId || agents[0]?.id || '',
-              bindingMode: extra.agentId ? 'fixed' : 'role',
-              roleSlot: kind === 'audit' ? 'auditor' : 'developer',
+              agentId: extra.bindingMode === 'role' ? '' : (extra.agentId || agents[0]?.id || ''),
+              bindingMode: extra.bindingMode || (extra.agentId ? 'fixed' : 'role'),
+              roleSlot: extra.roleSlot || (kind === 'audit' ? 'auditor' : 'developer'),
               promptTemplate:
                 kind === 'audit'
                   ? '请审查改动，首行输出 [VERDICT: APPROVE] 或 [VERDICT: REJECT]：\n{{prev_output}}'
@@ -1203,6 +1258,20 @@
       addNode(isAud ? 'audit' : 'work', {
         name: taskName,
         agentId: ag.id,
+        bindingMode: 'fixed',
+        position,
+        animateDrop: Boolean(position),
+        openInspector: !position,
+      });
+    }
+
+    function addRoleNode(roleSlot, position = null) {
+      if (!roleSlot) return;
+      const kind = defaultKindForRole(roleSlot);
+      addNode(kind, {
+        name: defaultTaskNameForRole(roleSlot),
+        bindingMode: 'role',
+        roleSlot,
         position,
         animateDrop: Boolean(position),
         openInspector: !position,
@@ -1235,6 +1304,31 @@
       return true;
     }
 
+    function replaceNodeRole(nodeId, roleSlot) {
+      if (!ctx || !nodeId || !roleSlot) return false;
+      const n = getNode(nodeId);
+      if (!n) return false;
+      if (['start', 'end', 'human_gate'].includes(n.kind)) {
+        toast(`「${n.name || KIND_META[n.kind]?.label}」不需要绑定 AI 角色`, 'info');
+        return false;
+      }
+      const prevName = agentName(n.agentId);
+      n.bindingMode = 'role';
+      n.roleSlot = roleSlot;
+      n.agentId = '';
+      if (n.name && prevName && n.name.trim() === prevName.trim()) {
+        n.name = defaultTaskNameForRole(roleSlot);
+      }
+      ctx.selectedNodeId = n.id;
+      ctx.selectedEdgeId = null;
+      ctx.lastDroppedNodeId = n.id;
+      pushHistory();
+      renderOverlay();
+      scheduleValidate();
+      toast(`已将「${n.name || KIND_META[n.kind]?.label}」切换为按角色执行：${roleLabel(roleSlot)}`, 'success');
+      return true;
+    }
+
     function deleteNode(id) {
       if (!ctx) return;
       const n = getNode(id);
@@ -1256,9 +1350,14 @@
       scheduleValidate();
     }
 
-    function selectNode(id) {
+    function selectNode(id, ev) {
       if (!ctx) return;
-      if (dragState?.moved) return;
+      if (dragState?.moved || Date.now() - lastNodeDraggedAt < 220) return;
+      const av = ev?.target?.closest?.('.ai-avatar-wrap');
+      if (av && window.aiAvatars?.openPortraitFromEl) {
+        window.aiAvatars.openPortraitFromEl(av);
+        return;
+      }
       ctx.selectedNodeId = id;
       ctx.selectedEdgeId = null;
       ctx.inspectorOpen = true;
@@ -1464,7 +1563,8 @@
     }
 
     // ----------------------------------------------------------------------
-    // Pointer-based Sidebar Member Drag (pointer-accurate drop, replace, Esc cancel)
+    // Pointer-based Sidebar Whole-Card Drag (members, roles, step kinds)
+    // Entire card (avatar, title, role text, blank padding, borders) is draggable.
     // ----------------------------------------------------------------------
     function findNodeUnderPoint(clientX, clientY) {
       const els = document.querySelectorAll('#wfcStage .wfc-node');
@@ -1477,19 +1577,19 @@
       return null;
     }
 
-    function ensureDragGhost(ag) {
+    function ensureDragGhost(visual) {
       let ghost = document.getElementById('wfcDragGhost');
       if (!ghost) {
         ghost = document.createElement('div');
         ghost.id = 'wfcDragGhost';
         ghost.className = 'wfc-drag-ghost';
-        ghost.innerHTML = `${avatarHtml(ag, 38, 'wfc-ghost-avatar')}<div class="wfc-ghost-meta"><strong>${esc(ag.name)}</strong><span>${esc(ag.role || 'AI 成员')}</span></div>`;
+        ghost.innerHTML = `${visual.iconHtml}<div class="wfc-ghost-meta"><strong>${esc(visual.title)}</strong><span>${esc(visual.sub)}</span></div>`;
         document.body.appendChild(ghost);
       }
       return ghost;
     }
 
-    function showDropPreview(ag, x, y) {
+    function showDropPreview(visual, x, y) {
       const stage = document.getElementById('wfcStage');
       if (!stage) return;
       let prev = document.getElementById('wfcDropPreview');
@@ -1497,7 +1597,7 @@
         prev = document.createElement('div');
         prev.id = 'wfcDropPreview';
         prev.className = 'wfc-drop-preview';
-        prev.innerHTML = `${avatarHtml(ag, 34)}<div class="wfc-node-meta"><strong>松手放置于此</strong><span class="subtle">${esc(ag.name)}</span></div>`;
+        prev.innerHTML = `${visual.previewIconHtml}<div class="wfc-node-meta"><strong>松手放置于此</strong><span class="subtle">${esc(visual.title)}</span></div>`;
         stage.appendChild(prev);
       }
       prev.style.left = `${x}px`;
@@ -1508,16 +1608,60 @@
       document.getElementById('wfcDropPreview')?.remove();
     }
 
-    function onMemberMouseDown(ev, agentId) {
+    function buildDragVisual(descriptor) {
+      if (descriptor.kind === 'member') {
+        const ag = getAgentById(descriptor.agentId);
+        if (!ag) return null;
+        return {
+          title: ag.name,
+          sub: ag.role || 'AI 成员',
+          replaceHint: `替换为 ${ag.name}`,
+          iconHtml: avatarHtml(ag, 38, 'wfc-ghost-avatar'),
+          previewIconHtml: avatarHtml(ag, 34),
+          canReplace: true,
+        };
+      }
+      if (descriptor.kind === 'role') {
+        const lbl = roleLabel(descriptor.roleSlot);
+        const defAg = resolveRoleDefaultAgent(descriptor.roleSlot);
+        return {
+          title: lbl,
+          sub: defAg ? `按角色绑定 · ${defAg.name}` : '按角色绑定',
+          replaceHint: `按角色切换为 ${lbl}`,
+          iconHtml: avatarHtml(defAg || { id: descriptor.roleSlot, name: lbl }, 38, 'wfc-ghost-avatar'),
+          previewIconHtml: avatarHtml(defAg || { id: descriptor.roleSlot, name: lbl }, 34),
+          canReplace: true,
+        };
+      }
+      if (descriptor.kind === 'step') {
+        const km = KIND_META[descriptor.stepKind] || KIND_META.work;
+        const badgeIcon =
+          descriptor.stepKind === 'human_gate'
+            ? '<span class="wfc-gate-icon" aria-hidden="true">✋</span>'
+            : `<span class="wfc-step-drag-badge" style="background:${km.color};" aria-hidden="true">+</span>`;
+        return {
+          title: km.label,
+          sub: km.sub || '流程环节',
+          replaceHint: '',
+          iconHtml: badgeIcon,
+          previewIconHtml: badgeIcon,
+          canReplace: false,
+        };
+      }
+      return null;
+    }
+
+    function startSidebarCardDrag(ev, descriptor) {
       if (ev.button !== 0 || !ctx) return;
-      const ag = getAgentById(agentId);
-      if (!ag) return;
+      const visual = buildDragVisual(descriptor);
+      if (!visual) return;
       ev.preventDefault();
+      window.aiAvatars?.hideHoverPreview?.();
       const sourceBtn = ev.currentTarget;
 
       const state = {
-        agentId,
-        ag,
+        descriptor,
+        visual,
         sourceBtn,
         startX: ev.clientX,
         startY: ev.clientY,
@@ -1535,13 +1679,14 @@
         if (!state.active && Math.hypot(dx, dy) < 4) return;
         if (!state.active) {
           state.active = true;
+          window.__aiAvatarSuppressHover = true;
+          window.aiAvatars?.hideHoverPreview?.();
           sourceBtn?.classList?.add('dragging');
         }
-        const ghost = ensureDragGhost(ag);
+        const ghost = ensureDragGhost(visual);
         ghost.style.left = `${moveEv.clientX}px`;
         ghost.style.top = `${moveEv.clientY}px`;
 
-        // Clear prior hover highlights
         document.querySelectorAll('#wfcStage .wfc-node.drop-target, #wfcStage .wfc-node.drop-invalid').forEach((el) => {
           el.classList.remove('drop-target', 'drop-invalid');
           el.removeAttribute('data-drop-hint');
@@ -1571,13 +1716,13 @@
           hideDropPreview();
           clearHelperLines();
           state.hoverNodeId = hit.id;
-          if (!['start', 'end', 'human_gate'].includes(hit.node.kind)) {
+          if (visual.canReplace && !['start', 'end', 'human_gate'].includes(hit.node.kind)) {
             state.hoverReplaceable = true;
             hit.el.classList.add('drop-target');
-            hit.el.setAttribute('data-drop-hint', `替换为 ${ag.name}`);
+            hit.el.setAttribute('data-drop-hint', visual.replaceHint);
           } else {
             hit.el.classList.add('drop-invalid');
-            hit.el.setAttribute('data-drop-hint', '不可绑定 AI');
+            hit.el.setAttribute('data-drop-hint', visual.canReplace ? '不可绑定 AI' : '请拖到画布空白处');
           }
           return;
         }
@@ -1590,7 +1735,7 @@
         const rawY = snapGrid(sy - NODE_H / 2);
         const aligned = findAlignments(rawX, rawY, NODE_W, NODE_H, null);
         state.dropPos = { x: aligned.x, y: aligned.y };
-        showDropPreview(ag, aligned.x, aligned.y);
+        showDropPreview(visual, aligned.x, aligned.y);
         showHelperLines(aligned.guideX, aligned.guideY);
       };
 
@@ -1608,20 +1753,34 @@
         memberDrag = null;
         cleanupMemberDragDom();
 
-        if (state.cancelled) return;
-        if (!state.active) {
-          // Click alternative: auto-add + auto-wire + tidy layout
-          addMemberNode(agentId, null);
+        if (state.cancelled) {
+          suppressNextClickUntil = Date.now() + 260;
           return;
         }
+        if (!state.active) {
+          // Pure click (< 4px move): let onSidebarCardClick handle single click once (no duplicate!)
+          return;
+        }
+        suppressNextClickUntil = Date.now() + 260;
         if (state.hoverNodeId) {
           if (state.hoverReplaceable) {
-            replaceNodeAgent(state.hoverNodeId, agentId);
+            if (descriptor.kind === 'member') replaceNodeAgent(state.hoverNodeId, descriptor.agentId);
+            else if (descriptor.kind === 'role') replaceNodeRole(state.hoverNodeId, descriptor.roleSlot);
           }
           return;
         }
         if (state.dropPos) {
-          addMemberNode(agentId, state.dropPos);
+          if (descriptor.kind === 'member') {
+            addMemberNode(descriptor.agentId, state.dropPos);
+          } else if (descriptor.kind === 'role') {
+            addRoleNode(descriptor.roleSlot, state.dropPos);
+          } else if (descriptor.kind === 'step') {
+            addNode(descriptor.stepKind, {
+              position: state.dropPos,
+              animateDrop: true,
+              openInspector: false,
+            });
+          }
         }
       };
 
@@ -1632,6 +1791,33 @@
       window.addEventListener('mousemove', onMove);
       window.addEventListener('mouseup', onUp);
       window.addEventListener('keydown', onKey);
+    }
+
+    function onMemberMouseDown(ev, agentId) {
+      startSidebarCardDrag(ev, { kind: 'member', agentId });
+    }
+
+    function onRoleMouseDown(ev, roleSlot) {
+      startSidebarCardDrag(ev, { kind: 'role', roleSlot });
+    }
+
+    function onStepMouseDown(ev, stepKind) {
+      startSidebarCardDrag(ev, { kind: 'step', stepKind });
+    }
+
+    function onSidebarCardClick(ev, dragKind, targetId) {
+      if (!ctx) return;
+      if (Date.now() < suppressNextClickUntil) return;
+      if (dragKind === 'member' || dragKind === 'role') {
+        const av = ev?.target?.closest?.('.ai-avatar-wrap');
+        if (av && window.aiAvatars?.openPortraitFromEl) {
+          window.aiAvatars.openPortraitFromEl(av);
+          return;
+        }
+      }
+      if (dragKind === 'member') addMemberNode(targetId, null);
+      else if (dragKind === 'role') addRoleNode(targetId, null);
+      else if (dragKind === 'step') addNode(targetId);
     }
 
     // ----------------------------------------------------------------------
@@ -1801,7 +1987,10 @@
       }
       if (dragState) {
         clearHelperLines();
-        if (dragState.moved) pushHistory();
+        if (dragState.moved) {
+          lastNodeDraggedAt = Date.now();
+          pushHistory();
+        }
         dragState = null;
       }
       if (ctx?.connecting) {
@@ -1868,7 +2057,9 @@
       applyPreset,
       addNode,
       addMemberNode,
+      addRoleNode,
       replaceNodeAgent,
+      replaceNodeRole,
       applyQuickTask,
       insertPlaceholder,
       previewPrompt,
@@ -1890,6 +2081,9 @@
       uploadAvatar,
       resetAvatar,
       onMemberMouseDown,
+      onRoleMouseDown,
+      onStepMouseDown,
+      onSidebarCardClick,
       onStageWrapMouseDown,
       onStageWheel,
       onNodeMouseDown,
