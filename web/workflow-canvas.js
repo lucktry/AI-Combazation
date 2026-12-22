@@ -195,18 +195,137 @@
     const { api, getAgents, getRoles, getDefaultRoles, toast, onSaved, onUseInHome, onAgentsChanged } = opts;
     let ctx = null;
     let validateTimer = null;
+    let textHistoryTimer = null;
+    let pendingTextHistoryKey = null;
     let dragState = null; // existing node move drag
     let panState = null; // blank-area pan
     let memberDrag = null; // pointer-based sidebar whole-card drag (member / role / step)
     let suppressNextClickUntil = 0;
     let lastNodeDraggedAt = 0;
+    let isSaving = false;
+    let globalListenersBound = false;
 
-    function pushHistory() {
+    function captureDocumentSnapshot() {
+      if (!ctx) return null;
+      const g = clone(ctx.graph || { schemaVersion: 1, nodes: [], edges: [] });
+      delete g.viewport;
+      return {
+        name: String(ctx.name ?? ''),
+        description: String(ctx.description ?? ''),
+        purpose: String(ctx.purpose ?? 'custom'),
+        defaultMaxRounds: Number(ctx.defaultMaxRounds) || 3,
+        defaultAutoFinalFix: Boolean(ctx.defaultAutoFinalFix),
+        defaultMaxFinalFixRounds: Number(ctx.defaultMaxFinalFixRounds) || 0,
+        graph: g,
+      };
+    }
+
+    function serializeDocumentSnapshot() {
+      const snap = captureDocumentSnapshot();
+      return snap ? JSON.stringify(snap) : '';
+    }
+
+    function isDirty() {
+      return Boolean(ctx && serializeDocumentSnapshot() !== ctx.savedBaseline);
+    }
+
+    function updateDirtyIndicator() {
+      const dirty = isDirty();
+      const badge = document.getElementById('wfcDirtyBadge');
+      if (badge) {
+        badge.classList.toggle('hidden', !dirty);
+      }
+      const saveBtn = document.getElementById('wfcSaveBtn');
+      if (saveBtn) {
+        saveBtn.dataset.dirty = dirty ? '1' : '0';
+      }
+    }
+
+    function updateToolbarControls() {
+      const undoBtn = document.getElementById('wfcUndoBtn');
+      const redoBtn = document.getElementById('wfcRedoBtn');
+      const hasPendingText = Boolean(
+        pendingTextHistoryKey &&
+          ctx &&
+          ctx.historyIdx >= 0 &&
+          serializeDocumentSnapshot() !== ctx.history[ctx.historyIdx]?._sig
+      );
+      if (undoBtn) undoBtn.disabled = !ctx || (ctx.historyIdx <= 0 && !hasPendingText);
+      if (redoBtn) redoBtn.disabled = !ctx || (ctx.historyIdx >= ctx.history.length - 1 && !hasPendingText);
+    }
+
+    function setSaveButtonsDisabled(disabled) {
+      for (const id of ['wfcSaveBtn', 'wfcSaveAsBtn', 'wfcSaveAndUseBtn']) {
+        const b = document.getElementById(id);
+        if (b) {
+          b.disabled = Boolean(disabled);
+          if (disabled) b.setAttribute('aria-busy', 'true');
+          else b.removeAttribute('aria-busy');
+        }
+      }
+    }
+
+    function pushHistory(opts = {}) {
       if (!ctx) return;
+      if (!opts.skipFlush) {
+        flushPendingHistory();
+      }
+      const snap = captureDocumentSnapshot();
+      const sig = JSON.stringify(snap);
+      if (ctx.historyIdx >= 0 && ctx.history[ctx.historyIdx]?._sig === sig) {
+        updateDirtyIndicator();
+        updateToolbarControls();
+        return;
+      }
       ctx.history = ctx.history.slice(0, ctx.historyIdx + 1);
-      ctx.history.push(clone(ctx.graph));
-      if (ctx.history.length > 40) ctx.history.shift();
+      ctx.history.push({ ...snap, _sig: sig });
+      if (ctx.history.length > 50) ctx.history.shift();
       ctx.historyIdx = ctx.history.length - 1;
+      updateDirtyIndicator();
+      updateToolbarControls();
+    }
+
+    function flushPendingHistory() {
+      clearTimeout(textHistoryTimer);
+      textHistoryTimer = null;
+      if (!pendingTextHistoryKey || !ctx) {
+        pendingTextHistoryKey = null;
+        return;
+      }
+      pendingTextHistoryKey = null;
+      pushHistory({ skipFlush: true });
+    }
+
+    function scheduleTextHistoryCommit(fieldKey) {
+      if (!ctx) return;
+      if (pendingTextHistoryKey && pendingTextHistoryKey !== fieldKey) {
+        flushPendingHistory();
+      }
+      pendingTextHistoryKey = fieldKey;
+      clearTimeout(textHistoryTimer);
+      textHistoryTimer = setTimeout(() => {
+        flushPendingHistory();
+      }, 650);
+      updateDirtyIndicator();
+      updateToolbarControls();
+    }
+
+    function restoreHistoryEntry(entry) {
+      if (!ctx || !entry) return;
+      const keepViewport = clone(ctx.graph?.viewport || { x: 0, y: 0, zoom: 1 });
+      ctx.graph = { ...clone(entry.graph), viewport: keepViewport };
+      ctx.name = String(entry.name ?? '');
+      ctx.description = String(entry.description ?? '');
+      ctx.purpose = String(entry.purpose ?? 'custom');
+      ctx.defaultMaxRounds = Number(entry.defaultMaxRounds) || 3;
+      ctx.defaultAutoFinalFix = Boolean(entry.defaultAutoFinalFix);
+      ctx.defaultMaxFinalFixRounds = Number(entry.defaultMaxFinalFixRounds) || 0;
+      if (ctx.selectedNodeId && !getNode(ctx.selectedNodeId)) {
+        ctx.selectedNodeId = null;
+      }
+      if (ctx.selectedEdgeId && !getEdge(ctx.selectedEdgeId)) {
+        ctx.selectedEdgeId = null;
+      }
     }
 
     function scheduleValidate() {
@@ -560,7 +679,7 @@
             </div>
             <div class="field-group">
               <label class="field-label">连线标签</label>
-              <input class="input input-sm" value="${esc(edge.label || '')}" placeholder="${isRej ? '退回修改' : '交付下一步'}" oninput="window.workflowCanvas.updateEdge('${esc(edge.id)}', 'label', this.value)" />
+              <input class="input input-sm" value="${esc(edge.label || '')}" placeholder="${isRej ? '退回修改' : '交付下一步'}" oninput="window.workflowCanvas.updateEdge('${esc(edge.id)}', 'label', this.value)" onblur="window.workflowCanvas.flushPendingHistory()" />
             </div>
             ${
               isRej
@@ -592,7 +711,7 @@
             </div>
             <div class="field-group" style="margin-top:6px;">
               <label class="field-label">工作流名称</label>
-              <input class="input input-sm" value="${esc(ctx.name)}" oninput="window.workflowCanvas.setMeta('name', this.value)" />
+              <input id="wfcInspNameInput" class="input input-sm" value="${esc(ctx.name)}" oninput="window.workflowCanvas.setMeta('name', this.value)" onblur="window.workflowCanvas.flushPendingHistory()" />
             </div>
             <div class="field-group">
               <label class="field-label">总轮次上限（1–10）</label>
@@ -612,7 +731,7 @@
             </div>
             <div class="field-group">
               <label class="field-label">名称</label>
-              <input class="input input-sm" value="${esc(node.name || '')}" oninput="window.workflowCanvas.updateNode('${esc(node.id)}', 'name', this.value)" />
+              <input class="input input-sm" value="${esc(node.name || '')}" oninput="window.workflowCanvas.updateNode('${esc(node.id)}', 'name', this.value)" onblur="window.workflowCanvas.flushPendingHistory()" />
             </div>
             <div class="muted" style="font-size:12px;">入口/终点节点不可删除。</div>
           </div>
@@ -641,7 +760,7 @@
           </div>
           <div class="field-group">
             <label class="field-label">① 这一步叫什么</label>
-            <input class="input input-sm" value="${esc(node.name || '')}" placeholder="比如：写代码 / 查问题" oninput="window.workflowCanvas.updateNode('${esc(node.id)}', 'name', this.value)" />
+            <input class="input input-sm" value="${esc(node.name || '')}" placeholder="比如：写代码 / 查问题" oninput="window.workflowCanvas.updateNode('${esc(node.id)}', 'name', this.value)" onblur="window.workflowCanvas.flushPendingHistory()" />
           </div>
           ${
             !isGate
@@ -712,7 +831,7 @@
                   </div>`
                 : ''
             }
-            <textarea class="textarea" data-field="promptTemplate" rows="3" placeholder="${isGate ? '提醒自己重点检查哪些内容...' : '直接写大白话，不需要懂任何代码语法...'}" oninput="window.workflowCanvas.updateNode('${esc(node.id)}', 'promptTemplate', this.value)">${esc(node.promptTemplate || '')}</textarea>
+            <textarea class="textarea" data-field="promptTemplate" rows="3" placeholder="${isGate ? '提醒自己重点检查哪些内容...' : '直接写大白话，不需要懂任何代码语法...'}" oninput="window.workflowCanvas.updateNode('${esc(node.id)}', 'promptTemplate', this.value)" onblur="window.workflowCanvas.flushPendingHistory()">${esc(node.promptTemplate || '')}</textarea>
             ${
               !isGate
                 ? `<div class="wfc-chip-row" style="margin-top:4px;">
@@ -757,7 +876,7 @@
                   ? `
                 <div class="field-group">
                   <label class="field-label">模型覆盖（可选）</label>
-                  <input class="input input-sm mono" data-field="modelOverride" value="${esc(node.modelOverride || '')}" placeholder="留空沿用成员默认" oninput="window.workflowCanvas.updateNode('${esc(node.id)}', 'modelOverride', this.value || undefined)" />
+                  <input class="input input-sm mono" data-field="modelOverride" value="${esc(node.modelOverride || '')}" placeholder="留空沿用成员默认" oninput="window.workflowCanvas.updateNode('${esc(node.id)}', 'modelOverride', this.value || undefined)" onblur="window.workflowCanvas.flushPendingHistory()" />
                 </div>
                 <div class="field-group">
                   <label class="field-label">推理等级覆盖（可选）</label>
@@ -771,11 +890,11 @@
                 </div>
                 <div class="field-group">
                   <label class="field-label">节点级系统提示词覆盖（可选）</label>
-                  <textarea class="textarea" data-field="systemPromptOverride" rows="2" placeholder="留空沿用成员默认系统提示词" oninput="window.workflowCanvas.updateNode('${esc(node.id)}', 'systemPromptOverride', this.value || undefined)">${esc(node.systemPromptOverride || '')}</textarea>
+                  <textarea class="textarea" data-field="systemPromptOverride" rows="2" placeholder="留空沿用成员默认系统提示词" oninput="window.workflowCanvas.updateNode('${esc(node.id)}', 'systemPromptOverride', this.value || undefined)" onblur="window.workflowCanvas.flushPendingHistory()">${esc(node.systemPromptOverride || '')}</textarea>
                 </div>
                 <div class="field-group">
                   <label class="field-label">测试命令 testCommand（可选）</label>
-                  <input class="input input-sm mono" data-field="testCommand" value="${esc(node.testCommand || '')}" placeholder="例如：npm test" oninput="window.workflowCanvas.updateNode('${esc(node.id)}', 'testCommand', this.value || undefined)" />
+                  <input class="input input-sm mono" data-field="testCommand" value="${esc(node.testCommand || '')}" placeholder="例如：npm test" oninput="window.workflowCanvas.updateNode('${esc(node.id)}', 'testCommand', this.value || undefined)" onblur="window.workflowCanvas.flushPendingHistory()" />
                 </div>
                 <div class="field-group">
                   <label class="field-label">单步超时（秒）</label>
@@ -803,7 +922,7 @@
       `;
     }
 
-    function renderOverlay() {
+    function renderOverlay(opts = {}) {
       const root = document.getElementById('wfcOverlayRoot');
       if (!root) return;
       if (!ctx) {
@@ -811,7 +930,6 @@
         return;
       }
       const zoom = ctx.graph.viewport?.zoom || 1;
-      const agents = getAgents();
       const justDroppedId = ctx.lastDroppedNodeId || null;
       ctx.lastDroppedNodeId = null;
 
@@ -863,23 +981,86 @@
         })
         .join('');
 
+      const inspOpen = Boolean(ctx.inspectorOpen);
+      const execCount = (ctx.graph.nodes || []).filter((n) => n.kind !== 'start' && n.kind !== 'end').length;
+      const stageSize = computeStageSize();
+      const existingShell = document.getElementById('wfcShell');
+
+      if (existingShell && !opts.fullRebuild) {
+        const nameInp = document.getElementById('wfcNameInput');
+        if (nameInp && nameInp.value !== String(ctx.name ?? '')) {
+          nameInp.value = String(ctx.name ?? '');
+        }
+        const verEl = document.getElementById('wfcVersionBadge');
+        if (verEl) verEl.textContent = `v${ctx.version || 1}`;
+        const inspBtn = document.getElementById('wfcToggleInspBtn');
+        if (inspBtn) inspBtn.textContent = inspOpen ? '收起属性' : '属性';
+        const zoomPct = document.getElementById('wfcZoomPct');
+        if (zoomPct) zoomPct.textContent = `${Math.round(zoom * 100)}%`;
+
+        const stage = document.getElementById('wfcStage');
+        if (stage) {
+          stage.style.width = `${stageSize.w}px`;
+          stage.style.height = `${stageSize.h}px`;
+          stage.style.transform = `scale(${zoom})`;
+          stage.innerHTML = `${buildEdgesSvg()}${nodesHtml}`;
+        }
+
+        const bodyEl = document.getElementById('wfcBody');
+        if (bodyEl) {
+          bodyEl.className = `wfc-body ${inspOpen ? 'inspector-open' : 'inspector-collapsed'}`;
+          let inspEl = document.getElementById('wfcInspector');
+          if (inspOpen) {
+            const prevRightTop = inspEl ? inspEl.scrollTop : 0;
+            if (!inspEl) {
+              inspEl = document.createElement('div');
+              inspEl.className = 'wfc-right';
+              inspEl.id = 'wfcInspector';
+              bodyEl.appendChild(inspEl);
+            }
+            inspEl.innerHTML = renderInspector();
+            inspEl.scrollTop = prevRightTop;
+          } else if (inspEl) {
+            inspEl.remove();
+          }
+        }
+
+        if (opts.refreshSidebar) {
+          const leftEl = document.querySelector('.wfc-left');
+          const prevLeftTop = leftEl ? leftEl.scrollTop : 0;
+          const groupsEl = document.getElementById('wfcLeftGroups');
+          if (groupsEl) groupsEl.innerHTML = renderSidebarGroupsHtml();
+          if (leftEl) leftEl.scrollTop = prevLeftTop;
+        }
+
+        updateValidationBadge();
+        updateDirtyIndicator();
+        updateToolbarControls();
+        if (isSaving) setSaveButtonsDisabled(true);
+        return;
+      }
+
       const prevWrap = document.getElementById('wfcStageWrap');
       const prevScrollLeft = prevWrap ? prevWrap.scrollLeft : 0;
       const prevScrollTop = prevWrap ? prevWrap.scrollTop : 0;
-      const inspOpen = Boolean(ctx.inspectorOpen);
-      const execCount = (ctx.graph.nodes || []).filter((n) => n.kind !== 'start' && n.kind !== 'end').length;
+      const prevLeft = document.querySelector('.wfc-left');
+      const prevLeftScrollTop = prevLeft ? prevLeft.scrollTop : 0;
+      const prevRight = document.getElementById('wfcInspector');
+      const prevRightScrollTop = prevRight ? prevRight.scrollTop : 0;
+      const sidebarQ = String(ctx.sidebarQuery || '');
 
       root.innerHTML = `
-        <div class="wfc-shell">
+        <div class="wfc-shell" id="wfcShell">
           <div class="wfc-topbar">
             <div class="wfc-topbar-left">
-              <button type="button" class="btn btn-ghost btn-sm" onclick="window.workflowCanvas.close()">← 返回</button>
-              <input id="wfcNameInput" class="input input-sm wfc-name-input" value="${esc(ctx.name)}" oninput="window.workflowCanvas.setMeta('name', this.value)" />
+              <button type="button" id="wfcBackBtn" class="btn btn-ghost btn-sm" onclick="window.workflowCanvas.requestClose()">← 返回</button>
+              <input id="wfcNameInput" class="input input-sm wfc-name-input" value="${esc(ctx.name)}" oninput="window.workflowCanvas.setMeta('name', this.value)" onblur="window.workflowCanvas.flushPendingHistory()" />
               <span id="wfcVersionBadge" class="badge badge-muted mono">v${ctx.version || 1}</span>
+              <span id="wfcDirtyBadge" class="badge badge-warning wfc-dirty-badge ${isDirty() ? '' : 'hidden'}" title="当前画布有尚未保存的修改">未保存</span>
               <span id="wfcValidateBadge" class="badge badge-muted">检查中...</span>
             </div>
             <div class="wfc-topbar-right">
-              <select class="select select-sm wfc-preset-select" onchange="window.workflowCanvas.applyPreset(this.value);this.value='';">
+              <select id="wfcPresetSelect" class="select select-sm wfc-preset-select" onchange="window.workflowCanvas.requestApplyPreset(this.value, this)">
                 <option value="">换模板...</option>
                 <option value="dev_audit">写代码 + 自动找茬</option>
                 <option value="dev_audit_gate">做完让我点头再交</option>
@@ -887,57 +1068,38 @@
                 <option value="blank">空白画布自己拼</option>
               </select>
               <button type="button" class="btn btn-secondary btn-xs" onclick="window.workflowCanvas.autoLayout()">整理排版</button>
-              <button type="button" class="btn btn-secondary btn-xs" onclick="window.workflowCanvas.undo()">撤销</button>
-              <button type="button" class="btn btn-secondary btn-xs" onclick="window.workflowCanvas.redo()">重做</button>
+              <button type="button" id="wfcUndoBtn" class="btn btn-secondary btn-xs" onclick="window.workflowCanvas.undo()" title="撤销（画布焦点 Ctrl/Cmd+Z）">撤销</button>
+              <button type="button" id="wfcRedoBtn" class="btn btn-secondary btn-xs" onclick="window.workflowCanvas.redo()" title="重做（画布焦点 Ctrl/Cmd+Shift+Z / Ctrl+Y）">重做</button>
               <button type="button" id="wfcNoticesBtn" class="btn btn-ghost btn-xs" onclick="window.aiAvatars && window.aiAvatars.openNoticesModal()" title="查看本地 AI 拟人立绘署名与第三方许可">立绘署名</button>
               <button type="button" id="wfcToggleInspBtn" class="btn btn-ghost btn-xs" onclick="window.workflowCanvas.toggleInspector()" title="展开或收起右侧属性栏">${inspOpen ? '收起属性' : '属性'}</button>
-              <button type="button" id="wfcSaveBtn" class="btn btn-secondary btn-sm" onclick="window.workflowCanvas.save(false)">保存工作流</button>
+              <button type="button" id="wfcSaveBtn" class="btn btn-secondary btn-sm" data-dirty="${isDirty() ? '1' : '0'}" onclick="window.workflowCanvas.save(false)" title="保存工作流（Ctrl/Cmd+S）">保存工作流</button>
               ${ctx.isEdit ? `<button type="button" id="wfcSaveAsBtn" class="btn btn-secondary btn-sm" onclick="window.workflowCanvas.saveAsNew()">另存为模板</button>` : ''}
               <button type="button" id="wfcSaveAndUseBtn" class="btn btn-primary btn-sm" onclick="window.workflowCanvas.save(true)">保存并在工作台使用</button>
             </div>
           </div>
-          <div class="wfc-body ${inspOpen ? 'inspector-open' : 'inspector-collapsed'}">
+          <div class="wfc-body ${inspOpen ? 'inspector-open' : 'inspector-collapsed'}" id="wfcBody">
             <div class="wfc-left">
-              <div class="wfc-left-title">AI 成员（整卡拖上画布 · 拖到卡片换人）</div>
-              <div class="wfc-members">
-                ${agents
-                  .map(
-                    (a) => `<button type="button" class="wfc-member-btn wfc-draggable-card" data-drag-kind="member" data-agent-id="${esc(a.id)}" onmousedown="window.workflowCanvas.onMemberMouseDown(event, '${esc(a.id)}')" onclick="window.workflowCanvas.onSidebarCardClick(event, 'member', '${esc(a.id)}')" title="整卡可拖：拖到空白建节点，拖到已有节点换人，点头像看立绘，单击直接加入">
-                      ${avatarHtml(a, 34, 'wfc-member-avatar')}
-                      <span class="wfc-member-info">
-                        <strong class="truncate">${esc(a.name)}</strong>
-                        <span class="subtle truncate" style="font-size:11px;">${esc(a.role || '成员')} · ${esc(a.adapter === 'file_relay' ? '共享文件' : a.adapter === 'cli' ? (a.config?.cliPreset || 'cli') : a.adapter)}</span>
-                      </span>
-                    </button>`
-                  )
-                  .join('')}
+              <div class="wfc-sidebar-search-wrap">
+                <input
+                  id="wfcSidebarSearch"
+                  type="text"
+                  class="input input-sm wfc-sidebar-search-input"
+                  value="${esc(sidebarQ)}"
+                  placeholder="筛选成员、职责或环节..."
+                  aria-label="筛选成员、职责或环节"
+                  oninput="window.workflowCanvas.setSidebarSearch(this.value)"
+                />
+                <button
+                  type="button"
+                  id="wfcSidebarSearchClear"
+                  class="wfc-sidebar-search-clear ${sidebarQ.trim() ? '' : 'hidden'}"
+                  onclick="window.workflowCanvas.clearSidebarSearch()"
+                  title="清空筛选并恢复位置"
+                  aria-label="清空筛选"
+                >×</button>
               </div>
-              <div class="wfc-left-title" style="margin-top:12px;">按角色拖入（整卡拖入 · 按职责绑定）</div>
-              <div class="wfc-roles">
-                ${normalizedRoles()
-                  .map((r) => {
-                    const defAg = resolveRoleDefaultAgent(r.id);
-                    const sub = defAg ? `按职责绑定 · 默认 ${defAg.name}` : '按职责绑定 · 自动匹配';
-                    return `<button type="button" class="wfc-role-btn wfc-draggable-card" data-drag-kind="role" data-role-slot="${esc(r.id)}" onmousedown="window.workflowCanvas.onRoleMouseDown(event, '${esc(r.id)}')" onclick="window.workflowCanvas.onSidebarCardClick(event, 'role', '${esc(r.id)}')" title="整卡可拖：拖到空白按角色建节点，拖到已有节点切换为按该角色执行，单击直接加入">
-                      ${avatarHtml(defAg || { id: r.id, name: r.label }, 32, 'wfc-role-avatar')}
-                      <span class="wfc-member-info">
-                        <strong class="truncate">${esc(r.label)}</strong>
-                        <span class="subtle truncate" style="font-size:11px;">${esc(sub)}</span>
-                      </span>
-                    </button>`;
-                  })
-                  .join('')}
-              </div>
-              <div class="wfc-left-title" style="margin-top:12px;">加一个环节（整卡拖入或点一下加入）</div>
-              <div class="wfc-palette">
-                ${['work', 'audit', 'human_gate', 'notify']
-                  .map(
-                    (k) => `<button type="button" class="wfc-palette-btn wfc-draggable-card" data-drag-kind="step" data-step-kind="${k}" style="flex-direction:column;align-items:flex-start;gap:2px;" onmousedown="window.workflowCanvas.onStepMouseDown(event, '${k}')" onclick="window.workflowCanvas.onSidebarCardClick(event, 'step', '${k}')" title="整卡可拖到画布空白处放置，或单击自动加入">
-                      <strong>+ ${esc(KIND_META[k].label)}</strong>
-                      <span class="subtle" style="font-size:11px;font-weight:400;">${esc(KIND_META[k].sub)}</span>
-                    </button>`
-                  )
-                  .join('')}
+              <div id="wfcLeftGroups" class="wfc-left-groups">
+                ${renderSidebarGroupsHtml()}
               </div>
             </div>
             <div class="wfc-center-shell" id="wfcCenterShell">
@@ -949,7 +1111,7 @@
                 onmouseup="window.workflowCanvas.onStageMouseUp(event)"
                 onwheel="window.workflowCanvas.onStageWheel(event)"
               >
-                <div class="wfc-stage" id="wfcStage" style="width:${computeStageSize().w}px;height:${computeStageSize().h}px;transform:scale(${zoom});transform-origin:0 0;">
+                <div class="wfc-stage" id="wfcStage" style="width:${stageSize.w}px;height:${stageSize.h}px;transform:scale(${zoom});transform-origin:0 0;">
                   ${buildEdgesSvg()}
                   ${nodesHtml}
                 </div>
@@ -962,7 +1124,7 @@
               <div class="wfc-float-bar" onmousedown="event.stopPropagation()">
                 <button type="button" class="btn btn-secondary btn-xs" data-float-action="autoConnect" onclick="window.workflowCanvas.autoConnect()" title="按从左到右顺序自动串连">自动连线</button>
                 <button type="button" class="btn btn-secondary btn-xs" data-float-action="zoomOut" onclick="window.workflowCanvas.zoomBy(-0.1)">−</button>
-                <span class="subtle mono" style="font-size:12px;min-width:36px;text-align:center;">${Math.round(zoom * 100)}%</span>
+                <span id="wfcZoomPct" class="subtle mono" style="font-size:12px;min-width:36px;text-align:center;">${Math.round(zoom * 100)}%</span>
                 <button type="button" class="btn btn-secondary btn-xs" data-float-action="zoomIn" onclick="window.workflowCanvas.zoomBy(0.1)">+</button>
                 <button type="button" class="btn btn-secondary btn-xs" data-float-action="fitView" onclick="window.workflowCanvas.fitView()" title="适应画布">适应</button>
               </div>
@@ -976,7 +1138,199 @@
         nextWrap.scrollLeft = prevScrollLeft;
         nextWrap.scrollTop = prevScrollTop;
       }
+      const nextLeft = document.querySelector('.wfc-left');
+      if (nextLeft) {
+        nextLeft.scrollTop = prevLeftScrollTop;
+      }
+      const nextRight = document.getElementById('wfcInspector');
+      if (nextRight) {
+        nextRight.scrollTop = prevRightScrollTop;
+      }
       updateValidationBadge();
+      updateDirtyIndicator();
+      updateToolbarControls();
+      if (isSaving) setSaveButtonsDisabled(true);
+    }
+
+    function renderSidebarGroupsHtml() {
+      if (!ctx) return '';
+      const agents = getAgents();
+      const roles = normalizedRoles();
+      const stepKinds = ['work', 'audit', 'human_gate', 'notify'];
+      const q = String(ctx.sidebarQuery || '').trim().toLowerCase();
+      const groups = ctx.sidebarGroups || { members: true, roles: true, steps: true };
+
+      const matchedAgents = q
+        ? agents.filter((a) => {
+            const hay = [
+              a.name,
+              a.id,
+              a.role,
+              a.adapter === 'file_relay' ? '共享文件 file_relay' : a.adapter,
+              a.config?.cliPreset,
+              a.config?.model,
+              a.config?.modelDisplayName,
+            ]
+              .filter(Boolean)
+              .join(' ')
+              .toLowerCase();
+            return hay.includes(q);
+          })
+        : agents;
+
+      const matchedRoles = q
+        ? roles.filter((r) => {
+            const defAg = resolveRoleDefaultAgent(r.id);
+            const hay = [r.label, r.id, defAg?.name].filter(Boolean).join(' ').toLowerCase();
+            return hay.includes(q);
+          })
+        : roles;
+
+      const matchedSteps = q
+        ? stepKinds.filter((k) => {
+            const km = KIND_META[k] || {};
+            const hay = [k, km.label, km.sub].filter(Boolean).join(' ').toLowerCase();
+            return hay.includes(q);
+          })
+        : stepKinds;
+
+      const memOpen = q ? matchedAgents.length > 0 : groups.members !== false;
+      const roleOpen = q ? matchedRoles.length > 0 : groups.roles !== false;
+      const stepOpen = q ? matchedSteps.length > 0 : groups.steps !== false;
+
+      if (q && matchedAgents.length === 0 && matchedRoles.length === 0 && matchedSteps.length === 0) {
+        return `<div class="wfc-sidebar-empty muted">未找到匹配「${esc(ctx.sidebarQuery.trim())}」的成员、角色或环节</div>`;
+      }
+
+      const memCount = q ? `${matchedAgents.length}/${agents.length}` : `${agents.length}`;
+      const roleCount = q ? `${matchedRoles.length}/${roles.length}` : `${roles.length}`;
+      const stepCount = q ? `${matchedSteps.length}/${stepKinds.length}` : `${stepKinds.length}`;
+
+      return `
+        <div class="wfc-sidebar-group" data-group="members">
+          <button type="button" class="wfc-group-toggle" data-sidebar-group="members" aria-expanded="${memOpen ? 'true' : 'false'}" onclick="window.workflowCanvas.toggleSidebarGroup('members')">
+            <span class="wfc-group-chevron">${memOpen ? '▾' : '▸'}</span>
+            <span class="wfc-group-label">AI 成员</span>
+            <span class="wfc-group-count mono">${memCount}</span>
+          </button>
+          ${
+            memOpen
+              ? `<div class="wfc-members">
+                  ${matchedAgents
+                    .map(
+                      (a) => `<button type="button" class="wfc-member-btn wfc-draggable-card" data-drag-kind="member" data-agent-id="${esc(a.id)}" onmousedown="window.workflowCanvas.onMemberMouseDown(event, '${esc(a.id)}')" onclick="window.workflowCanvas.onSidebarCardClick(event, 'member', '${esc(a.id)}')" title="整卡可拖：拖到空白建节点，拖到已有节点换人，点头像看立绘，单击直接加入">
+                        ${avatarHtml(a, 34, 'wfc-member-avatar')}
+                        <span class="wfc-member-info">
+                          <strong class="truncate">${esc(a.name)}</strong>
+                          <span class="subtle truncate" style="font-size:11px;">${esc(a.role || '成员')} · ${esc(a.adapter === 'file_relay' ? '共享文件' : a.adapter === 'cli' ? (a.config?.cliPreset || 'cli') : a.adapter)}</span>
+                        </span>
+                      </button>`
+                    )
+                    .join('')}
+                </div>`
+              : ''
+          }
+        </div>
+        <div class="wfc-sidebar-group" data-group="roles">
+          <button type="button" class="wfc-group-toggle" data-sidebar-group="roles" aria-expanded="${roleOpen ? 'true' : 'false'}" onclick="window.workflowCanvas.toggleSidebarGroup('roles')">
+            <span class="wfc-group-chevron">${roleOpen ? '▾' : '▸'}</span>
+            <span class="wfc-group-label">按角色拖入</span>
+            <span class="wfc-group-count mono">${roleCount}</span>
+          </button>
+          ${
+            roleOpen
+              ? `<div class="wfc-roles">
+                  ${matchedRoles
+                    .map((r) => {
+                      const defAg = resolveRoleDefaultAgent(r.id);
+                      const sub = defAg ? `按职责绑定 · 默认 ${defAg.name}` : '按职责绑定 · 自动匹配';
+                      return `<button type="button" class="wfc-role-btn wfc-draggable-card" data-drag-kind="role" data-role-slot="${esc(r.id)}" onmousedown="window.workflowCanvas.onRoleMouseDown(event, '${esc(r.id)}')" onclick="window.workflowCanvas.onSidebarCardClick(event, 'role', '${esc(r.id)}')" title="整卡可拖：拖到空白按角色建节点，拖到已有节点切换为按该角色执行，单击直接加入">
+                        ${avatarHtml(defAg || { id: r.id, name: r.label }, 32, 'wfc-role-avatar')}
+                        <span class="wfc-member-info">
+                          <strong class="truncate">${esc(r.label)}</strong>
+                          <span class="subtle truncate" style="font-size:11px;">${esc(sub)}</span>
+                        </span>
+                      </button>`;
+                    })
+                    .join('')}
+                </div>`
+              : ''
+          }
+        </div>
+        <div class="wfc-sidebar-group" data-group="steps">
+          <button type="button" class="wfc-group-toggle" data-sidebar-group="steps" aria-expanded="${stepOpen ? 'true' : 'false'}" onclick="window.workflowCanvas.toggleSidebarGroup('steps')">
+            <span class="wfc-group-chevron">${stepOpen ? '▾' : '▸'}</span>
+            <span class="wfc-group-label">加一个环节</span>
+            <span class="wfc-group-count mono">${stepCount}</span>
+          </button>
+          ${
+            stepOpen
+              ? `<div class="wfc-palette">
+                  ${matchedSteps
+                    .map(
+                      (k) => `<button type="button" class="wfc-palette-btn wfc-draggable-card" data-drag-kind="step" data-step-kind="${k}" style="flex-direction:column;align-items:flex-start;gap:2px;" onmousedown="window.workflowCanvas.onStepMouseDown(event, '${k}')" onclick="window.workflowCanvas.onSidebarCardClick(event, 'step', '${k}')" title="整卡可拖到画布空白处放置，或单击自动加入">
+                        <strong>+ ${esc(KIND_META[k].label)}</strong>
+                        <span class="subtle" style="font-size:11px;font-weight:400;">${esc(KIND_META[k].sub)}</span>
+                      </button>`
+                    )
+                    .join('')}
+                </div>`
+              : ''
+          }
+        </div>
+      `;
+    }
+
+    function setSidebarSearch(val) {
+      if (!ctx) return;
+      const leftEl = document.querySelector('.wfc-left');
+      const prevTrim = String(ctx.sidebarQuery || '').trim();
+      const nextRaw = String(val ?? '');
+      const nextTrim = nextRaw.trim();
+      if (!prevTrim && nextTrim) {
+        ctx.sidebarPreFilterScrollTop = leftEl ? leftEl.scrollTop : 0;
+      }
+      ctx.sidebarQuery = nextRaw;
+      const groupsEl = document.getElementById('wfcLeftGroups');
+      if (groupsEl) {
+        groupsEl.innerHTML = renderSidebarGroupsHtml();
+      }
+      const clearBtn = document.getElementById('wfcSidebarSearchClear');
+      if (clearBtn) {
+        clearBtn.classList.toggle('hidden', !nextTrim);
+      }
+      if (leftEl) {
+        if (prevTrim && !nextTrim) {
+          if (typeof ctx.sidebarPreFilterScrollTop === 'number') {
+            leftEl.scrollTop = ctx.sidebarPreFilterScrollTop;
+          }
+          ctx.sidebarPreFilterScrollTop = null;
+        } else if (nextTrim) {
+          leftEl.scrollTop = 0;
+        }
+      }
+    }
+
+    function clearSidebarSearch() {
+      if (!ctx) return;
+      const inp = document.getElementById('wfcSidebarSearch');
+      if (inp) inp.value = '';
+      setSidebarSearch('');
+    }
+
+    function toggleSidebarGroup(groupKey) {
+      if (!ctx || !groupKey) return;
+      const leftEl = document.querySelector('.wfc-left');
+      const prevTop = leftEl ? leftEl.scrollTop : 0;
+      ctx.sidebarGroups = ctx.sidebarGroups || { members: true, roles: true, steps: true };
+      ctx.sidebarGroups[groupKey] = !ctx.sidebarGroups[groupKey];
+      const groupsEl = document.getElementById('wfcLeftGroups');
+      if (groupsEl) {
+        groupsEl.innerHTML = renderSidebarGroupsHtml();
+      }
+      if (leftEl) {
+        leftEl.scrollTop = prevTop;
+      }
     }
 
     function ensureRoot() {
@@ -1025,6 +1379,10 @@
           history: [],
           historyIdx: -1,
           connecting: null,
+          savedBaseline: '',
+          sidebarQuery: '',
+          sidebarPreFilterScrollTop: null,
+          sidebarGroups: { members: true, roles: true, steps: true },
         };
       } else {
         const seed = makeDefaultGraphFromAgents(preset, agents);
@@ -1048,12 +1406,124 @@
           history: [],
           historyIdx: -1,
           connecting: null,
+          savedBaseline: '',
+          sidebarQuery: '',
+          sidebarPreFilterScrollTop: null,
+          sidebarGroups: { members: true, roles: true, steps: true },
         };
       }
-      pushHistory();
+      clearTimeout(textHistoryTimer);
+      textHistoryTimer = null;
+      pendingTextHistoryKey = null;
+      isSaving = false;
+      ctx.savedBaseline = serializeDocumentSnapshot();
+      pushHistory({ skipFlush: true });
+      bindGlobalCanvasListeners();
       ensureRoot();
-      renderOverlay();
+      renderOverlay({ fullRebuild: true });
       scheduleValidate();
+    }
+
+    function isTextEditableTarget(el) {
+      if (!el || typeof el !== 'object') return false;
+      const tag = String(el.tagName || '').toUpperCase();
+      if (tag === 'TEXTAREA' || tag === 'SELECT') return true;
+      if (tag === 'INPUT') {
+        const t = String(el.type || 'text').toLowerCase();
+        return !['button', 'submit', 'reset', 'checkbox', 'radio', 'file'].includes(t);
+      }
+      return Boolean(el.isContentEditable);
+    }
+
+    function closeConfirmModal() {
+      document.getElementById('wfcConfirmModal')?.remove();
+    }
+
+    function openConfirmModal(opts = {}) {
+      closeConfirmModal();
+      const modal = document.createElement('div');
+      modal.id = 'wfcConfirmModal';
+      modal.className = 'wfc-confirm-backdrop';
+      modal.setAttribute('role', 'alertdialog');
+      modal.setAttribute('aria-modal', 'true');
+      modal.innerHTML = `
+        <div class="wfc-confirm-card" onclick="event.stopPropagation()">
+          <strong class="wfc-confirm-title">${esc(opts.title || '确认操作')}</strong>
+          <p class="wfc-confirm-msg">${esc(opts.message || '')}</p>
+          <div class="wfc-confirm-actions">
+            <button type="button" id="wfcConfirmCancelBtn" class="btn btn-secondary btn-sm">${esc(opts.cancelLabel || '继续编辑')}</button>
+            <button type="button" id="wfcConfirmDiscardBtn" class="btn btn-primary btn-sm wfc-confirm-danger">${esc(opts.discardLabel || '放弃修改')}</button>
+          </div>
+        </div>
+      `;
+      const cancel = () => {
+        closeConfirmModal();
+        if (typeof opts.onCancel === 'function') opts.onCancel();
+      };
+      const discard = () => {
+        closeConfirmModal();
+        if (typeof opts.onDiscard === 'function') opts.onDiscard();
+      };
+      modal.addEventListener('click', cancel);
+      modal.querySelector('#wfcConfirmCancelBtn')?.addEventListener('click', cancel);
+      modal.querySelector('#wfcConfirmDiscardBtn')?.addEventListener('click', discard);
+      document.body.appendChild(modal);
+      modal.querySelector('#wfcConfirmCancelBtn')?.focus();
+    }
+
+    function onBeforeUnload(ev) {
+      if (!ctx || !isDirty()) return;
+      ev.preventDefault();
+      ev.returnValue = '';
+    }
+
+    function onGlobalKeyDown(ev) {
+      if (!ctx) return;
+      if (document.getElementById('wfcConfirmModal')) {
+        if (ev.key === 'Escape') {
+          ev.preventDefault();
+          closeConfirmModal();
+        }
+        return;
+      }
+      if (document.getElementById('aiPortraitModal') || document.getElementById('aiNoticesModal')) {
+        return;
+      }
+      if (memberDrag) return;
+      const mod = (ev.ctrlKey || ev.metaKey) && !ev.altKey;
+      if (!mod) return;
+      const key = String(ev.key || '').toLowerCase();
+      if (key === 's') {
+        ev.preventDefault();
+        void save(false);
+        return;
+      }
+      if (key === 'z' || key === 'y') {
+        if (isTextEditableTarget(ev.target)) return;
+        const overlay = document.getElementById('wfcOverlayRoot');
+        const active = document.activeElement;
+        if (active && active !== document.body && overlay && !overlay.contains(active)) return;
+        ev.preventDefault();
+        if (key === 'y' || ev.shiftKey) {
+          redo();
+        } else {
+          undo();
+        }
+      }
+    }
+
+    function bindGlobalCanvasListeners() {
+      if (globalListenersBound) return;
+      globalListenersBound = true;
+      window.addEventListener('beforeunload', onBeforeUnload);
+      window.addEventListener('keydown', onGlobalKeyDown);
+    }
+
+    function unbindGlobalCanvasListeners() {
+      if (!globalListenersBound) return;
+      globalListenersBound = false;
+      window.removeEventListener('beforeunload', onBeforeUnload);
+      window.removeEventListener('keydown', onGlobalKeyDown);
     }
 
     function cleanupMemberDragDom() {
@@ -1068,8 +1538,14 @@
       });
     }
 
-    function close() {
+    function forceClose() {
+      clearTimeout(validateTimer);
+      clearTimeout(textHistoryTimer);
+      textHistoryTimer = null;
+      pendingTextHistoryKey = null;
+      closeConfirmModal();
       cleanupMemberDragDom();
+      unbindGlobalCanvasListeners();
       if (memberDrag) {
         window.removeEventListener('mousemove', memberDrag.onMove);
         window.removeEventListener('mouseup', memberDrag.onUp);
@@ -1078,9 +1554,35 @@
       }
       dragState = null;
       panState = null;
+      isSaving = false;
       ctx = null;
       const root = document.getElementById('wfcOverlayRoot');
       if (root) root.remove();
+    }
+
+    function requestClose() {
+      if (!ctx || isSaving) return false;
+      flushPendingHistory();
+      if (!isDirty()) {
+        forceClose();
+        return true;
+      }
+      openConfirmModal({
+        title: '有尚未保存的画布修改',
+        message: '当前工作流包含未保存的改动。如果现在返回，这些修改将会丢失（草稿不会保存到浏览器本地存储）。',
+        cancelLabel: '继续编辑',
+        discardLabel: '放弃修改并返回',
+        onDiscard: () => forceClose(),
+      });
+      return false;
+    }
+
+    function close(force = false) {
+      if (force === true) {
+        forceClose();
+        return true;
+      }
+      return requestClose();
     }
 
     function toggleInspector(forceVal) {
@@ -1089,17 +1591,37 @@
       renderOverlay();
     }
 
+    function requestApplyPreset(preset, selectEl) {
+      if (selectEl) selectEl.value = '';
+      if (!ctx || !preset || isSaving) return;
+      flushPendingHistory();
+      if (!isDirty()) {
+        applyPreset(preset);
+        return;
+      }
+      openConfirmModal({
+        title: '切换模板将替换当前修改',
+        message: '当前画布包含尚未保存的修改。是否放弃当前内容并套用新模板？（切换后仍可通过「撤销」恢复原状）',
+        cancelLabel: '继续编辑',
+        discardLabel: '放弃并切换模板',
+        onDiscard: () => applyPreset(preset),
+      });
+    }
+
     function applyPreset(preset) {
       if (!ctx || !preset) return;
+      flushPendingHistory();
       const seed = makeDefaultGraphFromAgents(preset, getAgents());
-      ctx.graph = seed.graph;
+      const keepViewport = clone(ctx.graph?.viewport || { x: 0, y: 0, zoom: 1 });
+      ctx.graph = { ...seed.graph, viewport: keepViewport };
       if (!ctx.isEdit) ctx.name = seed.name;
+      ctx.purpose = seed.purpose || 'custom';
       ctx.defaultMaxRounds = seed.defaultMaxRounds;
       ctx.selectedNodeId = null;
       ctx.selectedEdgeId = null;
       ctx.inspectorOpen = false;
       ctx.validation = { valid: false, pending: true, errors: [], count: 0 };
-      pushHistory();
+      pushHistory({ skipFlush: true });
       renderOverlay();
       scheduleValidate();
     }
@@ -1375,15 +1897,37 @@
     function setMeta(k, v) {
       if (!ctx) return;
       ctx[k] = v;
+      if (k === 'name') {
+        const topInp = document.getElementById('wfcNameInput');
+        if (topInp && document.activeElement !== topInp && topInp.value !== String(v ?? '')) {
+          topInp.value = String(v ?? '');
+        }
+        const inspInp = document.getElementById('wfcInspNameInput');
+        if (inspInp && document.activeElement !== inspInp && inspInp.value !== String(v ?? '')) {
+          inspInp.value = String(v ?? '');
+        }
+      }
+      scheduleTextHistoryCommit(`meta:${k}`);
     }
 
     function updateNode(id, key, val, rerender = false) {
       const n = getNode(id);
       if (!n) return;
+      const discrete =
+        rerender ||
+        ['bindingMode', 'roleSlot', 'agentId', 'reasoningEffortOverride', 'onFailure', 'strictReadOnly', 'timeoutSec'].includes(key);
+      if (discrete) {
+        flushPendingHistory();
+      }
       if (val === undefined) delete n[key];
       else n[key] = val;
       if (key === 'bindingMode' && val === 'role' && !n.roleSlot) {
         n.roleSlot = n.kind === 'audit' ? 'auditor' : 'developer';
+      }
+      if (discrete) {
+        pushHistory({ skipFlush: true });
+      } else {
+        scheduleTextHistoryCommit(`node:${id}:${key}`);
       }
       if (rerender) renderOverlay();
       else {
@@ -1397,6 +1941,7 @@
       const e = getEdge(id);
       if (!e) return;
       e[key] = val;
+      scheduleTextHistoryCommit(`edge:${id}:${key}`);
       scheduleValidate();
     }
 
@@ -1508,17 +2053,21 @@
     }
 
     function undo() {
-      if (!ctx || ctx.historyIdx <= 0) return;
+      if (!ctx) return;
+      flushPendingHistory();
+      if (ctx.historyIdx <= 0) return;
       ctx.historyIdx -= 1;
-      ctx.graph = clone(ctx.history[ctx.historyIdx]);
+      restoreHistoryEntry(ctx.history[ctx.historyIdx]);
       renderOverlay();
       scheduleValidate();
     }
 
     function redo() {
-      if (!ctx || ctx.historyIdx >= ctx.history.length - 1) return;
+      if (!ctx) return;
+      flushPendingHistory();
+      if (ctx.historyIdx >= ctx.history.length - 1) return;
       ctx.historyIdx += 1;
-      ctx.graph = clone(ctx.history[ctx.historyIdx]);
+      restoreHistoryEntry(ctx.history[ctx.historyIdx]);
       renderOverlay();
       scheduleValidate();
     }
@@ -1542,7 +2091,7 @@
           body: JSON.stringify({ dataBase64 }),
         });
         if (onAgentsChanged) await onAgentsChanged();
-        renderOverlay();
+        renderOverlay({ refreshSidebar: true });
         toast('已更新成员本地自定义头像', 'success');
       } catch (err) {
         toast(err.message || '头像上传失败', 'error');
@@ -1555,7 +2104,7 @@
       try {
         await api(`/api/agents/${encodeURIComponent(agentId)}/avatar`, { method: 'DELETE' });
         if (onAgentsChanged) await onAgentsChanged();
-        renderOverlay();
+        renderOverlay({ refreshSidebar: true });
         toast('已恢复默认原创拟人头像', 'success');
       } catch (err) {
         toast(err.message || '恢复默认头像失败', 'error');
@@ -1825,6 +2374,7 @@
     // ----------------------------------------------------------------------
     function onStageWrapMouseDown(ev) {
       if (ev.button !== 0 || !ctx) return;
+      flushPendingHistory();
       if (
         ev.target.closest?.('.wfc-node') ||
         ev.target.closest?.('.wfc-port') ||
@@ -1943,6 +2493,7 @@
         const dx = (ev.clientX - dragState.sx) / zoom;
         const dy = (ev.clientY - dragState.sy) / zoom;
         if (Math.abs(dx) > 3 || Math.abs(dy) > 3) dragState.moved = true;
+        if (!dragState.moved) return;
         const n = getNode(dragState.id);
         if (n) {
           const dims = nodeDims(n);
@@ -2000,61 +2551,103 @@
       }
     }
 
-    async function save(runAfter) {
-      if (!ctx) return;
+    async function save(runAfter, opts = {}) {
+      if (!ctx || isSaving) return false;
+      flushPendingHistory();
       const execCount = (ctx.graph.nodes || []).filter((n) => n.kind !== 'start' && n.kind !== 'end').length;
       if (execCount === 0) {
         toast('请先从左侧拖入至少一位 AI 成员再保存', 'warning');
-        return;
+        return false;
       }
-      const btn = document.getElementById('wfcSaveBtn');
-      if (btn) btn.disabled = true;
+      const asNew = Boolean(opts.asNew);
+      const targetIsEdit = !asNew && Boolean(ctx.isEdit);
+      const targetId = asNew
+        ? `canvas-wf-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`
+        : ctx.id;
+      const baseName = (ctx.name || '').trim() || '画布工作流';
+      const targetName = asNew
+        ? baseName.includes('副本')
+          ? baseName
+          : `${baseName}（副本）`
+        : baseName;
+
+      isSaving = true;
+      setSaveButtonsDisabled(true);
       try {
         const payload = {
-          id: ctx.id,
-          name: (ctx.name || '').trim() || '画布工作流',
+          id: targetId,
+          name: targetName,
           description: ctx.description,
           purpose: ctx.purpose,
           defaultMaxRounds: Number(ctx.defaultMaxRounds) || 3,
           defaultAutoFinalFix: Boolean(ctx.defaultAutoFinalFix),
           defaultMaxFinalFixRounds: Number(ctx.defaultMaxFinalFixRounds) || 0,
-          expectedRevision: ctx.isEdit ? ctx.expectedRevision : undefined,
+          expectedRevision: targetIsEdit ? ctx.expectedRevision : undefined,
           graph: ctx.graph,
         };
-        const res = ctx.isEdit
-          ? await api(`/api/pipelines/${encodeURIComponent(ctx.id)}`, { method: 'PUT', body: JSON.stringify(payload) })
+        const res = targetIsEdit
+          ? await api(`/api/pipelines/${encodeURIComponent(targetId)}`, { method: 'PUT', body: JSON.stringify(payload) })
           : await api('/api/pipelines', { method: 'POST', body: JSON.stringify(payload) });
         const saved = res.pipeline;
+        // Only switch current pipeline identity/version/name AFTER save succeeds!
+        ctx.isEdit = true;
+        ctx.id = saved.id;
+        ctx.version = saved.version || 1;
+        ctx.name = saved.name;
+        ctx.expectedRevision = saved.revision || 1;
+        ctx.savedBaseline = serializeDocumentSnapshot();
         toast(`已保存画布工作流「${saved.name}」（v${saved.version || 1}）`, 'success');
-        close();
+        forceClose();
         if (onSaved) await onSaved(saved);
         if (runAfter && onUseInHome) onUseInHome(saved.id);
+        return true;
       } catch (err) {
         toast(err.message || '保存画布工作流失败', 'error');
-        ctx.validation = { valid: false, errors: [err.message || '保存失败'], count: 0 };
-        updateValidationBadge();
+        if (ctx) {
+          ctx.validation = { valid: false, blank: false, pending: false, errors: [err.message || '保存失败'], count: 0 };
+          updateValidationBadge();
+          updateDirtyIndicator();
+        }
+        return false;
       } finally {
-        if (btn) btn.disabled = false;
+        isSaving = false;
+        setSaveButtonsDisabled(false);
       }
     }
 
     async function saveAsNew() {
-      if (!ctx) return;
-      ctx.isEdit = false;
-      ctx.id = `canvas-wf-${Date.now().toString(36)}`;
-      ctx.expectedRevision = null;
-      ctx.version = 1;
-      if (!String(ctx.name || '').includes('副本')) {
-        ctx.name = `${ctx.name || '画布工作流'}（副本）`;
-      }
-      await save(false);
+      return save(false, { asNew: true });
+    }
+
+    function getDebugState() {
+      if (!ctx) return null;
+      return {
+        id: ctx.id,
+        isEdit: ctx.isEdit,
+        version: ctx.version,
+        name: ctx.name,
+        expectedRevision: ctx.expectedRevision,
+        defaultMaxRounds: ctx.defaultMaxRounds,
+        dirty: isDirty(),
+        isSaving,
+        historyLen: ctx.history.length,
+        historyIdx: ctx.historyIdx,
+      };
     }
 
     return {
       open,
       close,
+      requestClose,
+      isDirty,
+      getDebugState,
+      flushPendingHistory,
       toggleInspector,
+      requestApplyPreset,
       applyPreset,
+      setSidebarSearch,
+      clearSidebarSearch,
+      toggleSidebarGroup,
       addNode,
       addMemberNode,
       addRoleNode,

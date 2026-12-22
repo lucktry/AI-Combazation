@@ -1780,10 +1780,12 @@ export { claimRelayHandoff, submitRelayHandoff } from ${JSON.stringify(path.join
       assert.equal(await browser.eval(`document.querySelectorAll('#wfcStage .wfc-node').length`), 4, 'Invalid step drop must not add node');
       await browser.screenshot(path.join(shotsDir, '05-role-and-step-drag.png'));
 
-      // Undo human_gate (also restores pre-zoom 100% snapshot) before continuing
+      // Undo human_gate & restore zoom back to 100% (document undo preserves viewport zoom!)
       await browser.eval(`window.workflowCanvas.undo()`);
       assert.equal(await browser.eval(`document.querySelectorAll('#wfcStage .wfc-node').length`), 3);
-      assert.ok((await browser.eval(`document.querySelector('.wfc-float-bar').innerText`)).includes('100%'), 'Undo should restore 100% zoom');
+      assert.ok((await browser.eval(`document.querySelector('.wfc-float-bar').innerText`)).includes('120%'), 'Document undo should preserve current viewport zoom');
+      await browser.eval(`window.workflowCanvas.zoomBy(-0.2)`);
+      assert.ok((await browser.eval(`document.querySelector('.wfc-float-bar').innerText`)).includes('100%'), 'Zoom back to 100%');
 
       // 3) Drag Claude & cancel with Escape -> 0 ghost, 0 added nodes
       await realDragMember('qa-claude', targetX, targetY - 90, { escape: true, shot: '05b-drag-escape-cancel.png' });
@@ -1884,10 +1886,17 @@ export { claimRelayHandoff, submitRelayHandoff } from ${JSON.stringify(path.join
       const scrollAfterFit = await browser.eval(`document.getElementById('wfcStageWrap')?.scrollLeft ?? -1`);
       assert.equal(scrollAfterFit, 0, `Clicking pinned '适应' must reset scrollLeft to 0, got ${scrollAfterFit}`);
 
-      // Reset Claude avatar in UI via inspector/API & verify Team view avatars + notices entry
+      // Reset Claude avatar in UI via inspector/API, test unsaved close confirm -> discard, & verify Team view avatars + notices entry
       await browser.eval(`window.workflowCanvas.resetAvatar('qa-claude')`);
       await waitUntil(() => browser.eval(`document.querySelector('.wfc-member-btn[data-agent-id="qa-claude"] .ai-avatar-wrap')?.dataset.customAvatar === '0'`), 'qa-claude avatar reset to default');
-      await browser.eval(`window.workflowCanvas.close()`);
+      await browser.eval(`document.getElementById('wfcBackBtn').click()`);
+      await browser.waitForSelector('#wfcConfirmModal');
+      await browser.eval(`document.getElementById('wfcConfirmCancelBtn').click()`);
+      assert.equal(await browser.eval(`Boolean(document.getElementById('wfcOverlayRoot'))`), true, 'Cancel on close confirm must keep canvas open');
+      await browser.eval(`document.getElementById('wfcBackBtn').click()`);
+      await browser.waitForSelector('#wfcConfirmModal');
+      await browser.eval(`document.getElementById('wfcConfirmDiscardBtn').click()`);
+      await waitUntil(() => browser.eval(`!document.getElementById('wfcOverlayRoot')`), 'Discard on close confirm must close canvas');
       await browser.eval(`window.location.hash = '#/team'`);
       await browser.waitForSelector('#teamAvatarNoticesBtn');
       await new Promise((r) => setTimeout(r, 300));
@@ -1903,6 +1912,343 @@ export { claimRelayHandoff, submitRelayHandoff } from ${JSON.stringify(path.join
       await stopHub(hubProc);
       rmDirSafe(dataDir);
       // Keep temp screenshots directory outside repo for optional inspection unless KEEP_P21D_SHOTS=0
+      if (process.env.KEEP_P21D_SHOTS === '0') {
+        rmDirSafe(shotsDir);
+      }
+    }
+  });
+
+  // --------------------------------------------------------------------------
+  // Test 5: Canvas Editing Safeguards, Full Undo/Redo, Safe saveAsNew, Shortcuts,
+  //         and Multi-Member (16+) Left Sidebar Scroll / Search / Group Collapse
+  // --------------------------------------------------------------------------
+  await test('Canvas unsaved guard (cancel/discard/beforeunload/no-storage), safe saveAsNew + 409 + double-submit lock, full undo/redo, shortcuts, & 16-member sidebar scroll/search/collapse', async () => {
+    const dataDir = makeTempDir('comb-p21d-opt-data-');
+    const shotsDir = makeTempDir('comb-p21d-opt-shots-');
+    const hubProc = spawnHub(dataDir);
+    const browser = new HeadlessBrowser(browserBin);
+    try {
+      const baseUrl = await waitForUrl(hubProc);
+      // Seed 16 members to match multi-member sidebar overflow scenario
+      const members16 = [
+        ['m-gpt', 'GPT', '开发工程师'],
+        ['m-gemini', 'Gemini', '统筹师'],
+        ['m-claude', 'Claude', '代码审计员'],
+        ['m-deepseek', 'DeepSeek', '开发工程师'],
+        ['m-glm', 'GLM', '开发工程师'],
+        ['m-grok', 'Grok', '代码审计员'],
+        ['m-kimi', 'Kimi', '架构师'],
+        ['m-llama', 'Llama', '开发工程师'],
+        ['m-minimax', 'MiniMax', '开发工程师'],
+        ['m-qwen', 'Qwen', '开发工程师'],
+        ['m-seed', 'Seed', '开发工程师'],
+        ['m-codex', 'Codex', '开发工程师'],
+        ['m-unknown', 'UnknownBot', '复审员'],
+        ['m-qa1', 'QA-Alpha', '测试工程师'],
+        ['m-qa2', 'QA-Beta', '测试工程师'],
+        ['m-pm1', 'PM-Gamma', '产品经理'],
+      ];
+      for (const [id, name, role] of members16) {
+        const r = await apiJson(baseUrl, '/api/agents', {
+          method: 'POST',
+          body: JSON.stringify({ id, name, role, adapter: 'file_relay', config: { cliTimeoutSec: 60 } }),
+        });
+        assert.ok(r.status === 200 || r.status === 201);
+      }
+
+      await browser.launch(baseUrl);
+      await browser.setViewport(1366, 768);
+      await browser.goto(`${baseUrl}/#/workflows`);
+      await browser.waitForSelector('#createCanvasWorkflowBtn');
+
+      // Record browser storage keys before entering canvas (must NOT persist drafts/prompts/keys)
+      const storageBefore = await browser.eval(`({
+        local: Object.keys(localStorage).sort(),
+        session: Object.keys(sessionStorage).sort(),
+      })`);
+
+      // Open blank canvas
+      await browser.eval(`Array.from(document.querySelectorAll('.wf-quickstart-card')).find(b => b.innerText.includes('空白画布')).click()`);
+      await browser.waitForSelector('#wfcOverlayRoot');
+      await new Promise((r) => setTimeout(r, 400));
+
+      // 1) Pure view operations (select node, open/close inspector, zoom, pan) must NEVER mark dirty or trigger beforeunload
+      assert.equal(await browser.eval(`window.workflowCanvas.isDirty()`), false, 'Fresh blank canvas must not be dirty');
+      assert.equal(await browser.eval(`document.getElementById('wfcDirtyBadge')?.classList.contains('hidden')`), true);
+      await browser.eval(`(() => {
+        window.workflowCanvas.selectNode('__start__');
+        window.workflowCanvas.toggleInspector(false);
+        window.workflowCanvas.zoomBy(0.1);
+        window.workflowCanvas.fitView();
+        const wrap = document.getElementById('wfcStageWrap');
+        if (wrap) { wrap.scrollLeft = 180; wrap.scrollTop = 60; }
+      })()`);
+      assert.equal(await browser.eval(`window.workflowCanvas.isDirty()`), false, 'Pure select/inspector/zoom/pan must NOT falsely mark dirty');
+      const cleanUnloadPrevented = await browser.eval(`(() => {
+        const ev = new Event('beforeunload', { cancelable: true });
+        window.dispatchEvent(ev);
+        return ev.defaultPrevented;
+      })()`);
+      assert.equal(cleanUnloadPrevented, false, 'Clean canvas must not block beforeunload');
+
+      // Clean close via ← 返回 must close immediately with 0 confirmation modals
+      await browser.eval(`document.getElementById('wfcBackBtn').click()`);
+      await waitUntil(() => browser.eval(`!document.getElementById('wfcOverlayRoot')`), 'clean canvas closes immediately without modal');
+
+      // Re-open blank canvas for Priority 3 + Priority 2 + Priority 1 tests
+      await browser.eval(`Array.from(document.querySelectorAll('.wf-quickstart-card')).find(b => b.innerText.includes('空白画布')).click()`);
+      await browser.waitForSelector('#wfcOverlayRoot');
+      await new Promise((r) => setTimeout(r, 350));
+
+      // 2) Priority 3: 16+ members left sidebar scrollTop preservation on click bottom step card + search + group collapse + clear restores scrollTop
+      const scrollCheck = await browser.eval(`(() => {
+        const left = document.querySelector('.wfc-left');
+        const notify = document.querySelector('[data-step-kind="notify"]');
+        notify.scrollIntoView({ block: 'end' });
+        const before = left.scrollTop;
+        notify.click();
+        const after = left.scrollTop;
+        return { before, after, nodes: document.querySelectorAll('#wfcStage .wfc-node').length };
+      })()`);
+      assert.ok(scrollCheck.before > 400, `Expected 16+ member sidebar scrollTop > 400, got ${scrollCheck.before}`);
+      assert.ok(Math.abs(scrollCheck.after - scrollCheck.before) <= 2, `Left sidebar scrollTop jumped after clicking notify: before=${scrollCheck.before}, after=${scrollCheck.after}`);
+      assert.equal(scrollCheck.nodes, 3, 'Clicking notify must add 1 node (total 3)');
+      await browser.screenshot(path.join(shotsDir, '01-sidebar-scroll-preserved.png'));
+
+      // Group collapse preserves scrollTop and hides collapsed items
+      const collapseCheck = await browser.eval(`(() => {
+        const left = document.querySelector('.wfc-left');
+        left.scrollTop = 360;
+        const pre = left.scrollTop;
+        window.workflowCanvas.toggleSidebarGroup('members');
+        const collapsedCount = document.querySelectorAll('.wfc-member-btn').length;
+        const rolesVisible = document.querySelectorAll('.wfc-role-btn').length;
+        // Filter while members group is collapsed still matches Grok!
+        const inp = document.getElementById('wfcSidebarSearch');
+        inp.value = 'Grok';
+        inp.dispatchEvent(new Event('input', { bubbles: true }));
+        const grokMatched = document.querySelectorAll('.wfc-member-btn').length;
+        // Clear filter restores collapsed state & scrollTop
+        document.getElementById('wfcSidebarSearchClear').click();
+        const afterClearCollapsed = document.querySelectorAll('.wfc-member-btn').length;
+        // Re-expand members and test search by role & step name -> clear restores exact scrollTop!
+        window.workflowCanvas.toggleSidebarGroup('members');
+        left.scrollTop = 420;
+        inp.value = '汇总';
+        inp.dispatchEvent(new Event('input', { bubbles: true }));
+        const stepMatches = document.querySelectorAll('.wfc-palette-btn').length;
+        inp.value = '开发工程师';
+        inp.dispatchEvent(new Event('input', { bubbles: true }));
+        const roleMatches = document.querySelectorAll('.wfc-role-btn').length;
+        document.getElementById('wfcSidebarSearchClear').click();
+        const restoredScroll = left.scrollTop;
+        return { pre, collapsedCount, rolesVisible, grokMatched, afterClearCollapsed, stepMatches, roleMatches, restoredScroll };
+      })()`);
+      assert.equal(collapseCheck.collapsedCount, 0, 'Collapsing members group must hide member cards');
+      assert.ok(collapseCheck.rolesVisible >= 5, 'Roles group must stay visible when members collapsed');
+      assert.equal(collapseCheck.grokMatched, 1, 'Search must still surface matching member from collapsed group');
+      assert.equal(collapseCheck.afterClearCollapsed, 0, 'Clearing search must preserve collapsed group state');
+      assert.equal(collapseCheck.stepMatches, 1, 'Search by step name (汇总) must match notify');
+      assert.ok(collapseCheck.roleMatches >= 1, 'Search by role name (开发工程师) must match developer role');
+      assert.ok(Math.abs(collapseCheck.restoredScroll - 420) <= 4, `Clearing search must restore prior scrollTop=420, got ${collapseCheck.restoredScroll}`);
+
+      // 3) Priority 1 + 2: Unsaved indicator, beforeunload, preset switch CANCEL & CONFIRM, FULL Undo/Redo (graph + name + budget)
+      assert.equal(await browser.eval(`window.workflowCanvas.isDirty()`), true, 'Canvas with added notify node must be dirty');
+      assert.equal(await browser.eval(`document.getElementById('wfcDirtyBadge')?.classList.contains('hidden')`), false, 'Dirty badge must be visible');
+      const dirtyUnloadPrevented = await browser.eval(`(() => {
+        const ev = new Event('beforeunload', { cancelable: true });
+        window.dispatchEvent(ev);
+        return ev.defaultPrevented;
+      })()`);
+      assert.equal(dirtyUnloadPrevented, true, 'Dirty canvas must trigger beforeunload protection');
+
+      // Preset switch -> CANCEL branch keeps original 3 nodes & title
+      await browser.eval(`(() => {
+        const sel = document.getElementById('wfcPresetSelect');
+        sel.value = 'dev_audit_gate';
+        sel.dispatchEvent(new Event('change', { bubbles: true }));
+      })()`);
+      await browser.waitForSelector('#wfcConfirmModal');
+      await browser.screenshot(path.join(shotsDir, '02-preset-confirm-modal.png'));
+      await browser.eval(`document.getElementById('wfcConfirmCancelBtn').click()`);
+      assert.equal(await browser.eval(`document.querySelectorAll('#wfcStage .wfc-node').length`), 3, 'Cancelling preset switch must keep 3 nodes');
+      assert.equal(await browser.eval(`document.getElementById('wfcNameInput').value`), '空白画布工作流', 'Cancelling preset switch must keep original title');
+
+      // Preset switch -> CONFIRM branch switches to dev_audit_gate (5 nodes + new title), then budget change to 6, then Undo/Redo verifies FULL recovery!
+      await browser.eval(`(() => {
+        const sel = document.getElementById('wfcPresetSelect');
+        sel.value = 'dev_audit_gate';
+        sel.dispatchEvent(new Event('change', { bubbles: true }));
+      })()`);
+      await browser.waitForSelector('#wfcConfirmModal');
+      await browser.eval(`document.getElementById('wfcConfirmDiscardBtn').click()`);
+      assert.equal(await browser.eval(`document.querySelectorAll('#wfcStage .wfc-node').length`), 5);
+      assert.equal(await browser.eval(`document.getElementById('wfcNameInput').value`), '开发 → 复验 → 人工确认 → 交付');
+
+      // Change round budget to 6 -> verify display & reject edges updated -> Undo restores budget=3 -> Undo again restores 3 nodes AND original title '空白画布工作流'!
+      await browser.eval(`window.workflowCanvas.updateBudget(6)`);
+      assert.equal(await browser.eval(`window.workflowCanvas.getDebugState().defaultMaxRounds`), 6);
+
+      await browser.eval(`window.workflowCanvas.undo()`); // undo budget 6 -> 3
+      assert.equal(await browser.eval(`window.workflowCanvas.getDebugState().defaultMaxRounds`), 3, 'Undo must restore defaultMaxRounds to 3');
+
+      await browser.eval(`window.workflowCanvas.undo()`); // undo preset switch -> 3 nodes + '空白画布工作流'!
+      assert.equal(await browser.eval(`document.querySelectorAll('#wfcStage .wfc-node').length`), 3, 'Undo after preset switch must restore 3 nodes');
+      assert.equal(await browser.eval(`document.getElementById('wfcNameInput').value`), '空白画布工作流', 'Undo after preset switch must restore original title');
+
+      // Redo brings back preset (5 nodes + title) and budget=6!
+      await browser.eval(`window.workflowCanvas.redo()`);
+      assert.equal(await browser.eval(`document.querySelectorAll('#wfcStage .wfc-node').length`), 5);
+      assert.equal(await browser.eval(`document.getElementById('wfcNameInput').value`), '开发 → 复验 → 人工确认 → 交付');
+      await browser.eval(`window.workflowCanvas.redo()`);
+      assert.equal(await browser.eval(`window.workflowCanvas.getDebugState().defaultMaxRounds`), 6, 'Redo must restore budget=6');
+
+      // 4) Text input coalescing + native input Ctrl+Z vs canvas focus Ctrl+Z / Ctrl+Shift+Z / Ctrl+S
+      const histBeforeTyping = await browser.eval(`window.workflowCanvas.getDebugState().historyLen`);
+      await browser.eval(`(() => {
+        const inp = document.getElementById('wfcNameInput');
+        inp.focus();
+        for (const ch of ['手', '打', '草', '稿', '名']) {
+          inp.value = (inp.value === '开发 → 复验 → 人工确认 → 交付' ? '' : inp.value) + ch;
+          inp.dispatchEvent(new Event('input', { bubbles: true }));
+        }
+        // Ctrl+Z while focused inside text input must NOT trigger canvas graph undo!
+        const ev = new KeyboardEvent('keydown', { key: 'z', ctrlKey: true, bubbles: true, cancelable: true });
+        inp.dispatchEvent(ev);
+      })()`);
+      assert.equal(await browser.eval(`document.getElementById('wfcNameInput').value`), '手打草稿名', 'Ctrl+Z inside input must NOT hijack to canvas undo');
+      // Blur commits coalesced single history entry (NOT 5 per-char entries!)
+      await browser.eval(`(() => { const inp = document.getElementById('wfcNameInput'); inp.blur(); inp.dispatchEvent(new FocusEvent('blur')); })()`);
+      const histAfterTyping = await browser.eval(`window.workflowCanvas.getDebugState().historyLen`);
+      assert.equal(histAfterTyping, histBeforeTyping + 1, `Multi-char typing must coalesce to 1 history entry (before=${histBeforeTyping}, after=${histAfterTyping})`);
+
+      // Canvas-focused Ctrl+Z undoes the coalesced rename; Ctrl+Shift+Z redoes it!
+      await browser.eval(`(() => {
+        document.getElementById('wfcStageWrap').dispatchEvent(new KeyboardEvent('keydown', { key: 'z', ctrlKey: true, bubbles: true, cancelable: true }));
+      })()`);
+      assert.equal(await browser.eval(`document.getElementById('wfcNameInput').value`), '开发 → 复验 → 人工确认 → 交付', 'Canvas Ctrl+Z must undo coalesced rename');
+      await browser.eval(`(() => {
+        document.getElementById('wfcStageWrap').dispatchEvent(new KeyboardEvent('keydown', { key: 'z', ctrlKey: true, shiftKey: true, bubbles: true, cancelable: true }));
+      })()`);
+      assert.equal(await browser.eval(`document.getElementById('wfcNameInput').value`), '手打草稿名', 'Canvas Ctrl+Shift+Z must redo coalesced rename');
+
+      // Return button CANCEL & ESC & DISCARD verification
+      await browser.eval(`document.getElementById('wfcBackBtn').click()`);
+      await browser.waitForSelector('#wfcConfirmModal');
+      await browser.pressEscape();
+      assert.equal(await browser.eval(`Boolean(document.getElementById('wfcConfirmModal'))`), false, 'Escape must dismiss confirm modal');
+      assert.equal(await browser.eval(`Boolean(document.getElementById('wfcOverlayRoot'))`), true, 'Escape on confirm modal must keep canvas open');
+
+      // Save via Ctrl+S shortcut!
+      await browser.eval(`(() => {
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 's', ctrlKey: true, bubbles: true, cancelable: true }));
+      })()`);
+      await waitUntil(() => browser.eval(`!document.getElementById('wfcOverlayRoot')`), 'Ctrl+S saves and closes cleanly without confirm modal');
+
+      // 5) Safe saveAsNew (never mutates id/version/name before HTTP success) + double-submit lock + 409 conflict draft preservation
+      const savedList = (await apiJson(baseUrl, '/api/pipelines')).data.pipelines;
+      const origPl = savedList.find((p) => p.name === '手打草稿名');
+      assert.ok(origPl, 'Ctrl+S must have persisted 手打草稿名');
+      assert.equal(origPl.defaultMaxRounds, 6, 'Saved pipeline must persist restored budget=6 consistently');
+      const rejectEdgesSaved = (origPl.graph?.edges || []).filter((e) => e.sourcePort === 'reject');
+      assert.ok(rejectEdgesSaved.length >= 1 && rejectEdgesSaved.every((e) => e.maxRounds === 6), 'Reject edges execution rules must match displayed budget=6');
+
+      // Re-open original saved pipeline in edit mode
+      await browser.eval(`window.appUI.openCanvasEditor(${JSON.stringify(origPl.id)})`);
+      await browser.waitForSelector('#wfcSaveAsBtn');
+      const origStateBeforeFail = await browser.eval(`window.workflowCanvas.getDebugState()`);
+      assert.equal(origStateBeforeFail.id, origPl.id);
+      assert.equal(origStateBeforeFail.isEdit, true);
+      assert.equal(origStateBeforeFail.version, 1);
+
+      // Disconnect a forward edge so saveAsNew fails with HTTP 400 -> MUST keep original id/isEdit/version/name intact!
+      await browser.eval(`(() => {
+        const edge = document.querySelector('.wfc-edge.forward');
+        window.workflowCanvas.deleteEdge(edge.dataset.edgeId);
+      })()`);
+      const httpErrCountBeforeExpected = browser.httpErrors.length;
+      const saveAsFailedRes = await browser.eval(`window.workflowCanvas.saveAsNew()`);
+      assert.equal(saveAsFailedRes, false, 'Invalid graph saveAsNew must fail');
+      const origStateAfterFail = await browser.eval(`window.workflowCanvas.getDebugState()`);
+      assert.equal(origStateAfterFail.id, origPl.id, 'Failed saveAsNew MUST preserve original id');
+      assert.equal(origStateAfterFail.isEdit, true, 'Failed saveAsNew MUST preserve isEdit=true');
+      assert.equal(origStateAfterFail.version, 1, 'Failed saveAsNew MUST preserve version=1');
+      assert.equal(origStateAfterFail.name, '手打草稿名', 'Failed saveAsNew MUST preserve original name');
+      assert.equal(origStateAfterFail.expectedRevision, origPl.revision, 'Failed saveAsNew MUST preserve expectedRevision');
+      assert.equal(origStateAfterFail.dirty, true, 'Draft must remain dirty & open after failed saveAsNew');
+
+      // Undo edge deletion, rename to '原模板已更新v2', and invoke concurrent save + saveAsNew (shared lock -> ONLY 1 wins, original updated to v2!)
+      await browser.eval(`(() => {
+        window.workflowCanvas.undo();
+        const inp = document.getElementById('wfcNameInput');
+        inp.value = '原模板已更新v2';
+        inp.dispatchEvent(new Event('input', { bubbles: true }));
+        inp.blur();
+      })()`);
+      const concurrentRes = await browser.eval(`Promise.all([window.workflowCanvas.save(false), window.workflowCanvas.saveAsNew()])`);
+      assert.deepEqual(concurrentRes, [true, false], 'Shared submit lock must allow first save and block overlapping saveAsNew');
+      await waitUntil(() => browser.eval(`!document.getElementById('wfcOverlayRoot')`), 'Original template saved cleanly after failed saveAsNew');
+
+      const afterUpdateList = (await apiJson(baseUrl, '/api/pipelines')).data.pipelines;
+      const updatedOrig = afterUpdateList.find((p) => p.id === origPl.id);
+      assert.ok(updatedOrig && updatedOrig.name === '原模板已更新v2' && updatedOrig.version === 2, `Original pipeline must update to v2: ${JSON.stringify(updatedOrig)}`);
+
+      // Re-open v2, edit name, externally bump revision on server to trigger 409 conflict -> draft MUST be preserved!
+      await browser.eval(`window.appUI.openCanvasEditor(${JSON.stringify(origPl.id)})`);
+      await browser.waitForSelector('#wfcSaveAsBtn');
+      await browser.eval(`(() => {
+        const inp = document.getElementById('wfcNameInput');
+        inp.value = '冲突保留草稿';
+        inp.dispatchEvent(new Event('input', { bubbles: true }));
+        inp.blur();
+      })()`);
+      const bumpRes = await apiJson(baseUrl, `/api/pipelines/${encodeURIComponent(origPl.id)}`, {
+        method: 'PUT',
+        body: JSON.stringify({
+          name: '外部并发修改',
+          description: updatedOrig.description,
+          purpose: updatedOrig.purpose,
+          defaultMaxRounds: updatedOrig.defaultMaxRounds,
+          expectedRevision: updatedOrig.revision,
+          graph: updatedOrig.graph,
+        }),
+      });
+      assert.equal(bumpRes.status, 200, 'External revision bump must succeed');
+
+      const conflictSaveRes = await browser.eval(`window.workflowCanvas.save(false)`);
+      assert.equal(conflictSaveRes, false, 'Stale expectedRevision save must fail 409');
+      const afterConflictState = await browser.eval(`window.workflowCanvas.getDebugState()`);
+      assert.equal(afterConflictState.name, '冲突保留草稿', '409 conflict must preserve edited draft name');
+      assert.equal(afterConflictState.dirty, true, '409 conflict must keep dirty state');
+      assert.equal(await browser.eval(`Boolean(document.getElementById('wfcOverlayRoot'))`), true, '409 conflict must keep editor open');
+
+      // Now saveAsNew succeeds cleanly as a new copy without losing the conflicted draft!
+      const saveAsOk = await browser.eval(`window.workflowCanvas.saveAsNew()`);
+      assert.equal(saveAsOk, true, 'saveAsNew must succeed cleanly after 409 conflict');
+      await waitUntil(() => browser.eval(`!document.getElementById('wfcOverlayRoot')`), 'overlay closed after saveAsNew');
+      const finalList = (await apiJson(baseUrl, '/api/pipelines')).data.pipelines;
+      const copyPl = finalList.find((p) => p.name === '冲突保留草稿（副本）');
+      assert.ok(copyPl && copyPl.id !== origPl.id && copyPl.version === 1, 'Successful saveAsNew must create distinct v1 copy');
+
+      // Verify ZERO draft/prompt/key leaked into localStorage or sessionStorage!
+      const storageAfter = await browser.eval(`({
+        local: Object.keys(localStorage).sort(),
+        session: Object.keys(sessionStorage).sort(),
+      })`);
+      assert.deepEqual(storageAfter, storageBefore, `Canvas must NEVER persist drafts/prompts/keys to browser storage: before=${JSON.stringify(storageBefore)}, after=${JSON.stringify(storageAfter)}`);
+
+      // Only the 2 intentional server error tests (400 saveAsNew invalid graph + 409 conflict) should have produced >=400 responses
+      const unexpectedHttp = browser.httpErrors.slice(0, httpErrCountBeforeExpected).concat(
+        browser.httpErrors.slice(httpErrCountBeforeExpected).filter((e) => !/^(400|409)\s+.*\/api\/pipelines/.test(e))
+      );
+      assert.equal(unexpectedHttp.length, 0, `Unexpected HTTP errors: ${unexpectedHttp.join('; ')}`);
+      assert.equal(browser.pageErrors.length, 0, `Page errors: ${browser.pageErrors.join('; ')}`);
+      assert.equal(browser.externalRequests.length, 0, `External requests: ${browser.externalRequests.join('; ')}`);
+      console.log(`[P2.1-D] Test 5 screenshots saved to: ${shotsDir}`);
+    } finally {
+      await browser.close();
+      await stopHub(hubProc);
+      rmDirSafe(dataDir);
       if (process.env.KEEP_P21D_SHOTS === '0') {
         rmDirSafe(shotsDir);
       }
