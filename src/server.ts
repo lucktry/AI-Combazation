@@ -121,6 +121,159 @@ function readRawBody(req: IncomingMessage, maxBytes: number): Promise<Buffer> {
   });
 }
 
+const PNG_CRC32_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) {
+      c = (c & 1) ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    }
+    table[n] = c >>> 0;
+  }
+  return table;
+})();
+
+function crc32Bytes(buf: Buffer, start: number, end: number): number {
+  let c = 0xffffffff;
+  for (let i = start; i < end; i++) {
+    c = PNG_CRC32_TABLE[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+  }
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+function validatePngStructure(buf: Buffer): boolean {
+  if (buf.length < 33) return false;
+  let offset = 8;
+  let hasIhdr = false;
+  let hasIdat = false;
+  let hasIend = false;
+  while (offset + 12 <= buf.length) {
+    const chunkLen = buf.readUInt32BE(offset);
+    const type = buf.subarray(offset + 4, offset + 8).toString('ascii');
+    const dataStart = offset + 8;
+    const dataEnd = dataStart + chunkLen;
+    if (dataEnd + 4 > buf.length) return false;
+    const expectedCrc = buf.readUInt32BE(dataEnd);
+    const actualCrc = crc32Bytes(buf, offset + 4, dataEnd);
+    if (expectedCrc !== actualCrc) return false;
+    if (!hasIhdr) {
+      if (type !== 'IHDR' || chunkLen !== 13) return false;
+      const w = buf.readUInt32BE(dataStart);
+      const h = buf.readUInt32BE(dataStart + 4);
+      const bitDepth = buf[dataStart + 8];
+      const colorType = buf[dataStart + 9];
+      if (w < 1 || w > 4096 || h < 1 || h > 4096) return false;
+      if (![1, 2, 4, 8, 16].includes(bitDepth) || ![0, 2, 3, 4, 6].includes(colorType)) return false;
+      hasIhdr = true;
+    } else if (type === 'IDAT') {
+      if (chunkLen > 0) hasIdat = true;
+    } else if (type === 'IEND') {
+      if (chunkLen !== 0) return false;
+      hasIend = true;
+      break;
+    }
+    offset = dataEnd + 4;
+  }
+  return hasIhdr && hasIdat && hasIend;
+}
+
+function validateJpegStructure(buf: Buffer): boolean {
+  if (buf.length < 12 || buf[0] !== 0xff || buf[1] !== 0xd8) return false;
+  let offset = 2;
+  let hasSof = false;
+  let hasSos = false;
+  let hasEoi = false;
+  while (offset + 1 < buf.length) {
+    if (buf[offset] !== 0xff) return false;
+    while (offset < buf.length && buf[offset] === 0xff) offset += 1;
+    if (offset >= buf.length) return false;
+    const marker = buf[offset++];
+    if (marker === 0xd9) {
+      hasEoi = true;
+      break;
+    }
+    if ((marker >= 0xd0 && marker <= 0xd8) || marker === 0x01) {
+      continue;
+    }
+    if (offset + 2 > buf.length) return false;
+    const segLen = buf.readUInt16BE(offset);
+    if (segLen < 2 || offset + segLen > buf.length) return false;
+    if (
+      (marker >= 0xc0 && marker <= 0xc3) ||
+      (marker >= 0xc5 && marker <= 0xc7) ||
+      (marker >= 0xc9 && marker <= 0xcb) ||
+      (marker >= 0xcd && marker <= 0xcf)
+    ) {
+      if (segLen < 8) return false;
+      const h = buf.readUInt16BE(offset + 3);
+      const w = buf.readUInt16BE(offset + 5);
+      if (w < 1 || w > 4096 || h < 1 || h > 4096) return false;
+      hasSof = true;
+    }
+    if (marker === 0xda) {
+      hasSos = true;
+      offset += segLen;
+      // Scan entropy-coded payload for EOI (FF D9)
+      while (offset + 1 < buf.length) {
+        if (buf[offset] === 0xff) {
+          let nextIdx = offset + 1;
+          while (nextIdx < buf.length && buf[nextIdx] === 0xff) nextIdx += 1;
+          if (nextIdx >= buf.length) break;
+          const m = buf[nextIdx];
+          if (m === 0x00 || (m >= 0xd0 && m <= 0xd7)) {
+            offset = nextIdx + 1;
+            continue;
+          }
+          if (m === 0xd9) {
+            hasEoi = true;
+            break;
+          }
+          offset = nextIdx - 1;
+          break;
+        }
+        offset += 1;
+      }
+      if (hasEoi) break;
+      continue;
+    }
+    offset += segLen;
+  }
+  return hasSof && hasSos && hasEoi;
+}
+
+function validateWebpStructure(buf: Buffer): boolean {
+  if (buf.length < 24) return false;
+  if (buf.subarray(0, 4).toString('ascii') !== 'RIFF' || buf.subarray(8, 12).toString('ascii') !== 'WEBP') {
+    return false;
+  }
+  const riffSize = buf.readUInt32LE(4);
+  if (riffSize < 12 || 8 + riffSize > buf.length) return false;
+  const fourcc = buf.subarray(12, 16).toString('ascii');
+  const chunkLen = buf.readUInt32LE(16);
+  if (20 + chunkLen > 8 + riffSize) return false;
+  if (fourcc === 'VP8 ') {
+    if (chunkLen < 10) return false;
+    if (buf[23] !== 0x9d || buf[24] !== 0x01 || buf[25] !== 0x2a) return false;
+    const w = buf.readUInt16LE(26) & 0x3fff;
+    const h = buf.readUInt16LE(28) & 0x3fff;
+    return w >= 1 && w <= 4096 && h >= 1 && h <= 4096;
+  }
+  if (fourcc === 'VP8L') {
+    if (chunkLen < 5 || buf[20] !== 0x2f) return false;
+    const bits = buf.readUInt32LE(21);
+    const w = (bits & 0x3fff) + 1;
+    const h = ((bits >> 14) & 0x3fff) + 1;
+    return w >= 1 && w <= 4096 && h >= 1 && h <= 4096;
+  }
+  if (fourcc === 'VP8X') {
+    if (chunkLen < 10) return false;
+    const w = 1 + (buf[24] | (buf[25] << 8) | (buf[26] << 16));
+    const h = 1 + (buf[27] | (buf[28] << 8) | (buf[29] << 16));
+    return w >= 1 && w <= 4096 && h >= 1 && h <= 4096;
+  }
+  return false;
+}
+
 function validateAvatarImageBuffer(buf: Buffer): { ext: 'png' | 'jpg' | 'webp'; mime: string } {
   if (!buf || buf.length === 0) {
     throw new ValidationError('头像文件内容不能为空', 400, 'avatar_empty');
@@ -128,9 +281,8 @@ function validateAvatarImageBuffer(buf: Buffer): { ext: 'png' | 'jpg' | 'webp'; 
   if (buf.length > MAX_AVATAR_BYTES) {
     throw new ValidationError('头像图片过大，仅支持 512 KB 以内的 PNG / JPEG / WebP 图片', 400, 'avatar_too_large');
   }
-  // Strict magic-byte detection (PNG / JPEG / WebP only; rejects SVG, HTML, text, scripts)
   if (
-    buf.length >= 24 &&
+    buf.length >= 8 &&
     buf[0] === 0x89 &&
     buf[1] === 0x50 &&
     buf[2] === 0x4e &&
@@ -140,9 +292,15 @@ function validateAvatarImageBuffer(buf: Buffer): { ext: 'png' | 'jpg' | 'webp'; 
     buf[6] === 0x1a &&
     buf[7] === 0x0a
   ) {
+    if (!validatePngStructure(buf)) {
+      throw new ValidationError('PNG 图像结构损坏或被截断，已拒绝保存', 400, 'invalid_avatar_image');
+    }
     return { ext: 'png', mime: 'image/png' };
   }
   if (buf.length >= 4 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+    if (!validateJpegStructure(buf)) {
+      throw new ValidationError('JPEG 图像结构损坏或被截断，已拒绝保存', 400, 'invalid_avatar_image');
+    }
     return { ext: 'jpg', mime: 'image/jpeg' };
   }
   if (
@@ -150,21 +308,28 @@ function validateAvatarImageBuffer(buf: Buffer): { ext: 'png' | 'jpg' | 'webp'; 
     buf.subarray(0, 4).toString('ascii') === 'RIFF' &&
     buf.subarray(8, 12).toString('ascii') === 'WEBP'
   ) {
+    if (!validateWebpStructure(buf)) {
+      throw new ValidationError('WebP 图像结构损坏或被截断，已拒绝保存', 400, 'invalid_avatar_image');
+    }
     return { ext: 'webp', mime: 'image/webp' };
   }
-  throw new ValidationError('仅支持真实 PNG / JPEG / WebP 本地图片（已校验图像文件头）', 400, 'invalid_avatar_image');
+  throw new ValidationError('仅支持完整合法的 PNG / JPEG / WebP 本地图片（最大 512 KB）', 400, 'invalid_avatar_image');
 }
 
 function safeAvatarFileBase(agentId: string): string {
-  const clean = path.basename(String(agentId || '').trim()).replace(/[^A-Za-z0-9._-]/g, '_');
-  return clean || 'agent';
+  const hash = crypto.createHash('sha256').update(String(agentId || ''), 'utf8').digest('hex').slice(0, 32);
+  return `av_${hash}`;
 }
 
-function removeAgentAvatarFiles(dataDir: string, agentId: string): void {
+function removeAgentAvatarFiles(dataDir: string, agentId: string, existingAvatarFile?: string): void {
   const dir = path.join(dataDir, 'avatars');
   const base = safeAvatarFileBase(agentId);
-  for (const ext of ['png', 'jpg', 'webp']) {
-    const p = path.join(dir, `${base}.${ext}`);
+  const candidates = new Set<string>([`${base}.png`, `${base}.jpg`, `${base}.webp`]);
+  if (existingAvatarFile) {
+    candidates.add(path.basename(existingAvatarFile));
+  }
+  for (const name of candidates) {
+    const p = path.join(dir, name);
     try {
       if (fs.existsSync(p)) fs.unlinkSync(p);
     } catch {
@@ -918,6 +1083,8 @@ export async function startServer(
           role: body.role?.trim() || '',
           color: body.color || '#38bdf8',
           avatar: body.avatar || body.name.slice(0, 2).toUpperCase(),
+          avatarFile: existing?.avatarFile,
+          avatarUpdatedAt: existing?.avatarUpdatedAt,
           adapter: body.adapter,
           systemPrompt: body.systemPrompt || '',
           config: resolveProtectedAgentConfig(hub, body.config || {}, existing),
@@ -974,8 +1141,18 @@ export async function startServer(
           const fileName = `${safeAvatarFileBase(agentId)}.${info.ext}`;
           const finalPath = path.join(avatarsDir, fileName);
           const tmpPath = path.join(avatarsDir, `${fileName}.${crypto.randomBytes(4).toString('hex')}.tmp`);
-          removeAgentAvatarFiles(hub.store.dataDir, agentId);
           fs.writeFileSync(tmpPath, imgBuf);
+          // Remove old extension only AFTER new valid tmp file is written cleanly
+          for (const oldExt of ['png', 'jpg', 'webp']) {
+            if (oldExt !== info.ext) {
+              const oldP = path.join(avatarsDir, `${safeAvatarFileBase(agentId)}.${oldExt}`);
+              try { if (fs.existsSync(oldP)) fs.unlinkSync(oldP); } catch {}
+            }
+          }
+          if (existing.avatarFile && path.basename(existing.avatarFile) !== fileName) {
+            const legacyP = path.join(avatarsDir, path.basename(existing.avatarFile));
+            try { if (fs.existsSync(legacyP)) fs.unlinkSync(legacyP); } catch {}
+          }
           fs.renameSync(tmpPath, finalPath);
           const updatedAt = String(Date.now());
           const updated = hub.store.upsertAgent({
@@ -993,7 +1170,7 @@ export async function startServer(
         }
 
         if (method === 'DELETE') {
-          removeAgentAvatarFiles(hub.store.dataDir, agentId);
+          removeAgentAvatarFiles(hub.store.dataDir, agentId, existing.avatarFile);
           const copy = structuredClone(existing);
           delete copy.avatarFile;
           delete copy.avatarUpdatedAt;
@@ -1022,8 +1199,11 @@ export async function startServer(
           return sendJson(res, 200, { agent: sanitizeAgentForClient(updated) });
         }
         if (method === 'DELETE') {
-          removeAgentAvatarFiles(hub.store.dataDir, agentId);
+          const existingToDelete = hub.store.getAgent(agentId);
           const deleted = hub.store.deleteAgent(agentId);
+          if (deleted) {
+            removeAgentAvatarFiles(hub.store.dataDir, agentId, existingToDelete?.avatarFile);
+          }
           broadcastUi('state:snapshot', buildStateSnapshot(req.headers.host));
           return sendJson(res, deleted ? 200 : 404, { ok: deleted });
         }

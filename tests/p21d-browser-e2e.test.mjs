@@ -1306,13 +1306,20 @@ export { claimRelayHandoff, submitRelayHandoff } from ${JSON.stringify(path.join
         assert.ok(r.status === 200 || r.status === 201);
       }
 
-      // Custom local avatar API validation: reject SVG/text/oversized (400), accept real PNG/JPEG/WebP (200), persist & reset
+      // Custom local avatar API validation: reject SVG/text/oversized/truncated (400), accept valid PNG/JPEG/WebP (200),
+      // distinct SHA-256 filenames for Chinese & case-variant IDs, preserve across POST /api/agents, & cleanup on DELETE agent
       const tinyPng = Buffer.from(
         'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
         'base64'
       );
-      const tinyJpg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0xff, 0xd9]);
-      const tinyWebp = Buffer.concat([Buffer.from('RIFF'), Buffer.from([0x10, 0, 0, 0]), Buffer.from('WEBPVP8 '), Buffer.alloc(8)]);
+      const tinyJpg = Buffer.from(
+        '/9j/2wBDAAMCAgICAgMCAgIDAwMDBAYEBAQEBAgGBgUGCQgKCgkICQkKDA8MCgsOCwkJDRENDg8QEBEQCgwSExIQEw8QEBD/yQALCAABAAEBAREA/8wABgAQEAX/2gAIAQEAAD8A0s8g/9k=',
+        'base64'
+      );
+      const tinyWebp = Buffer.from(
+        'UklGRh4AAABXRUJQVlA4TBEAAAAvAAAAAAfQ//73v/+BiOh/AAA=',
+        'base64'
+      );
 
       const badSvg = await apiJson(baseUrl, '/api/agents/qa-codex/avatar', {
         method: 'POST',
@@ -1341,11 +1348,71 @@ export { claimRelayHandoff, submitRelayHandoff } from ${JSON.stringify(path.join
         assert.equal(getRes.headers.get('content-type'), mime);
         assert.equal(getRes.headers.get('x-content-type-options'), 'nosniff');
       }
+
+      // Truncated PNG (24 bytes), truncated JPEG, and truncated WebP must be rejected 400 and NEVER overwrite existing valid avatar
+      const upKeep = await apiJson(baseUrl, '/api/agents/qa-custom/avatar', {
+        method: 'POST',
+        body: JSON.stringify({ dataBase64: tinyPng.toString('base64') }),
+      });
+      assert.equal(upKeep.status, 200);
+      for (const [label, badBuf] of [
+        ['truncated-png-24b', tinyPng.subarray(0, 24)],
+        ['truncated-jpg', tinyJpg.subarray(0, 14)],
+        ['truncated-webp', tinyWebp.subarray(0, 18)],
+      ]) {
+        const badRes = await apiJson(baseUrl, '/api/agents/qa-custom/avatar', {
+          method: 'POST',
+          body: JSON.stringify({ dataBase64: badBuf.toString('base64') }),
+        });
+        assert.equal(badRes.status, 400, `${label} must be rejected 400`);
+      }
+      const retainedBuf = Buffer.from(await (await fetch(`${baseUrl}/api/agents/qa-custom/avatar`)).arrayBuffer());
+      assert.ok(retainedBuf.equals(tinyPng), 'Original valid PNG must be preserved byte-for-byte after rejected uploads');
+
       // Reset custom avatar cleanly
       const delRes = await apiJson(baseUrl, '/api/agents/qa-custom/avatar', { method: 'DELETE' });
       assert.equal(delRes.status, 200);
       const afterDel = await fetch(`${baseUrl}/api/agents/qa-custom/avatar`);
       assert.equal(afterDel.status, 404, 'Deleted avatar must return 404');
+
+      // Collision isolation: Chinese IDs (开发甲/开发乙) & case-variant IDs (Alpha/alpha) + POST /api/agents preserve + DELETE cleanup
+      const collisionIds = ['开发甲', '开发乙', 'Alpha', 'alpha'];
+      const avatarFiles = new Map();
+      for (const cid of collisionIds) {
+        const cr = await apiJson(baseUrl, '/api/agents', {
+          method: 'POST',
+          body: JSON.stringify({ id: cid, name: cid, role: '开发', adapter: 'file_relay', config: { cliTimeoutSec: 60 } }),
+        });
+        assert.ok(cr.status === 200 || cr.status === 201);
+        const up = await fetch(`${baseUrl}/api/agents/${encodeURIComponent(cid)}/avatar`, { method: 'POST', body: tinyPng });
+        assert.equal(up.status, 200);
+        const upData = await up.json();
+        avatarFiles.set(cid, upData.agent.avatarFile);
+      }
+      assert.equal(new Set(avatarFiles.values()).size, 4, `All 4 IDs must have distinct hashed avatar filenames: ${JSON.stringify(Object.fromEntries(avatarFiles))}`);
+
+      // Reset 开发甲 & Alpha -> 开发乙 & alpha stay 200!
+      await fetch(`${baseUrl}/api/agents/${encodeURIComponent('开发甲')}/avatar`, { method: 'DELETE' });
+      assert.equal((await fetch(`${baseUrl}/api/agents/${encodeURIComponent('开发乙')}/avatar`)).status, 200, '开发乙 avatar must survive 开发甲 reset');
+      await fetch(`${baseUrl}/api/agents/Alpha/avatar`, { method: 'DELETE' });
+      assert.equal((await fetch(`${baseUrl}/api/agents/alpha/avatar`)).status, 200, 'alpha avatar must survive Alpha reset');
+
+      // POST /api/agents updating existing member's role must preserve custom avatar
+      const updPost = await apiJson(baseUrl, '/api/agents', {
+        method: 'POST',
+        body: JSON.stringify({ id: 'alpha', name: 'alpha', role: '测试', adapter: 'file_relay', config: { cliTimeoutSec: 60 } }),
+      });
+      assert.equal(updPost.status, 200);
+      assert.equal((await fetch(`${baseUrl}/api/agents/alpha/avatar`)).status, 200, 'POST /api/agents update must preserve avatar');
+
+      // DELETE /api/agents/:id must delete its avatar file on disk
+      const alphaFile = path.join(dataDir, 'avatars', avatarFiles.get('alpha'));
+      assert.ok(fs.existsSync(alphaFile), 'alpha avatar file must exist before delete');
+      for (const cid of collisionIds) {
+        const delAg = await apiJson(baseUrl, `/api/agents/${encodeURIComponent(cid)}`, { method: 'DELETE' });
+        assert.equal(delAg.status, 200);
+      }
+      assert.equal(fs.existsSync(alphaFile), false, 'DELETE /api/agents/:id must remove avatar file from disk');
 
       // Upload real PNG for qa-claude to verify browser display + reload + reset
       const upClaude = await apiJson(baseUrl, '/api/agents/qa-claude/avatar', {

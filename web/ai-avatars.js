@@ -238,11 +238,50 @@
     return `<span class="ai-avatar-wrap persona-${escAttr(persona)}${cls}" data-persona="${escAttr(persona)}" data-custom-avatar="${agent?.avatarFile ? '1' : '0'}" style="width:${size}px;height:${size}px;"><img class="ai-avatar-img" src="${escAttr(src)}" alt="${escAttr(alt)}" width="${size}" height="${size}" draggable="false" onerror="this.onerror=null;this.src='${escAttr(fallback)}';" /></span>`;
   }
 
+  async function verifyLocalImageFile(file) {
+    if (!file || file.size <= 0) {
+      throw new Error('头像文件为空');
+    }
+    if (file.size > 512 * 1024) {
+      throw new Error('头像图片不能超过 512 KB');
+    }
+    if (typeof createImageBitmap === 'function') {
+      const bmp = await createImageBitmap(file);
+      try {
+        if (!bmp.width || !bmp.height || bmp.width > 4096 || bmp.height > 4096) {
+          throw new Error('图片尺寸不合法（须为 1–4096 px）');
+        }
+      } finally {
+        bmp.close?.();
+      }
+      return true;
+    }
+    const url = URL.createObjectURL(file);
+    try {
+      await new Promise((resolve, reject) => {
+        const img = new Image();
+        img.onload = () => {
+          if (img.naturalWidth > 0 && img.naturalHeight > 0 && img.naturalWidth <= 4096 && img.naturalHeight <= 4096) {
+            resolve();
+          } else {
+            reject(new Error('图片尺寸不合法'));
+          }
+        };
+        img.onerror = () => reject(new Error('图片无法解码，请选择完整的 PNG/JPEG/WebP 图片'));
+        img.src = url;
+      });
+    } finally {
+      URL.revokeObjectURL(url);
+    }
+    return true;
+  }
+
   window.aiAvatars = {
     detectPersona,
     getSvgDataUri,
     getAvatarSrc,
     getPersonaLabel,
     renderAvatarHtml,
+    verifyLocalImageFile,
   };
 })();

@@ -7672,12 +7672,12 @@
     async uploadAgentAvatar(agentId, inputEl) {
       const file = inputEl?.files?.[0];
       if (!file) return;
-      if (file.size > 512 * 1024) {
-        showToast('头像图片不能超过 512 KB', 'error');
-        inputEl.value = '';
-        return;
-      }
       try {
+        if (window.aiAvatars?.verifyLocalImageFile) {
+          await window.aiAvatars.verifyLocalImageFile(file);
+        } else if (file.size > 512 * 1024) {
+          throw new Error('头像图片不能超过 512 KB');
+        }
         const buf = await file.arrayBuffer();
         const bytes = new Uint8Array(buf);
         let bin = '';
