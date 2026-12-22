@@ -548,18 +548,22 @@
               onmousedown="window.workflowCanvas.onNodeMouseDown(event, '${esc(n.id)}')"
               onclick="window.workflowCanvas.selectNode('${esc(n.id)}')"
             >
-              ${n.kind !== 'start' ? `<div class="wfc-port wfc-port-in" data-port="in" title="拖到这里连接" onmouseup="window.workflowCanvas.onPortMouseUp(event, '${esc(n.id)}', 'in')"></div>` : ''}
+              ${n.kind !== 'start' ? `<div class="wfc-port wfc-port-in" data-port="in" title="拖到这里连接" onmousedown="event.stopPropagation();event.preventDefault()" onclick="event.stopPropagation()" onmouseup="window.workflowCanvas.onPortMouseUp(event, '${esc(n.id)}', 'in')"></div>` : ''}
               <div class="wfc-node-head">
                 <span class="wfc-node-dot" style="background:${km.color};"></span>
                 <strong class="truncate">${esc(n.name || km.label)}</strong>
               </div>
               ${!isEndp ? `<div class="wfc-node-sub truncate">${esc(who)}</div>` : ''}
-              ${n.kind !== 'end' ? `<div class="wfc-port wfc-port-out" data-port="${n.kind === 'audit' || n.kind === 'human_gate' ? 'approve' : 'out'}" title="从这里拖出正向连线" onmousedown="window.workflowCanvas.onPortMouseDown(event, '${esc(n.id)}', '${n.kind === 'audit' || n.kind === 'human_gate' ? 'approve' : 'out'}')"></div>` : ''}
-              ${n.kind === 'audit' || n.kind === 'human_gate' ? `<div class="wfc-port wfc-port-rej" data-port="reject" title="从这里拖出退回连线" onmousedown="window.workflowCanvas.onPortMouseDown(event, '${esc(n.id)}', 'reject')"></div>` : ''}
+              ${n.kind !== 'end' ? `<div class="wfc-port wfc-port-out" data-port="${n.kind === 'audit' || n.kind === 'human_gate' ? 'approve' : 'out'}" title="从这里拖出正向连线" onmousedown="window.workflowCanvas.onPortMouseDown(event, '${esc(n.id)}', '${n.kind === 'audit' || n.kind === 'human_gate' ? 'approve' : 'out'}')" onclick="event.stopPropagation()"></div>` : ''}
+              ${n.kind === 'audit' || n.kind === 'human_gate' ? `<div class="wfc-port wfc-port-rej" data-port="reject" title="从这里拖出退回连线" onmousedown="window.workflowCanvas.onPortMouseDown(event, '${esc(n.id)}', 'reject')" onclick="event.stopPropagation()"></div>` : ''}
             </div>
           `;
         })
         .join('');
+
+      const prevWrap = document.getElementById('wfcStageWrap');
+      const prevScrollLeft = prevWrap ? prevWrap.scrollLeft : 0;
+      const prevScrollTop = prevWrap ? prevWrap.scrollTop : 0;
 
       root.innerHTML = `
         <div class="wfc-shell">
@@ -626,6 +630,11 @@
           </div>
         </div>
       `;
+      const nextWrap = document.getElementById('wfcStageWrap');
+      if (nextWrap) {
+        nextWrap.scrollLeft = prevScrollLeft;
+        nextWrap.scrollTop = prevScrollTop;
+      }
       updateValidationBadge();
     }
 
@@ -1002,6 +1011,7 @@
     }
 
     function onPortMouseDown(ev, source, sourcePort) {
+      ev.preventDefault();
       ev.stopPropagation();
       if (!ctx) return;
       const stage = document.getElementById('wfcStage');
@@ -1013,7 +1023,8 @@
         mx: rect ? (ev.clientX - rect.left) / zoom : 0,
         my: rect ? (ev.clientY - rect.top) / zoom : 0,
       };
-      renderOverlay();
+      const svg = document.querySelector('#wfcStage svg.wfc-svg');
+      if (svg) svg.outerHTML = buildEdgesSvg();
     }
 
     function onPortMouseUp(ev, target, targetPort) {
@@ -1078,7 +1089,8 @@
       }
       if (ctx?.connecting) {
         ctx.connecting = null;
-        renderOverlay();
+        const svg = document.querySelector('#wfcStage svg.wfc-svg');
+        if (svg) svg.outerHTML = buildEdgesSvg();
       }
     }
 
