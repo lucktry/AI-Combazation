@@ -365,9 +365,12 @@ export function compileWorkflowGraphToSteps(
       errors.push(`可执行节点 ID「${node.id}」为系统保留标识，不允许使用`);
     }
     if (node.kind === 'human_gate') {
-      errors.push(
-        `当前 P2.1-B1 执行器尚未开放人工确认节点「${label}」（human_gate），该能力将在 P2.1-B2 交付；已拒绝编译与运行，禁止静默跳过确认节点。`
-      );
+      if (node.onFailure === 'continue') {
+        errors.push(`人工审批节点「${label}」（human_gate）不允许配置 onFailure: "continue"`);
+      }
+      if (node.strictReadOnly === true) {
+        errors.push(`人工审批节点「${label}」（human_gate）不允许标记 strictReadOnly: true`);
+      }
     }
     if (node.maxRounds !== undefined) {
       if (!Number.isInteger(node.maxRounds) || node.maxRounds < 1 || node.maxRounds > 10) {
@@ -475,6 +478,12 @@ export function compileWorkflowGraphToSteps(
           `审计节点「${src.name || src.id}」（audit）仅支持源端口 "approve" 或 "reject"，不允许使用 "${edge.sourcePort}"（连线「${elabel}」）`
         );
       }
+    } else if (src.kind === 'human_gate') {
+      if (edge.sourcePort !== 'out' && edge.sourcePort !== 'approve' && edge.sourcePort !== 'reject') {
+        errors.push(
+          `人工审批节点「${src.name || src.id}」（human_gate）仅支持源端口 "out"、"approve" 或 "reject"，不允许使用 "${edge.sourcePort}"（连线「${elabel}」）`
+        );
+      }
     }
 
     const portKey = `${src.id}::${edge.sourcePort}`;
@@ -515,6 +524,14 @@ export function compileWorkflowGraphToSteps(
       const outs = outgoingByNode.get(node.id) || [];
       if (!outs.some((e) => e.sourcePort === 'approve')) {
         errors.push(`审计节点「${label}」缺少通过出口（sourcePort: "approve"）`);
+      }
+    } else if (node.kind === 'human_gate') {
+      const outs = outgoingByNode.get(node.id) || [];
+      const fwdOuts = outs.filter((e) => e.sourcePort === 'out' || e.sourcePort === 'approve');
+      if (fwdOuts.length === 0) {
+        errors.push(`人工审批节点「${label}」缺少正向出口（sourcePort: "out" 或 "approve"）`);
+      } else if (fwdOuts.length > 1) {
+        errors.push(`人工审批节点「${label}」同时存在多条正向出口（仅允许 1 条 "out" 或 "approve"）`);
       }
     } else if (node.kind === 'start' || node.kind === 'work' || node.kind === 'notify') {
       const outs = outgoingByNode.get(node.id) || [];
@@ -567,11 +584,8 @@ export function compileWorkflowGraphToSteps(
     }
   }
 
-  // Reject back-edge & unified total round budget validation
+  // Reject back-edge & unified total round budget validation (P2.1-B2: audit + human_gate share single total budget 1..10)
   let rejectBudget: number | undefined;
-  if (rejectEdges.length > 1) {
-    errors.push(`P2.1-B1 当前仅支持同一工作流中至多 1 条审计退回（reject）回路，实际检测到 ${rejectEdges.length} 条`);
-  }
   const loopEdgeBySource = new Map<string, WorkflowGraphEdge>();
   for (const rEdge of rejectEdges) {
     const srcIdx = forwardIndexById.get(rEdge.source);
@@ -584,19 +598,29 @@ export function compileWorkflowGraphToSteps(
     }
     if (tgtIdx > srcIdx) {
       errors.push(
-        `审计节点「${srcNode.name || srcNode.id}」的退回目标「${tgtNode.name || tgtNode.id}」不能指向后续下游节点（将造成非法跳步）`
+        `节点「${srcNode.name || srcNode.id}」的退回目标「${tgtNode.name || tgtNode.id}」不能指向后续下游节点（将造成非法跳步）`
       );
+      continue;
+    }
+    if (srcNode.kind === 'human_gate' && tgtIdx === srcIdx) {
+      errors.push(`人工审批节点「${srcNode.name || srcNode.id}」的退回目标不能指向自身`);
       continue;
     }
     if (typeof rEdge.maxRounds !== 'number' || !Number.isInteger(rEdge.maxRounds) || rEdge.maxRounds < 1 || rEdge.maxRounds > 10) {
       errors.push(
-        `审计退回连线「${rEdge.id || rEdge.source}」必须显式配置 1–10 的整数总轮次预算 maxRounds（禁止无界回路）`
+        `退回连线「${rEdge.id || rEdge.source}」必须显式配置 1–10 的整数总轮次预算 maxRounds（禁止无界回路）`
       );
       continue;
     }
     if (srcNode.maxRounds !== undefined && srcNode.maxRounds !== rEdge.maxRounds) {
       errors.push(
-        `审计节点「${srcNode.name || srcNode.id}」上的 maxRounds（${srcNode.maxRounds}）与退回连线上的 maxRounds（${rEdge.maxRounds}）不一致`
+        `节点「${srcNode.name || srcNode.id}」上的 maxRounds（${srcNode.maxRounds}）与退回连线上的 maxRounds（${rEdge.maxRounds}）不一致`
+      );
+      continue;
+    }
+    if (rejectBudget !== undefined && rejectBudget !== rEdge.maxRounds) {
+      errors.push(
+        `多条退回连线的 maxRounds 冲突（${rejectBudget} vs ${rEdge.maxRounds}），P2.1-B2 仅支持统一总轮次预算（1–10）`
       );
       continue;
     }
@@ -698,24 +722,19 @@ export function decompileStepsToWorkflowGraph(
     }
 
     const st = String(step?.stepType || '') as string;
-    if (st === 'human_gate') {
-      errors.push(`步骤「${label}」为 human_gate 人工确认节点，当前 P2.1-B1 尚不支持运行该节点`);
-    } else if (st !== 'work' && st !== 'audit' && st !== 'notify') {
+    if (st !== 'work' && st !== 'audit' && st !== 'notify' && st !== 'human_gate') {
       errors.push(`步骤「${label}」包含不支持的节点类型「${st}」，无法无损反编译`);
     }
 
-    if (st !== 'audit' && clean(step?.loopTargetStepId)) {
+    if (st !== 'audit' && st !== 'human_gate' && clean(step?.loopTargetStepId)) {
       errors.push(
-        `非审计步骤「${label}」（${st}）配置了退回目标「${clean(step.loopTargetStepId)}」，当前图模型仅允许 audit 节点拥有 reject 退回出口，已拒绝有损转换`
+        `步骤「${label}」（${st}）配置了退回目标「${clean(step.loopTargetStepId)}」，当前图模型仅允许 audit / human_gate 节点拥有 reject 退回出口，已拒绝有损转换`
       );
     }
   });
 
   const loopSteps = rawSteps.filter((s) => clean(s?.loopTargetStepId).length > 0);
-  if (loopSteps.length > 1) {
-    errors.push(`工作流包含 ${loopSteps.length} 组退回回路，当前图编译器最多支持 1 组，拒绝静默丢弃回路`);
-  }
-
+  let sharedLoopBudget: number | undefined;
   const loopBudgets = new Map<string, number>();
   for (const ls of loopSteps) {
     const sid = clean(ls.id);
@@ -728,6 +747,10 @@ export function decompileStepsToWorkflowGraph(
     }
     if (curIdx !== undefined && tgtIdx > curIdx) {
       errors.push(`步骤「${clean(ls.name) || sid}」的退回目标「${targetId}」不能指向后续下游步骤`);
+      continue;
+    }
+    if (ls.stepType === 'human_gate' && curIdx !== undefined && tgtIdx === curIdx) {
+      errors.push(`人工审批节点「${clean(ls.name) || sid}」的退回目标不能指向自身`);
       continue;
     }
     if (
@@ -745,6 +768,11 @@ export function decompileStepsToWorkflowGraph(
       errors.push(`步骤「${clean(ls.name) || sid}」的退回轮次上限必须为 1–10 的整数，无法无损反编译无界回路`);
       continue;
     }
+    if (sharedLoopBudget !== undefined && sharedLoopBudget !== budget) {
+      errors.push(`多条退回回路的轮次上限冲突（${sharedLoopBudget} vs ${budget}），P2.1-B2 仅支持统一总轮次预算（1–10）`);
+      continue;
+    }
+    sharedLoopBudget = budget;
     loopBudgets.set(sid, budget);
   }
 
@@ -908,13 +936,20 @@ export function decompileStepsToWorkflowGraph(
     const sid = clean(step.id);
     const nextId = idx + 1 < rawSteps.length ? clean(rawSteps[idx + 1].id) : endNodeId;
     const isAudit = step.stepType === 'audit';
+    const isGate = step.stepType === 'human_gate';
+    let fwdPort: WorkflowGraphSourcePort = isAudit ? 'approve' : 'out';
+    if (isGate) {
+      const hadApprove = existingEdgeByKey.has(edgeMatchKey(sid, 'approve', nextId, 'in'));
+      const hadOut = existingEdgeByKey.has(edgeMatchKey(sid, 'out', nextId, 'in'));
+      fwdPort = hadApprove ? 'approve' : hadOut ? 'out' : clean(step.loopTargetStepId) ? 'approve' : 'out';
+    }
     edges.push(
-      buildEdge(sid, isAudit ? 'approve' : 'out', nextId, {
-        defaultLabel: isAudit ? 'APPROVE' : undefined,
+      buildEdge(sid, fwdPort, nextId, {
+        defaultLabel: isAudit || (isGate && fwdPort === 'approve') ? 'APPROVE' : undefined,
       })
     );
 
-    if (isAudit && clean(step.loopTargetStepId)) {
+    if ((isAudit || isGate) && clean(step.loopTargetStepId)) {
       const budget = loopBudgets.get(sid)!;
       edges.push(
         buildEdge(sid, 'reject', clean(step.loopTargetStepId), {

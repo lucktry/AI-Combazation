@@ -316,7 +316,9 @@ export function resolveStepBinding(params: ResolveBindingsParams, step: Pipeline
 }
 
 export function resolvePipelineStepBindings(params: ResolveBindingsParams): ResolvedStepBinding[] {
-  return params.pipeline.steps.map((s) => resolveStepBinding(params, s));
+  return params.pipeline.steps
+    .filter((s) => s.stepType !== 'human_gate')
+    .map((s) => resolveStepBinding(params, s));
 }
 
 /** Non-throwing variant for UI previews. */
@@ -338,6 +340,16 @@ export function previewPipelineStepBindings(params: ResolveBindingsParams): Arra
   error?: string;
 }> {
   return params.pipeline.steps.map((step) => {
+    if (step.stepType === 'human_gate') {
+      return {
+        stepId: step.id,
+        stepName: step.name,
+        stepType: step.stepType,
+        bindingMode: 'legacy' as const,
+        bindingSourceLabel: '人工审批节点（无需 AI 成员）',
+        strictReadOnly: false,
+      };
+    }
     const mode: 'role' | 'fixed' | 'legacy' =
       step.bindingMode === 'role' ? 'role' : step.bindingMode === 'fixed' ? 'fixed' : 'legacy';
     const strict = isStrictReadOnlyStep(params.pipeline, step, params.caps, params.collabMode);

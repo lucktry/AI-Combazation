@@ -11,7 +11,12 @@ import {
   inferCollabMode,
   parseCodeReviewIssues,
 } from './diagnostics';
-import { ValidationError } from './errors';
+import { StaleRunStateError, ValidationError } from './errors';
+import {
+  captureGateArtifactBasis,
+  saveGateBaseline,
+  verifyGateArtifactBasis,
+} from './gate-artifact';
 import type { Hub } from './hub';
 import {
   assertTakeoverWriteCapable,
@@ -47,6 +52,8 @@ import type {
   DeliverySummary,
   FileChangeSummary,
   FinalizationRoundRecord,
+  HumanGateAction,
+  HumanGateState,
   MessageRecord,
   NodeExecutionRecord,
   PersistedStepOutput,
@@ -688,14 +695,16 @@ function pullLatestControlState(hub: Hub, run: RunRecord): RunRecord | undefined
   return latest;
 }
 
+function isTerminalStatus(s: RunRecord['status']): boolean {
+  return s === 'completed' || s === 'aborted' || s === 'failed' || s === 'review_failed';
+}
+
 function syncAndSaveRun(
   hub: Hub,
   run: RunRecord,
   opts?: { writeControl?: boolean; clearTriggerAuditorFix?: boolean; allowStatusTransition?: boolean }
 ): void {
   const latest = hub.store.getRun(run.id);
-  const isTerminalStatus = (s: RunRecord['status']): boolean =>
-    s === 'completed' || s === 'aborted' || s === 'failed' || s === 'review_failed';
 
   if (latest) {
     run.logs = latest.logs;
@@ -751,6 +760,7 @@ function syncAndSaveRun(
     run.status = 'paused';
   }
 
+  run.stateRevision = Math.max(run.stateRevision ?? 0, latest?.stateRevision ?? 0) + 1;
   run.updatedAt = new Date().toISOString();
   hub.store.saveRun(run);
   const savedSnapshot = hub.store.getRun(run.id);
@@ -758,6 +768,66 @@ function syncAndSaveRun(
     run.errorInfo = savedSnapshot.errorInfo;
   }
   hub.emit('run:updated', savedSnapshot || structuredClone(run));
+}
+
+function assertRunWritable(
+  hub: Hub,
+  runId: string,
+  expected: { expectedStateRevision?: number; expectedGateId?: string; allowAborted?: boolean }
+): RunRecord | undefined {
+  const latest = hub.store.getRun(runId);
+  if (!latest) return undefined;
+  if (!expected.allowAborted && latest.status === 'aborted') {
+    throw new StaleRunStateError('任务已被中止，已拒绝过期异步状态写入', 'run_aborted');
+  }
+  if (
+    expected.expectedStateRevision !== undefined &&
+    (latest.stateRevision ?? 0) !== expected.expectedStateRevision
+  ) {
+    throw new StaleRunStateError(
+      `任务状态版本已变更（预期 ${expected.expectedStateRevision}，当前 ${latest.stateRevision ?? 0}），已拒绝过期写入`,
+      'stale_state_revision'
+    );
+  }
+  if (
+    expected.expectedGateId !== undefined &&
+    latest.humanGate?.gateId !== expected.expectedGateId
+  ) {
+    throw new StaleRunStateError('门禁已更迭或失效，已拒绝过期协程写入', 'stale_gate_id');
+  }
+  return latest;
+}
+
+function archiveHumanGateHistory(run: RunRecord, gate: HumanGateState): void {
+  run.humanGateHistory = Array.isArray(run.humanGateHistory) ? run.humanGateHistory : [];
+  const idx = run.humanGateHistory.findIndex((g) => g.gateId === gate.gateId);
+  const copy = structuredClone(gate);
+  if (idx >= 0) {
+    run.humanGateHistory[idx] = copy;
+  } else {
+    run.humanGateHistory.push(copy);
+  }
+}
+
+function getLatestGateRecord(run: RunRecord): HumanGateState | undefined {
+  if (run.humanGate) return run.humanGate;
+  if (Array.isArray(run.humanGateHistory) && run.humanGateHistory.length > 0) {
+    return run.humanGateHistory[run.humanGateHistory.length - 1];
+  }
+  return undefined;
+}
+
+function findGateRecord(run: RunRecord, gateId: string): HumanGateState | undefined {
+  if (run.humanGate?.gateId === gateId) return run.humanGate;
+  return (run.humanGateHistory || []).find((g) => g.gateId === gateId);
+}
+
+function formatHumanAnnotationPrefix(decidedBy: string, note: string): string {
+  return `【人工批注（${decidedBy}）】${note}`;
+}
+
+function formatHumanRejectContent(decidedBy: string, note: string): string {
+  return `【人工确认退回（${decidedBy}）】${note || '（未填写批注）'}`;
 }
 
 function validateRoundInt(val: unknown, label: string, min: number, max: number): number {
@@ -1351,6 +1421,9 @@ function resolveUpstreamContinuationForRetry(
     actualPrevStepId,
     stepRetryCount: nextStepRetryCount,
     stepPhase: 'preparing',
+    ...(orig.continuationState?.approvedGateBasisRef && !orig.continuationState.approvedGateBasisRef.verifiedBeforeDispatch
+      ? { approvedGateBasisRef: structuredClone(orig.continuationState.approvedGateBasisRef) }
+      : {}),
     stepOutputs,
     byRound,
     prevOutput,
@@ -1636,14 +1709,8 @@ export function startPipelineRun(
     throw new ValidationError(`工作流「${pipeline.name}」不包含任何执行步骤`, 400);
   }
   const hasHumanGate =
-    pipeline.steps.some((s) => (s.stepType as string) === 'human_gate') ||
+    pipeline.steps.some((s) => s.stepType === 'human_gate') ||
     pipeline.graph?.nodes?.some((n) => n.kind === 'human_gate');
-  if (hasHumanGate) {
-    throw new ValidationError(
-      `工作流「${pipeline.name}」包含人工确认节点（human_gate），将在 P2.1-B2 开放运行；当前 P2.1-B1 已拒绝启动，禁止静默跳过确认。`,
-      400
-    );
-  }
   if (pipeline.graph !== undefined) {
     const graphRes = compileWorkflowGraphToSteps(pipeline.graph, {
       defaultMaxRounds: pipeline.defaultMaxRounds,
@@ -1888,6 +1955,14 @@ export function startPipelineRun(
     ? params.collabMode || mapPurposeToCollabMode(caps.purpose, true, pipeline.id)
     : 'custom_workflow';
 
+  const createdBaseline =
+    hasHumanGate && workspaceDir
+      ? saveGateBaseline(hub.store.dataDir, runId, workspaceDir)
+      : undefined;
+  if (createdBaseline && !createdBaseline.ok) {
+    throw new ValidationError(createdBaseline.reason, 400, createdBaseline.code);
+  }
+
   const initialRoundNum = Math.max(1, params.initialRound ?? 1);
   const run: RunRecord = {
     id: runId,
@@ -1901,6 +1976,9 @@ export function startPipelineRun(
     sourceRunId: params.sourceRunId,
     executionScopeId: params.executionScopeId || runId,
     runOrigin: params.runOrigin || 'fresh',
+    baselineSnapshotId: createdBaseline?.ok ? createdBaseline.manifest.baselineId : undefined,
+    baselineDigest: createdBaseline?.ok ? createdBaseline.manifest.fileDigest : undefined,
+    stateRevision: 0,
     checkpoints: [],
     finalFixByAuditor,
     finalFixRound: 0,
@@ -1979,7 +2057,8 @@ async function executePipeline(
   params: StartPipelineParams,
   abortController: AbortController,
   defaultTimeoutSec: number,
-  initialStepIdx: number
+  initialStepIdx: number,
+  ownerToken?: string
 ): Promise<RunRecord> {
   const stepOutputs: Record<string, string> = {};
   if (run.continuationState?.stepOutputs) {
@@ -2030,7 +2109,7 @@ async function executePipeline(
   let reviewScopeLabel = '';
 
   try {
-    await hub.acquireWorkspaceSlot(run.id, run.workspaceDir, abortController.signal);
+    await hub.acquireWorkspaceSlot(run.id, run.workspaceDir, abortController.signal, ownerToken);
     const baselineSnapshot = await captureWorkspaceSnapshot(run.workspaceDir);
     const isCodeReview = caps.readOnly || run.collabMode === 'code_review';
 
@@ -2146,6 +2225,132 @@ async function executePipeline(
         stepRetryCount: currentStepRetryCount,
       });
 
+      // P2.1-B2: Handle agentless human_gate node (capture artifact basis, persist pending, release lock & wait)
+      if (step.stepType === 'human_gate') {
+        const lastAuditExec = [...(run.nodeExecutions || [])]
+          .reverse()
+          .find((e) => e.stepType === 'audit' || e.stepType === 'final_audit');
+        const basisRes = captureGateArtifactBasis({
+          dataDir: hub.store.dataDir,
+          run,
+          lastTestCommand: latestEvidence.testResult?.command,
+          lastTestExitCode: latestEvidence.testResult?.exitCode ?? null,
+          lastAuditExecutionId: lastAuditExec?.executionId,
+          lastAuditVerdict: lastAuditExec?.verdict,
+        });
+        if (!basisRes.ok) {
+          throw new ValidationError(basisRes.reason, 400, basisRes.code);
+        }
+        const gateId = `gate_${crypto.randomBytes(6).toString('hex')}`;
+        const gateState: HumanGateState = {
+          gateId,
+          stepId: step.id,
+          stepName: step.name,
+          round: run.round,
+          status: 'pending',
+          enteredAt: new Date().toISOString(),
+          hasRejectEdge: Boolean(step.loopTargetStepId?.trim()),
+          rejectTargetStepId: step.loopTargetStepId?.trim() || undefined,
+          artifactBasis: basisRes.basis,
+        };
+        const gateCont = ensureContinuationState(run);
+        gateCont.stepPhase = 'preparing';
+        gateCont.approvedGateBasisRef = undefined;
+        run.humanGate = gateState;
+        archiveHumanGateHistory(run, gateState);
+        run.waitingSource = 'human_gate';
+        run.status = 'waiting_input';
+        run.error = undefined;
+        run.errorInfo = undefined;
+        run.delivery = buildDeliverySummary(hub, run);
+        syncAndSaveRun(hub, run, { allowStatusTransition: true });
+        hub.appendRunLog(run.id, {
+          stepId: step.id,
+          round: run.round,
+          agentId: 'hub',
+          stream: 'info',
+          text: `[人工审批] 已进入门禁「${step.name}」（gateId=${gateId}，已释放工作区目录锁等待人工决定）`,
+        });
+        hub.emit('run:attention', {
+          runId: run.id,
+          title: run.title || run.pipelineName,
+          status: 'waiting_input',
+          waitingSource: 'human_gate',
+          gateId,
+          error: `等待人工审批：「${step.name}」`,
+        });
+        // Workspace lock is released in finally via hub.cleanupRunControl(run.id)
+        return structuredClone(run);
+      }
+
+      // P2.1-B2 Window #6: Before first external dispatch after a committed approve gate (including restart / continue_stage),
+      // ALWAYS re-verify the original approval artifact basis (NEVER rebuild baseline, NEVER bypass!)
+      let verifiedGateBasisOnThisStep = false;
+      const preDispatchCont = ensureContinuationState(run);
+      if (
+        preDispatchCont.approvedGateBasisRef &&
+        !preDispatchCont.approvedGateBasisRef.verifiedBeforeDispatch
+      ) {
+        const ref = preDispatchCont.approvedGateBasisRef;
+        const verifyRes = verifyGateArtifactBasis({
+          dataDir: hub.store.dataDir,
+          workspaceDir: run.workspaceDir,
+          expectedFileDigest: ref.fileDigest,
+          baselineSnapshotId: ref.baselineSnapshotId,
+          baselineDigest: ref.baselineDigest,
+        });
+        if (!verifyRes.ok) {
+          const detectedAt = new Date().toISOString();
+          const failNote = `门禁提交后首次下游派发前复核失败（${verifyRes.code}）：${verifyRes.reason}`;
+          const committedGate = findGateRecord(run, ref.gateId);
+          if (committedGate) {
+            committedGate.postCommitVerificationFailed = {
+              code: verifyRes.code,
+              reason: verifyRes.reason,
+              changedFiles: verifyRes.changedFiles,
+              detectedAt,
+            };
+            archiveHumanGateHistory(run, committedGate);
+          }
+          if (run.humanGate?.gateId === ref.gateId) {
+            run.humanGate.postCommitVerificationFailed = {
+              code: verifyRes.code,
+              reason: verifyRes.reason,
+              changedFiles: verifyRes.changedFiles,
+              detectedAt,
+            };
+          }
+          run.status = 'review_failed';
+          run.waitingSource = undefined;
+          run.error = failNote;
+          run.delivery = buildDeliverySummary(hub, run);
+          appendMessage(hub, run, {
+            runId: run.id,
+            stepId: step.id,
+            round: run.round,
+            fromAgentId: 'hub',
+            toAgentId: 'human',
+            role: 'system',
+            content: `[门禁复核阻断] ${failNote}`,
+            metadata: {
+              kind: 'human_gate_post_commit_failed',
+              gateId: ref.gateId,
+              code: verifyRes.code,
+              changedFiles: verifyRes.changedFiles,
+            },
+          });
+          syncAndSaveRun(hub, run, { allowStatusTransition: true });
+          hub.emit('run:attention', {
+            runId: run.id,
+            title: run.title || run.pipelineName,
+            status: 'review_failed',
+            error: failNote,
+          });
+          return structuredClone(run);
+        }
+        verifiedGateBasisOnThisStep = true;
+      }
+
       const effectiveAgent = resolveFrozenStepAgent(hub, run, { ...step }, caps);
       const stepTimeoutOverrideMs =
         typeof step.timeoutSec === 'number' && step.timeoutSec > 0
@@ -2212,11 +2417,16 @@ async function executePipeline(
       activeCont.actualPrevStepId = currentActualPrevStepId;
       activeCont.stepRetryCount = currentStepRetryCount;
       activeCont.stepPhase = 'dispatched';
+      if (verifiedGateBasisOnThisStep && activeCont.approvedGateBasisRef) {
+        activeCont.approvedGateBasisRef.verifiedBeforeDispatch = true;
+      }
       run.nodeExecutions = Array.isArray(run.nodeExecutions) ? run.nodeExecutions : [];
       const localAttemptCount = run.nodeExecutions.filter(
         (e) => e.stepId === step.id && e.round === run.round
       ).length;
       const attemptNum = localAttemptCount + (localAttemptCount === 0 ? currentStepRetryCount : 0) + 1;
+      const dispatchId = `${run.id}:${step.id}:r${run.round}:a${attemptNum}`;
+      activeCont.dispatchId = dispatchId;
       const nodeExec: NodeExecutionRecord = {
         executionId: createNodeExecutionId(),
         stepId: step.id,
@@ -2224,6 +2434,7 @@ async function executePipeline(
         stepType: step.stepType,
         round: run.round,
         attempt: attemptNum,
+        dispatchId,
         agentId: effectiveAgent.id,
         agentName: effectiveAgent.name,
         model:
@@ -2314,7 +2525,7 @@ async function executePipeline(
           timeoutOverrideMs: stepTimeoutOverrideMs,
           signal: abortController.signal,
           workspaceDir: run.workspaceDir,
-          stepType: step.stepType,
+          stepType: step.stepType as 'work' | 'audit' | 'notify',
           forceReadOnly,
           sessionId: stepSessionId,
           freshSession: isolatedSession ? true : undefined,
@@ -2716,7 +2927,7 @@ async function executePipeline(
             run.finalFixByAuditor = true;
             run.finalFixMaxRounds = maxFixRounds;
             syncAndSaveRun(hub, run, { clearTriggerAuditorFix: true });
-            return await runFinalizationLoop({
+            const finOutcome = await runFinalizationLoop({
               hub,
               run,
               pipeline,
@@ -2729,7 +2940,28 @@ async function executePipeline(
               timeoutMs,
               timeoutOverrideMs,
               batchSource: 'manual_takeover',
+              hasDownstreamAfterAudit: stepIdx + 1 < pipeline.steps.length,
             });
+            if (finOutcome.outcome === 'approved_continue') {
+              lastAudit = finOutcome.auditContent;
+              stepOutputs[step.id] = finOutcome.auditContent;
+              prevOutput = finOutcome.auditContent;
+              recordStepContinuationOutput(run, {
+                stepId: step.id,
+                round: run.round,
+                role: 'audit',
+                content: finOutcome.auditContent,
+                verdict: 'APPROVE',
+                sourceRunId: run.id,
+                recordedAt: new Date().toISOString(),
+              });
+              currentEntryTransition = 'linear';
+              currentActualPrevStepId = step.id;
+              currentStepRetryCount = 0;
+              stepIdx += 1;
+              continue;
+            }
+            return finOutcome.run;
           }
 
           if (run.round < run.maxRounds && step.loopTargetStepId) {
@@ -2779,7 +3011,7 @@ async function executePipeline(
             if (abortController.signal.aborted) {
               throw new Error('Run aborted');
             }
-            return await runFinalizationLoop({
+            const finOutcome = await runFinalizationLoop({
               hub,
               run,
               pipeline,
@@ -2792,7 +3024,28 @@ async function executePipeline(
               timeoutMs,
               timeoutOverrideMs,
               batchSource: 'auto',
+              hasDownstreamAfterAudit: stepIdx + 1 < pipeline.steps.length,
             });
+            if (finOutcome.outcome === 'approved_continue') {
+              lastAudit = finOutcome.auditContent;
+              stepOutputs[step.id] = finOutcome.auditContent;
+              prevOutput = finOutcome.auditContent;
+              recordStepContinuationOutput(run, {
+                stepId: step.id,
+                round: run.round,
+                role: 'audit',
+                content: finOutcome.auditContent,
+                verdict: 'APPROVE',
+                sourceRunId: run.id,
+                recordedAt: new Date().toISOString(),
+              });
+              currentEntryTransition = 'linear';
+              currentActualPrevStepId = step.id;
+              currentStepRetryCount = 0;
+              stepIdx += 1;
+              continue;
+            }
+            return finOutcome.run;
           }
           pushLoopAlert(hub, run, {
             type: 'max_rounds_reached',
@@ -2836,9 +3089,13 @@ async function executePipeline(
     syncAndSaveRun(hub, run);
     return structuredClone(run);
   } finally {
-    hub.cleanupRunControl(run.id);
+    hub.cleanupRunControl(run.id, ownerToken);
   }
 }
+
+type FinalizationLoopOutcome =
+  | { outcome: 'approved_continue'; run: RunRecord; auditContent: string }
+  | { outcome: 'done'; run: RunRecord };
 
 async function runFinalizationLoop(params: {
   hub: Hub;
@@ -2854,7 +3111,8 @@ async function runFinalizationLoop(params: {
   timeoutOverrideMs?: number;
   batchSource?: 'auto' | 'manual_takeover';
   batchIndex?: number;
-}): Promise<RunRecord> {
+  hasDownstreamAfterAudit?: boolean;
+}): Promise<FinalizationLoopOutcome> {
   const {
     hub,
     run,
@@ -3445,12 +3703,27 @@ async function runFinalizationLoop(params: {
     run.finalizationHistory.push(record);
 
     if (gate.passed) {
+      if (params.hasDownstreamAfterAudit) {
+        run.error = undefined;
+        run.finalOutput = auditRes.content;
+        const cont = ensureContinuationState(run);
+        cont.lastAudit = {
+          stepId: auditStep.id,
+          round: run.round,
+          verdict: 'APPROVE',
+          content: auditRes.content,
+          sourceRunId: run.id,
+          recordedAt: new Date().toISOString(),
+        };
+        syncAndSaveRun(hub, run);
+        return { outcome: 'approved_continue', run: structuredClone(run), auditContent: auditRes.content };
+      }
       run.status = 'completed';
       run.error = undefined;
       run.finalOutput = auditRes.content;
       run.delivery = buildDeliverySummary(hub, run);
       syncAndSaveRun(hub, run);
-      return structuredClone(run);
+      return { outcome: 'done', run: structuredClone(run) };
     }
 
     // Re-read live user control state right after final re-audit before scheduling any further finalization round
@@ -3475,7 +3748,7 @@ async function runFinalizationLoop(params: {
         status: 'review_failed',
         error: run.error,
       });
-      return structuredClone(run);
+      return { outcome: 'done', run: structuredClone(run) };
     }
 
     syncAndSaveRun(hub, run);
@@ -3503,7 +3776,7 @@ async function runFinalizationLoop(params: {
     status: 'review_failed',
     error: run.error,
   });
-  return structuredClone(run);
+  return { outcome: 'done', run: structuredClone(run) };
 }
 
 export function takeoverRun(
@@ -3606,10 +3879,18 @@ export function takeoverRun(
     run.controlRevision = (run.controlRevision ?? 0) + 1;
     syncAndSaveRun(hub, run, { writeControl: true, allowStatusTransition: true });
 
+    const lastAuditIdx = (() => {
+      for (let i = pipeline.steps.length - 1; i >= 0; i--) {
+        if (pipeline.steps[i].stepType === 'audit') return i;
+      }
+      return -1;
+    })();
+    const hasDownstreamAfterAudit = lastAuditIdx >= 0 && lastAuditIdx + 1 < pipeline.steps.length;
+
     const completion = (async () => {
       await hub.acquireWorkspaceSlot(run.id, run.workspaceDir, abortController.signal);
       const baselineSnapshot = await captureWorkspaceSnapshot(run.workspaceDir);
-      return await runFinalizationLoop({
+      const finOutcome = await runFinalizationLoop({
         hub,
         run,
         pipeline,
@@ -3623,7 +3904,45 @@ export function takeoverRun(
         timeoutOverrideMs: undefined,
         batchSource: 'manual_takeover',
         batchIndex: nextBatchIndex,
+        hasDownstreamAfterAudit,
       });
+      if (finOutcome.outcome === 'approved_continue' && hasDownstreamAfterAudit) {
+        const auditStep = pipeline.steps[lastAuditIdx];
+        const cont = ensureContinuationState(run);
+        recordStepContinuationOutput(run, {
+          stepId: auditStep.id,
+          round: run.round,
+          role: 'audit',
+          content: finOutcome.auditContent,
+          verdict: 'APPROVE',
+          sourceRunId: run.id,
+          recordedAt: new Date().toISOString(),
+        });
+        cont.entryTransition = 'linear';
+        cont.actualPrevStepId = auditStep.id;
+        cont.stepRetryCount = 0;
+        cont.stepPhase = 'preparing';
+        cont.currentStepId = pipeline.steps[lastAuditIdx + 1].id;
+        return await executePipeline(
+          hub,
+          run,
+          pipeline,
+          {
+            pipelineId: pipeline.id,
+            input: run.input,
+            initiatorAgentId: run.initiatorAgentId,
+            projectId: run.projectId,
+            workspaceDir: run.workspaceDir,
+            testCommand: run.testCommand,
+            includeGitDiff: true,
+            timeoutSec: run.pipelineSnapshot?.policy.timeoutSec,
+          },
+          abortController,
+          hub.store.getSettings().defaultTimeoutSec,
+          lastAuditIdx + 1
+        );
+      }
+      return finOutcome.run;
     })()
       .catch((err) => {
         const message = err instanceof Error ? err.message : String(err);
@@ -3654,9 +3973,19 @@ export function takeoverRun(
   }
 
   if (options.action === 'approve') {
+    if (run.status !== 'review_failed') {
+      throw new ValidationError(
+        `人工强制放行（force_approve）仅允许用于 review_failed 状态的任务（当前：${run.status}）`,
+        400,
+        'force_approve_invalid_state'
+      );
+    }
     const note = options.note?.trim() || '人工确认强制放行（未通过自动审计）';
     run.forceApproved = true;
     run.forceApproveNote = note;
+    run.forceApprovedBy = 'local-user';
+    run.forceApprovedAt = new Date().toISOString();
+    run.waitingSource = undefined;
     appendMessage(hub, run, {
       runId: run.id,
       stepId: 'takeover',
@@ -3665,10 +3994,16 @@ export function takeoverRun(
       toAgentId: 'hub',
       role: 'user',
       content: `[人工强制放行] ${note}`,
+      metadata: {
+        kind: 'force_approve',
+        decidedBy: 'local-user',
+        decidedAt: run.forceApprovedAt,
+      },
     });
     run.status = 'completed';
     run.error = undefined;
     run.delivery = buildDeliverySummary(hub, run);
+    run.stateRevision = (run.stateRevision ?? 0) + 1;
     run.updatedAt = new Date().toISOString();
     hub.store.saveRun(run);
     hub.emit('run:updated', structuredClone(run));
@@ -3933,6 +4268,14 @@ export function retryRun(
     const newRunOrigin: RunRecord['runOrigin'] = isContinueStage ? 'continue_stage' : options.mode;
     const newExecutionScopeId = isContinueStage ? (orig.executionScopeId || orig.id) : newRunId;
     const newInput = options.editedInput?.trim() || orig.input;
+    const hasHumanGateStep = resolvedSteps.some((s) => s.stepType === 'human_gate');
+    const createdRetryBaseline =
+      !isContinueStage && hasHumanGateStep && workspaceDir
+        ? saveGateBaseline(hub.store.dataDir, newRunId, workspaceDir)
+        : undefined;
+    if (createdRetryBaseline && !createdRetryBaseline.ok) {
+      throw new ValidationError(createdRetryBaseline.reason, 400, createdRetryBaseline.code);
+    }
     const newRun: RunRecord = {
       id: newRunId,
       projectId: orig.projectId,
@@ -3946,6 +4289,18 @@ export function retryRun(
       sourceRunId: orig.id,
       executionScopeId: newExecutionScopeId,
       runOrigin: newRunOrigin,
+      baselineSnapshotId: isContinueStage
+        ? orig.baselineSnapshotId
+        : createdRetryBaseline?.ok
+          ? createdRetryBaseline.manifest.baselineId
+          : undefined,
+      baselineDigest: isContinueStage
+        ? orig.baselineDigest
+        : createdRetryBaseline?.ok
+          ? createdRetryBaseline.manifest.fileDigest
+          : undefined,
+      humanGateHistory: isContinueStage && orig.humanGateHistory ? structuredClone(orig.humanGateHistory) : undefined,
+      stateRevision: 0,
       checkpoints: [],
       finalFixByAuditor: orig.finalFixByAuditor ?? snap.policy.finalFixByAuditor,
       finalFixRound: 0,
@@ -5139,4 +5494,865 @@ export function formatRunAsMarkdown(hub: Hub, run: RunRecord): string {
   }
   const knownKeys = hub.store.listAgents().map((a) => a.config.apiKey);
   return redactSecrets(lines.join('\n'), knownKeys);
+}
+
+// ===========================================================================
+// P2.1-B2: human_gate state machine, single-flight verification & recovery
+// ===========================================================================
+
+export interface HumanGateDecisionResult {
+  httpStatus: number;
+  idempotent?: boolean;
+  code?: string;
+  gateStatus?: string;
+  run: RunRecord;
+  message?: string;
+}
+
+function getRunFrozenPipeline(run: RunRecord): PipelineConfig | undefined {
+  return run.pipelineSnapshot ? getSnapshotAsPipeline(run.pipelineSnapshot) : undefined;
+}
+
+/**
+ * Triggers single-flight execution for a persisted `decision_recorded` gate.
+ * Keeps `verified_dispatching` strictly IN-MEMORY on hub.activeGateWorkers.
+ * Disk remains `decision_recorded` until the single atomic commit writes `committed` + cursor/round/outputs.
+ */
+export async function processRecordedGateDecision(
+  hub: Hub,
+  runId: string,
+  gateId: string
+): Promise<RunRecord | undefined> {
+  const initialRun = hub.store.getRun(runId);
+  if (!initialRun) return undefined;
+  const gate = initialRun.humanGate;
+  if (!gate || gate.gateId !== gateId || gate.status !== 'decision_recorded' || !gate.decision) {
+    return initialRun;
+  }
+  if (initialRun.status === 'aborted' || initialRun.status === 'paused' || hub.isRunPaused(runId)) {
+    return initialRun;
+  }
+
+  const worker = hub.beginGateWorker(runId, gateId);
+  if (!worker) {
+    // Another worker is already processing this run's gate — single-flight dedupe
+    return initialRun;
+  }
+  const ownerToken = worker.ownerToken;
+  const pipeline = getRunFrozenPipeline(initialRun);
+  if (!pipeline) {
+    hub.endGateWorker(runId, ownerToken);
+    throw new ValidationError('任务缺少冻结工作流快照，无法安全推进门禁', 400, 'snapshot_missing');
+  }
+
+  const runWork = async (): Promise<RunRecord | undefined> => {
+    try {
+      // Phase 1 (in-memory): acquiring_lock
+      hub.setGateWorkerPhase(runId, ownerToken, 'acquiring_lock');
+      try {
+        await hub.acquireWorkspaceSlot(runId, initialRun.workspaceDir, worker.abortController.signal, ownerToken);
+      } catch (lockErr) {
+        if (!hub.isGateWorkerCurrent(runId, ownerToken)) {
+          return hub.store.getRun(runId);
+        }
+        const errCode = (lockErr as { code?: string })?.code;
+        if (errCode === 'workspace_busy') {
+          // Do NOT invalidate the recorded decision on temporary lock contention
+          return hub.store.getRun(runId);
+        }
+        return hub.store.getRun(runId);
+      }
+
+      // Priority check right after acquiring lock: abort > pause > revoke > decide
+      if (!hub.isGateWorkerCurrent(runId, ownerToken)) {
+        return hub.store.getRun(runId);
+      }
+      const latest = hub.store.getRun(runId);
+      if (
+        !latest ||
+        latest.status === 'aborted' ||
+        latest.status === 'paused' ||
+        hub.isRunPaused(runId) ||
+        latest.humanGate?.gateId !== gateId ||
+        latest.humanGate?.status !== 'decision_recorded' ||
+        !latest.humanGate.decision
+      ) {
+        return latest;
+      }
+
+      const activeGate = latest.humanGate;
+      const decision = activeGate.decision!;
+      const stepIndexById = new Map<string, number>();
+      pipeline.steps.forEach((s, idx) => stepIndexById.set(s.id, idx));
+      const gateStepIdx = stepIndexById.get(activeGate.stepId);
+      if (gateStepIdx === undefined) {
+        throw new ValidationError(`门禁节点「${activeGate.stepId}」不存在于冻结步骤中`, 400, 'gate_step_missing');
+      }
+      const gateStep = pipeline.steps[gateStepIdx];
+
+      if (decision.action === 'reject') {
+        // Branch strictly by recorded action; deduct round budget AT MOST ONCE inside this single atomic commit
+        const targetId = activeGate.rejectTargetStepId || gateStep.loopTargetStepId?.trim();
+        const targetIdx = targetId ? stepIndexById.get(targetId) : undefined;
+        if (!targetId || targetIdx === undefined) {
+          throw new ValidationError('人工审批节点未配置有效的退回目标步骤', 400, 'gate_reject_not_supported');
+        }
+        const expectedRev = latest.stateRevision ?? 0;
+        assertRunWritable(hub, runId, { expectedStateRevision: expectedRev, expectedGateId: gateId });
+        if (!hub.isGateWorkerCurrent(runId, ownerToken)) {
+          return hub.store.getRun(runId);
+        }
+        hub.setGateWorkerPhase(runId, ownerToken, 'verified_dispatching');
+
+        const rejectText = formatHumanRejectContent(decision.decidedBy, decision.note);
+        const now = new Date().toISOString();
+        const canRework = !decision.roundConsumed && latest.round < latest.maxRounds;
+
+        const nextMsg: MessageRecord = {
+          id: `msg_${crypto.randomBytes(6).toString('hex')}`,
+          runId: latest.id,
+          stepId: gateStep.id,
+          round: latest.round,
+          fromAgentId: 'human',
+          toAgentId: 'hub',
+          role: 'user',
+          content: rejectText,
+          timestamp: now,
+          metadata: {
+            kind: 'human_gate_reject',
+            gateId,
+            decidedBy: decision.decidedBy,
+            decidedAt: decision.decidedAt,
+          },
+        };
+
+        decision.roundConsumed = true;
+        activeGate.status = 'committed';
+        archiveHumanGateHistory(latest, activeGate);
+        latest.messages.push(nextMsg);
+        latest.waitingSource = undefined;
+
+        const cont = ensureContinuationState(latest);
+        // Preserve AI lastAudit verbatim; human rejection is NEVER disguised as [VERDICT: REJECT]
+        cont.stepOutputs[gateStep.id] = {
+          stepId: gateStep.id,
+          round: latest.round,
+          role: 'assistant',
+          content: decision.note,
+          sourceRunId: latest.id,
+          recordedAt: now,
+        };
+        cont.prevOutput = {
+          stepId: gateStep.id,
+          round: latest.round,
+          content: rejectText,
+          sourceRunId: latest.id,
+          recordedAt: now,
+        };
+        cont.approvedGateBasisRef = undefined;
+
+        if (canRework) {
+          latest.round = latest.round + 1;
+          latest.currentStepId = targetId;
+          latest.status = 'running';
+          latest.error = undefined;
+          latest.errorInfo = undefined;
+          cont.currentRound = latest.round;
+          cont.currentStepId = targetId;
+          cont.entryTransition = 'loop_back';
+          cont.actualPrevStepId = gateStep.id;
+          cont.stepRetryCount = 0;
+          cont.stepPhase = 'preparing';
+          latest.stateRevision = expectedRev + 1;
+          latest.updatedAt = now;
+          hub.store.saveRun(latest);
+          hub.emit('message:created', { runId: latest.id, message: nextMsg });
+          hub.emit('run:updated', structuredClone(latest));
+
+          const abortController = new AbortController();
+          const timeoutSec = latest.pipelineSnapshot?.policy.timeoutSec;
+          const completion = executePipeline(
+            hub,
+            latest,
+            pipeline,
+            {
+              pipelineId: pipeline.id,
+              input: latest.input,
+              initiatorAgentId: latest.initiatorAgentId,
+              projectId: latest.projectId,
+              workspaceDir: latest.workspaceDir,
+              testCommand: latest.testCommand,
+              includeGitDiff: true,
+              timeoutSec,
+            },
+            abortController,
+            hub.store.getSettings().defaultTimeoutSec,
+            targetIdx,
+            ownerToken
+          );
+          hub.registerRunControl(latest.id, {
+            abortController,
+            paused: false,
+            resumeWaiters: [],
+            completionPromise: completion,
+          });
+          // Ownership of lock transfers to executePipeline's finally block
+          hub.endGateWorker(runId, ownerToken);
+          return await completion;
+        } else {
+          // Pure human_gate reject exhausted total budget -> stop at review_failed, NEVER auto-trigger auditor-fix!
+          latest.status = 'review_failed';
+          latest.error = `人工退回已达总轮次上限（${latest.round}/${latest.maxRounds}），已停止自动循环，未自动触发审计官写入接管。`;
+          latest.delivery = buildDeliverySummary(hub, latest);
+          latest.stateRevision = expectedRev + 1;
+          latest.updatedAt = now;
+          hub.store.saveRun(latest);
+          hub.emit('message:created', { runId: latest.id, message: nextMsg });
+          hub.emit('run:updated', structuredClone(latest));
+          hub.emit('run:attention', {
+            runId: latest.id,
+            title: latest.title || latest.pipelineName,
+            status: 'review_failed',
+            error: latest.error,
+          });
+          hub.releaseWorkspaceSlot(runId, ownerToken);
+          return structuredClone(latest);
+        }
+      }
+
+      // Phase 2 (in-memory): verifying approve artifact basis (fail-closed)
+      hub.setGateWorkerPhase(runId, ownerToken, 'verifying');
+      const verifyRes = verifyGateArtifactBasis({
+        dataDir: hub.store.dataDir,
+        workspaceDir: latest.workspaceDir,
+        expectedFileDigest: activeGate.artifactBasis.fileDigest,
+        baselineSnapshotId: activeGate.artifactBasis.baselineSnapshotId,
+        baselineDigest: activeGate.artifactBasis.baselineDigest,
+      });
+
+      // Re-check abort / pause / revoke / newer gate after verification
+      if (!hub.isGateWorkerCurrent(runId, ownerToken)) {
+        return hub.store.getRun(runId);
+      }
+      const postCheck = hub.store.getRun(runId);
+      if (
+        !postCheck ||
+        postCheck.status === 'aborted' ||
+        postCheck.status === 'paused' ||
+        hub.isRunPaused(runId) ||
+        postCheck.humanGate?.gateId !== gateId ||
+        postCheck.humanGate?.status !== 'decision_recorded'
+      ) {
+        return postCheck;
+      }
+
+      const expectedRev = postCheck.stateRevision ?? 0;
+      const now = new Date().toISOString();
+
+      if (!verifyRes.ok) {
+        // Fail closed: mark gate invalidated, persist atomically, release lock, block downstream!
+        const invMsg: MessageRecord = {
+          id: `msg_${crypto.randomBytes(6).toString('hex')}`,
+          runId: postCheck.id,
+          stepId: gateStep.id,
+          round: postCheck.round,
+          fromAgentId: 'hub',
+          toAgentId: 'human',
+          role: 'system',
+          content: `[门禁批准已作废] ${verifyRes.reason}`,
+          timestamp: now,
+          metadata: {
+            kind: 'human_gate_invalidated',
+            gateId,
+            code: verifyRes.code,
+            changedFiles: verifyRes.changedFiles,
+          },
+        };
+        postCheck.humanGate!.status = 'invalidated';
+        postCheck.humanGate!.invalidatedCode = verifyRes.code;
+        postCheck.humanGate!.invalidatedReason = verifyRes.reason;
+        archiveHumanGateHistory(postCheck, postCheck.humanGate!);
+        postCheck.messages.push(invMsg);
+        postCheck.waitingSource = 'human_gate';
+        postCheck.status = 'review_failed';
+        postCheck.error = verifyRes.reason;
+        postCheck.delivery = buildDeliverySummary(hub, postCheck);
+        postCheck.stateRevision = expectedRev + 1;
+        postCheck.updatedAt = now;
+        hub.store.saveRun(postCheck);
+        hub.emit('message:created', { runId: postCheck.id, message: invMsg });
+        hub.emit('run:updated', structuredClone(postCheck));
+        hub.emit('run:attention', {
+          runId: postCheck.id,
+          title: postCheck.title || postCheck.pipelineName,
+          status: 'review_failed',
+          error: verifyRes.reason,
+        });
+        hub.releaseWorkspaceSlot(runId, ownerToken);
+        return structuredClone(postCheck);
+      }
+
+      // Phase 3 (STRICTLY IN-MEMORY): verified_dispatching
+      hub.setGateWorkerPhase(runId, ownerToken, 'verified_dispatching');
+      assertRunWritable(hub, runId, { expectedStateRevision: expectedRev, expectedGateId: gateId });
+      if (!hub.isGateWorkerCurrent(runId, ownerToken)) {
+        return hub.store.getRun(runId);
+      }
+
+      const approveNote = decision.note;
+      const prevUpstream = postCheck.continuationState?.prevOutput?.content ?? '';
+      const nextPrevOutput = approveNote
+        ? `${prevUpstream}${prevUpstream ? '\n\n' : ''}${formatHumanAnnotationPrefix(decision.decidedBy, approveNote)}`
+        : prevUpstream;
+
+      const approveMsg: MessageRecord = {
+        id: `msg_${crypto.randomBytes(6).toString('hex')}`,
+        runId: postCheck.id,
+        stepId: gateStep.id,
+        round: postCheck.round,
+        fromAgentId: 'human',
+        toAgentId: 'hub',
+        role: 'user',
+        content: approveNote
+          ? `[人工审批通过] ${formatHumanAnnotationPrefix(decision.decidedBy, approveNote)}`
+          : `[人工审批通过（${decision.decidedBy}）]`,
+        timestamp: now,
+        metadata: {
+          kind: 'human_gate_approve',
+          gateId,
+          decidedBy: decision.decidedBy,
+          decidedAt: decision.decidedAt,
+        },
+      };
+
+      const nextIdx = gateStepIdx + 1;
+      const hasNext = nextIdx < pipeline.steps.length;
+      const nextStep = hasNext ? pipeline.steps[nextIdx] : undefined;
+
+      postCheck.humanGate!.status = 'committed';
+      postCheck.humanGate!.nextStepId = nextStep?.id;
+      archiveHumanGateHistory(postCheck, postCheck.humanGate!);
+      postCheck.messages.push(approveMsg);
+      postCheck.waitingSource = undefined;
+      postCheck.error = undefined;
+      postCheck.errorInfo = undefined;
+
+      const cont = ensureContinuationState(postCheck);
+      cont.stepOutputs[gateStep.id] = {
+        stepId: gateStep.id,
+        round: postCheck.round,
+        role: 'assistant',
+        content: approveNote,
+        sourceRunId: postCheck.id,
+        recordedAt: now,
+      };
+      cont.prevOutput = {
+        stepId: gateStep.id,
+        round: postCheck.round,
+        content: nextPrevOutput,
+        sourceRunId: postCheck.id,
+        recordedAt: now,
+      };
+
+      if (hasNext && nextStep) {
+        // Persist Window #6 approval basis ref with verifiedBeforeDispatch = false
+        // so ANY crash/restart/continue_stage before first downstream external dispatch re-verifies!
+        cont.approvedGateBasisRef = {
+          gateId,
+          stepId: gateStep.id,
+          fileDigest: postCheck.humanGate!.artifactBasis.fileDigest,
+          baselineSnapshotId: postCheck.humanGate!.artifactBasis.baselineSnapshotId,
+          baselineDigest: postCheck.humanGate!.artifactBasis.baselineDigest,
+          verifiedBeforeDispatch: false,
+        };
+        cont.currentRound = postCheck.round;
+        cont.currentStepId = nextStep.id;
+        cont.entryTransition = 'linear';
+        cont.actualPrevStepId = gateStep.id;
+        cont.stepRetryCount = 0;
+        cont.stepPhase = 'preparing';
+        postCheck.currentStepId = nextStep.id;
+        postCheck.status = 'running';
+        postCheck.stateRevision = expectedRev + 1;
+        postCheck.updatedAt = now;
+
+        // Single atomic write: committed + cursor + round + note + outputs + approvedGateBasisRef!
+        hub.store.saveRun(postCheck);
+        hub.emit('message:created', { runId: postCheck.id, message: approveMsg });
+        hub.emit('run:updated', structuredClone(postCheck));
+
+        const abortController = new AbortController();
+        const timeoutSec = postCheck.pipelineSnapshot?.policy.timeoutSec;
+        const completion = executePipeline(
+          hub,
+          postCheck,
+          pipeline,
+          {
+            pipelineId: pipeline.id,
+            input: postCheck.input,
+            initiatorAgentId: postCheck.initiatorAgentId,
+            projectId: postCheck.projectId,
+            workspaceDir: postCheck.workspaceDir,
+            testCommand: postCheck.testCommand,
+            includeGitDiff: true,
+            timeoutSec,
+          },
+          abortController,
+          hub.store.getSettings().defaultTimeoutSec,
+          nextIdx,
+          ownerToken
+        );
+        hub.registerRunControl(postCheck.id, {
+          abortController,
+          paused: false,
+          resumeWaiters: [],
+          completionPromise: completion,
+        });
+        hub.endGateWorker(runId, ownerToken);
+        return await completion;
+      } else {
+        cont.approvedGateBasisRef = undefined;
+        cont.stepPhase = 'completed';
+        postCheck.status = 'completed';
+        if (nextPrevOutput) postCheck.finalOutput = nextPrevOutput;
+        postCheck.delivery = buildDeliverySummary(hub, postCheck);
+        postCheck.stateRevision = expectedRev + 1;
+        postCheck.updatedAt = now;
+        hub.store.saveRun(postCheck);
+        hub.emit('message:created', { runId: postCheck.id, message: approveMsg });
+        hub.emit('run:updated', structuredClone(postCheck));
+        hub.releaseWorkspaceSlot(runId, ownerToken);
+        return structuredClone(postCheck);
+      }
+    } catch (err) {
+      if (err instanceof StaleRunStateError) {
+        return hub.store.getRun(runId);
+      }
+      hub.appendRunLog(runId, {
+        stepId: gate.stepId,
+        round: initialRun.round,
+        agentId: 'hub',
+        stream: 'stderr',
+        text: `[门禁处理异常] ${err instanceof Error ? err.message : String(err)}`,
+      });
+      return hub.store.getRun(runId);
+    } finally {
+      if (hub.isGateWorkerCurrent(runId, ownerToken)) {
+        hub.releaseWorkspaceSlot(runId, ownerToken);
+      }
+      hub.endGateWorker(runId, ownerToken);
+    }
+  };
+
+  worker.promise = runWork().then(() => undefined);
+  await worker.promise;
+  return hub.store.getRun(runId);
+}
+
+/**
+ * Synchronous 11-level decision handler for POST /api/runs/:id/gates/:gateId/decide.
+ * Strict precedence matching docs/P2.1-B2-HUMAN-GATE-DESIGN.md §6.1.
+ */
+export function decideHumanGate(
+  hub: Hub,
+  runId: string,
+  gateId: string,
+  payload: { action?: unknown; note?: unknown; decidedBy?: unknown }
+): { result: HumanGateDecisionResult; backgroundWork?: Promise<RunRecord | undefined> } {
+  // 1. Unknown runId
+  const run = hub.store.getRun(runId);
+  if (!run) {
+    throw new ValidationError(`未找到任务 "${runId}"`, 404, 'run_not_found');
+  }
+
+  // 2. Payload validation
+  const action = typeof payload?.action === 'string' ? payload.action : '';
+  if (action !== 'approve' && action !== 'reject' && action !== 'abort') {
+    throw new ValidationError(
+      `非法审批动作「${String(payload?.action)}」（仅允许 approve / reject / abort）`,
+      400,
+      'invalid_decision_payload'
+    );
+  }
+  if (payload?.note !== undefined && typeof payload.note !== 'string') {
+    throw new ValidationError('批注字段 note 必须是字符串', 400, 'invalid_decision_payload');
+  }
+  const note = typeof payload?.note === 'string' ? payload.note : '';
+  const decidedBy =
+    typeof payload?.decidedBy === 'string' && payload.decidedBy.trim()
+      ? payload.decidedBy.trim().slice(0, 64)
+      : 'local-user';
+
+  // 3. Unknown gateId
+  const gate = findGateRecord(run, gateId);
+  if (!gate) {
+    throw new ValidationError(`未找到门禁记录 "${gateId}"`, 404, 'gate_not_found');
+  }
+
+  // 4. Superseded old gateId (regardless of payload!)
+  const latestGate = getLatestGateRecord(run);
+  if (latestGate && latestGate.gateId !== gateId) {
+    throw new ValidationError(
+      `门禁 "${gateId}" 已被新门禁 "${latestGate.gateId}" 取代，请刷新任务详情后再操作`,
+      409,
+      'stale_gate_id'
+    );
+  }
+
+  // 5. Invalidated gate — NEVER return idempotent 200!
+  if (gate.status === 'invalidated') {
+    throw new ValidationError(
+      gate.invalidatedReason || `门禁 "${gateId}" 批准依据已失效，严禁重新放行，请重新审计或重跑`,
+      409,
+      'gate_invalidated'
+    );
+  }
+
+  // 6. Revoked gate — NEVER replay to approve!
+  if (gate.status === 'revoked') {
+    throw new ValidationError(
+      `门禁 "${gateId}" 的待提交决定已被撤销，严禁重新放行`,
+      409,
+      'gate_revoked'
+    );
+  }
+
+  // 7. Terminal run status
+  if (isTerminalStatus(run.status)) {
+    const matchesCommitted =
+      (gate.status === 'committed' || gate.status === 'aborted') &&
+      gate.decision &&
+      gate.decision.action === action &&
+      gate.decision.note === note;
+    if (matchesCommitted) {
+      return {
+        result: {
+          httpStatus: 200,
+          idempotent: true,
+          gateStatus: gate.status,
+          run,
+        },
+      };
+    }
+    throw new ValidationError(
+      `任务已处于终态「${run.status}」，不允许执行「${action}」`,
+      409,
+      'run_terminal'
+    );
+  }
+
+  // 8. In-flight abort priority: abort on uncommitted pending/decision_recorded/paused ALWAYS succeeds (never decision_conflict!)
+  if (action === 'abort' && (gate.status === 'pending' || gate.status === 'decision_recorded')) {
+    hub.cancelGateWorker(runId);
+    const now = new Date().toISOString();
+    const abortDecision = { gateId, action: 'abort' as const, note, decidedBy, decidedAt: now };
+    const abortMsg: MessageRecord = {
+      id: `msg_${crypto.randomBytes(6).toString('hex')}`,
+      runId: run.id,
+      stepId: gate.stepId,
+      round: run.round,
+      fromAgentId: 'human',
+      toAgentId: 'hub',
+      role: 'user',
+      content: note ? `[人工中止任务] ${note}` : `[人工中止任务（${decidedBy}）]`,
+      timestamp: now,
+      metadata: { kind: 'human_gate_abort', gateId, decidedBy, decidedAt: now },
+    };
+    const updated = structuredClone(run);
+    updated.humanGate = {
+      ...structuredClone(gate),
+      status: 'aborted',
+      decision: abortDecision,
+    };
+    archiveHumanGateHistory(updated, updated.humanGate);
+    updated.messages.push(abortMsg);
+    updated.status = 'aborted';
+    updated.waitingSource = undefined;
+    updated.pausedFromStatus = undefined;
+    updated.pausedGateState = undefined;
+    updated.stateRevision = (run.stateRevision ?? 0) + 1;
+    updated.updatedAt = now;
+    try {
+      hub.store.saveRun(updated);
+    } catch (err) {
+      throw new ValidationError(
+        `持久化中止决定失败：${err instanceof Error ? err.message : String(err)}`,
+        500,
+        'persistence_failed'
+      );
+    }
+    hub.emit('message:created', { runId: updated.id, message: abortMsg });
+    hub.emit('run:updated', structuredClone(updated));
+    return {
+      result: { httpStatus: 200, gateStatus: 'aborted', run: updated },
+    };
+  }
+
+  // 9. Paused run blocks approve/reject
+  if (run.status === 'paused' || hub.isRunPaused(runId)) {
+    throw new ValidationError(
+      '任务当前已暂停，请先恢复任务后再提交审批或退回决定',
+      409,
+      'run_paused'
+    );
+  }
+
+  // 10. Already recorded or committed gate
+  if (gate.status === 'decision_recorded' || gate.status === 'committed') {
+    if (gate.status === 'committed' && action === 'abort') {
+      throw new ValidationError(
+        '该门禁决定已提交推进下游，停止运行中的下游步骤请使用任务中止接口 POST /api/runs/:id/abort',
+        409,
+        'gate_already_committed'
+      );
+    }
+    if (gate.decision && gate.decision.action === action && gate.decision.note === note) {
+      const backgroundWork =
+        gate.status === 'decision_recorded' && !hub.getGateWorker(runId)
+          ? processRecordedGateDecision(hub, runId, gateId)
+          : undefined;
+      return {
+        result: {
+          httpStatus: 200,
+          idempotent: true,
+          gateStatus: gate.status,
+          run,
+        },
+        backgroundWork,
+      };
+    }
+    throw new ValidationError(
+      `门禁 "${gateId}" 已记录不同决定（${gate.decision?.action || 'unknown'}），拒绝覆盖冲突请求`,
+      409,
+      'decision_conflict'
+    );
+  }
+
+  // 11. Active pending gate
+  if (run.status !== 'waiting_input' || run.waitingSource !== 'human_gate' || gate.status !== 'pending') {
+    throw new ValidationError(
+      `任务当前不在人工审批等待态（status=${run.status}, waitingSource=${run.waitingSource || 'none'}）`,
+      409,
+      'gate_not_pending'
+    );
+  }
+
+  const pipeline = getRunFrozenPipeline(run);
+  const gateStep = pipeline?.steps.find((s) => s.id === gate.stepId);
+  if (!pipeline || !gateStep) {
+    throw new ValidationError('门禁对应冻结步骤不存在', 400, 'gate_step_missing');
+  }
+
+  let nextStepId: string | undefined;
+  if (action === 'reject') {
+    const rejectTarget = gate.rejectTargetStepId || gateStep.loopTargetStepId?.trim();
+    if (!rejectTarget) {
+      // Must NOT touch pending gate or stateRevision!
+      throw new ValidationError(
+        `人工审批节点「${gateStep.name}」未配置退回连线，不支持 reject 操作`,
+        400,
+        'gate_reject_not_supported'
+      );
+    }
+    nextStepId = rejectTarget;
+  } else {
+    const gIdx = pipeline.steps.findIndex((s) => s.id === gate.stepId);
+    nextStepId = gIdx >= 0 && gIdx + 1 < pipeline.steps.length ? pipeline.steps[gIdx + 1].id : undefined;
+  }
+
+  // Atomically persist decision_recorded placeholder BEFORE acquiring workspace lock
+  const now = new Date().toISOString();
+  const updated = structuredClone(run);
+  updated.humanGate = {
+    ...structuredClone(gate),
+    status: 'decision_recorded',
+    nextStepId,
+    decision: {
+      gateId,
+      action: action as HumanGateAction,
+      note,
+      decidedBy,
+      decidedAt: now,
+      roundConsumed: false,
+    },
+  };
+  archiveHumanGateHistory(updated, updated.humanGate);
+  updated.waitingSource = 'human_gate';
+  updated.stateRevision = (run.stateRevision ?? 0) + 1;
+  updated.updatedAt = now;
+  try {
+    hub.store.saveRun(updated);
+  } catch (err) {
+    throw new ValidationError(
+      `持久化人工审批决定失败：${err instanceof Error ? err.message : String(err)}`,
+      500,
+      'persistence_failed'
+    );
+  }
+  hub.emit('run:updated', structuredClone(updated));
+
+  const backgroundWork = processRecordedGateDecision(hub, runId, gateId);
+  return {
+    result: {
+      httpStatus: 202,
+      gateStatus: 'decision_recorded',
+      run: updated,
+    },
+    backgroundWork,
+  };
+}
+
+export function revokeHumanGate(
+  hub: Hub,
+  runId: string,
+  gateId: string,
+  payload?: { revokedBy?: unknown }
+): RunRecord {
+  const run = hub.store.getRun(runId);
+  if (!run) {
+    throw new ValidationError(`未找到任务 "${runId}"`, 404, 'run_not_found');
+  }
+  const gate = findGateRecord(run, gateId);
+  if (!gate) {
+    throw new ValidationError(`未找到门禁记录 "${gateId}"`, 404, 'gate_not_found');
+  }
+  const latestGate = getLatestGateRecord(run);
+  if (latestGate && latestGate.gateId !== gateId) {
+    throw new ValidationError(`门禁 "${gateId}" 已被新门禁取代`, 409, 'stale_gate_id');
+  }
+  if (gate.status !== 'decision_recorded') {
+    throw new ValidationError(
+      `仅允许撤销尚未提交的 decision_recorded 决定（当前：${gate.status}）`,
+      409,
+      'gate_not_revocable'
+    );
+  }
+  const revokedBy =
+    typeof payload?.revokedBy === 'string' && payload.revokedBy.trim()
+      ? payload.revokedBy.trim().slice(0, 64)
+      : 'local-user';
+  hub.cancelGateWorker(runId);
+  const now = new Date().toISOString();
+  const updated = structuredClone(run);
+  updated.humanGate = {
+    ...structuredClone(gate),
+    status: 'revoked',
+    revokedBy,
+    revokedAt: now,
+  };
+  archiveHumanGateHistory(updated, updated.humanGate);
+  const revMsg: MessageRecord = {
+    id: `msg_${crypto.randomBytes(6).toString('hex')}`,
+    runId: updated.id,
+    stepId: gate.stepId,
+    round: updated.round,
+    fromAgentId: 'human',
+    toAgentId: 'hub',
+    role: 'user',
+    content: `[已撤销待提交门禁决定（${revokedBy}）]`,
+    timestamp: now,
+    metadata: { kind: 'human_gate_revoked', gateId, revokedBy, revokedAt: now },
+  };
+  updated.messages.push(revMsg);
+  updated.status = 'review_failed';
+  updated.error = `门禁 "${gateId}" 的待提交决定已由 ${revokedBy} 撤销，旧决定永不可重放通过`;
+  updated.stateRevision = (run.stateRevision ?? 0) + 1;
+  updated.updatedAt = now;
+  hub.store.saveRun(updated);
+  hub.emit('message:created', { runId: updated.id, message: revMsg });
+  hub.emit('run:updated', structuredClone(updated));
+  return updated;
+}
+
+/**
+ * Startup crash-recovery pass executed when Hub boots:
+ * - Window #1 (`pending`): keep waiting_input, lock released, preserve original baselineSnapshotId.
+ * - Windows #2–5 (`decision_recorded`): re-acquire lock & re-verify original basis via single-flight worker.
+ * - Window #6 (`committed + preparing`): leave ready for recovery/continue_stage (guard stays armed!).
+ * - Window #7 (`dispatched` + `running` nodeExecution): honest unknown outcome -> mark `failed`, NEVER auto-resend!
+ */
+export function recoverHumanGateRunsOnStartup(hub: Hub): void {
+  const runs = hub.store.listRuns(500, { includeDeleted: false });
+  const now = new Date().toISOString();
+  for (const r of runs) {
+    // Window #7: External call was dispatched before process crashed -> outcome unknown, NEVER auto-resend!
+    const hasDispatchedInFlight =
+      r.status === 'running' &&
+      r.continuationState?.stepPhase === 'dispatched' &&
+      (r.nodeExecutions || []).some((e) => e.status === 'running');
+    if (hasDispatchedInFlight) {
+      const updated = structuredClone(r);
+      for (const exec of updated.nodeExecutions || []) {
+        if (exec.status === 'running') {
+          exec.status = 'failed';
+          exec.finishedAt = now;
+          exec.error =
+            'interrupted_unknown_outcome: 进程重启前外部调用已发出且结果未知，已禁止自动重发，请人工核对工作区后再决定继续或重跑';
+        }
+      }
+      updated.status = 'failed';
+      updated.error =
+        'interrupted_unknown_outcome: 进程重启前外部调用已发出且结果未知，已禁止自动重发，请人工核对工作区后再决定继续或重跑';
+      updated.delivery = buildDeliverySummary(hub, updated);
+      updated.stateRevision = (r.stateRevision ?? 0) + 1;
+      updated.updatedAt = now;
+      try {
+        hub.store.saveRun(updated);
+      } catch {
+        // Leave disk untouched if save fails
+      }
+      continue;
+    }
+
+    // Window #6: Committed approve gate interrupted before first downstream external dispatch -> resume through guard!
+    if (
+      r.status === 'running' &&
+      r.continuationState?.stepPhase === 'preparing' &&
+      r.continuationState?.approvedGateBasisRef &&
+      !r.continuationState.approvedGateBasisRef.verifiedBeforeDispatch
+    ) {
+      const pipeline = getRunFrozenPipeline(r);
+      const stepIdx = pipeline ? pipeline.steps.findIndex((s) => s.id === r.currentStepId) : -1;
+      if (pipeline && stepIdx >= 0) {
+        const abortController = new AbortController();
+        const runCopy = structuredClone(r);
+        const completion = executePipeline(
+          hub,
+          runCopy,
+          pipeline,
+          {
+            pipelineId: pipeline.id,
+            input: runCopy.input,
+            initiatorAgentId: runCopy.initiatorAgentId,
+            projectId: runCopy.projectId,
+            workspaceDir: runCopy.workspaceDir,
+            testCommand: runCopy.testCommand,
+            includeGitDiff: true,
+            timeoutSec: runCopy.pipelineSnapshot?.policy.timeoutSec,
+          },
+          abortController,
+          hub.store.getSettings().defaultTimeoutSec,
+          stepIdx
+        );
+        hub.registerRunControl(runCopy.id, {
+          abortController,
+          paused: false,
+          resumeWaiters: [],
+          completionPromise: completion,
+        });
+        void completion.catch(() => {});
+      }
+      continue;
+    }
+
+    // Windows #2–5: Recorded uncommitted decision (not paused, not aborted) -> trigger single-flight re-lock + re-verify
+    if (
+      r.humanGate?.status === 'decision_recorded' &&
+      r.status !== 'paused' &&
+      r.status !== 'aborted' &&
+      !isTerminalStatus(r.status)
+    ) {
+      void processRecordedGateDecision(hub, r.id, r.humanGate.gateId).catch(() => {});
+    }
+  }
 }

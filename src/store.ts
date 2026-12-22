@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { classifyRunError, generateConciseTitle, inferCollabMode } from './diagnostics';
+import { deleteGateBaselineIfUnreferenced, writeFileAtomicFsync } from './gate-artifact';
 import { computePipelineCapabilities, normalizePipelineConfig, sanitizeRoleMap } from './pipeline-engine';
 import { getBuiltinStepRoleInfo } from './role-resolution';
 import type {
@@ -414,11 +415,7 @@ export function createDefaultSettings(agents: AgentConfig[] = []): AppSettings {
 }
 
 function atomicWriteJson(filePath: string, data: unknown): void {
-  const dir = path.dirname(filePath);
-  fs.mkdirSync(dir, { recursive: true });
-  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-  fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2), 'utf8');
-  fs.renameSync(tmpPath, filePath);
+  writeFileAtomicFsync(filePath, JSON.stringify(data, null, 2));
 }
 
 export class Store {
@@ -620,7 +617,15 @@ export class Store {
       try {
         const raw = fs.readFileSync(path.join(this.runsDir, file), 'utf8');
         const run = JSON.parse(raw) as RunRecord;
-        if (run && run.id) {
+        if (
+          run &&
+          typeof run.id === 'string' &&
+          run.id.trim() &&
+          typeof run.pipelineId === 'string' &&
+          run.pipelineId.trim() &&
+          typeof run.status === 'string' &&
+          run.status.trim()
+        ) {
           run.logs = Array.isArray(run.logs) ? run.logs : [];
           run.roundSnapshots = Array.isArray(run.roundSnapshots) ? run.roundSnapshots : [];
           run.sessions = run.sessions && typeof run.sessions === 'object' ? run.sessions : {};
@@ -871,8 +876,10 @@ export class Store {
       copy.collabMode = inferCollabMode(copy.pipelineId);
     }
     copy.errorInfo = classifyRunError(copy, this.config.agents);
-    this.runsCache.set(copy.id, copy);
+    // P2.1-B2: Write & fsync disk FIRST; only update runsCache after atomic rename succeeds.
+    // On disk failure, cache and disk stay identical and callers must NOT emit downstream events.
     atomicWriteJson(path.join(this.runsDir, `${copy.id}.json`), copy);
+    this.runsCache.set(copy.id, copy);
   }
 
   updateRunMeta(
@@ -935,6 +942,7 @@ export class Store {
     if (found.status === 'running' || found.status === 'paused' || found.status === 'waiting_input') {
       throw new Error('运行中或暂停中的任务不能永久删除，请先中止任务');
     }
+    const baselineId = found.baselineSnapshotId;
     this.runsCache.delete(id);
     const jsonPath = path.join(this.runsDir, `${id}.json`);
     if (fs.existsSync(jsonPath)) {
@@ -943,6 +951,15 @@ export class Store {
     const cpDir = path.join(this.dataDir, 'checkpoints', id);
     if (fs.existsSync(cpDir)) {
       fs.rmSync(cpDir, { recursive: true, force: true });
+    }
+    try {
+      deleteGateBaselineIfUnreferenced(
+        this.dataDir,
+        baselineId,
+        Array.from(this.runsCache.values())
+      );
+    } catch {
+      // Best-effort cleanup of unreferenced baseline
     }
     return true;
   }

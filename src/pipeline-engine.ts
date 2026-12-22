@@ -101,8 +101,14 @@ export function computePipelineCapabilities(pipeline: Partial<PipelineConfig>): 
   const auditLoopStep = steps.find(
     (s) => s.stepType === 'audit' && typeof s.loopTargetStepId === 'string' && s.loopTargetStepId.trim().length > 0
   );
+  const anyLoopStep = steps.find(
+    (s) =>
+      (s.stepType === 'audit' || s.stepType === 'human_gate') &&
+      typeof s.loopTargetStepId === 'string' &&
+      s.loopTargetStepId.trim().length > 0
+  );
 
-  const supportsReworkLoop = !readOnly && Boolean(auditLoopStep);
+  const supportsReworkLoop = !readOnly && Boolean(anyLoopStep);
   const supportsAutoFinalFix =
     !readOnly &&
     Boolean(auditLoopStep) &&
@@ -111,7 +117,7 @@ export function computePipelineCapabilities(pipeline: Partial<PipelineConfig>): 
         pipeline.defaultAutoFinalFix === true &&
         pipeline.requiresDeliverableFiles !== false));
 
-  const supportsRoundControl = !readOnly && Boolean(auditLoopStep);
+  const supportsRoundControl = !readOnly && Boolean(anyLoopStep);
 
   const requiresDeliverableFiles =
     readOnly || purpose === 'roundtable' || purpose === 'single_ai'
@@ -254,35 +260,46 @@ export function normalizePipelineConfig(
     updatedAt: raw.updatedAt || now,
   };
 
-  // Synchronize defaultMaxRounds and audit loop step maxRounds ONLY when one side was omitted or updated unambiguously.
+  // Synchronize defaultMaxRounds and loop steps (audit + human_gate) maxRounds ONLY when unambiguous.
   // Never silently overwrite an explicit contradiction sent in the same request.
-  const loopStep = normalized.steps.find(
-    (s) => s.stepType === 'audit' && typeof s.loopTargetStepId === 'string' && s.loopTargetStepId.trim()
+  const loopStepsForSync = normalized.steps.filter(
+    (s) =>
+      (s.stepType === 'audit' || s.stepType === 'human_gate') &&
+      typeof s.loopTargetStepId === 'string' &&
+      s.loopTargetStepId.trim()
   );
-  if (loopStep) {
+  if (loopStepsForSync.length > 0) {
     const rawDefault = raw.defaultMaxRounds;
-    const rawStepMax = raw.steps?.find((s) => s.id === loopStep.id)?.maxRounds;
-    const prevDefault = existing?.defaultMaxRounds;
-    const prevStepMax = existing?.steps?.find((s) => s.id === loopStep.id)?.maxRounds;
+    const rawStepMaxValues = loopStepsForSync
+      .map((ls) => raw.steps?.find((s) => s.id === ls.id)?.maxRounds)
+      .filter((v): v is number => typeof v === 'number');
+    const allRawStepsAgree =
+      rawStepMaxValues.length === 0 || rawStepMaxValues.every((v) => v === rawStepMaxValues[0]);
     const explicitConflict =
-      typeof rawDefault === 'number' &&
-      typeof rawStepMax === 'number' &&
-      rawDefault !== rawStepMax;
+      !allRawStepsAgree ||
+      (typeof rawDefault === 'number' &&
+        rawStepMaxValues.some((v) => v !== rawDefault));
     if (!explicitConflict) {
+      const prevDefault = existing?.defaultMaxRounds;
       if (
         typeof rawDefault === 'number' &&
         rawDefault !== prevDefault &&
-        rawStepMax === undefined
+        rawStepMaxValues.length === 0
       ) {
-        loopStep.maxRounds = Math.trunc(rawDefault);
-      } else if (
-        typeof rawStepMax === 'number' &&
-        rawStepMax !== prevStepMax &&
-        rawDefault === undefined
-      ) {
-        normalized.defaultMaxRounds = Math.trunc(rawStepMax);
-      } else if (loopStep.maxRounds === undefined && normalized.defaultMaxRounds !== undefined) {
-        loopStep.maxRounds = normalized.defaultMaxRounds;
+        for (const ls of loopStepsForSync) ls.maxRounds = Math.trunc(rawDefault);
+      } else if (rawStepMaxValues.length > 0 && rawDefault === undefined) {
+        const agreed = Math.trunc(rawStepMaxValues[0]);
+        const prevAnyDifferent = loopStepsForSync.some(
+          (ls) => existing?.steps?.find((s) => s.id === ls.id)?.maxRounds !== agreed
+        );
+        if (prevAnyDifferent) {
+          normalized.defaultMaxRounds = agreed;
+          for (const ls of loopStepsForSync) ls.maxRounds = agreed;
+        }
+      } else if (normalized.defaultMaxRounds !== undefined) {
+        for (const ls of loopStepsForSync) {
+          if (ls.maxRounds === undefined) ls.maxRounds = normalized.defaultMaxRounds;
+        }
       }
     }
   }
@@ -623,51 +640,65 @@ export function validatePipelineDefinition(
     }
 
     const rawType = String(step.stepType || '');
-    if (rawType === 'human_gate') {
+    const isHumanGate = rawType === 'human_gate';
+    if (rawType !== 'work' && rawType !== 'audit' && rawType !== 'notify' && !isHumanGate) {
       errors.push(
-        `步骤「${sname}」为人工确认节点（human_gate），将在 P2.1-B2 开放运行；当前 P2.1-B1 已拒绝保存或运行该节点，禁止静默跳过确认。`
-      );
-    } else if (rawType !== 'work' && rawType !== 'audit' && rawType !== 'notify') {
-      errors.push(
-        `步骤「${sname}」使用了 P2.1-B1 尚未支持的节点类型「${rawType}」（条件分支 / 并行节点将在后续里程碑开放）。`
+        `步骤「${sname}」使用了尚未支持的节点类型「${rawType}」（条件分支 / 并行节点将在后续里程碑开放）。`
       );
     }
-    if (rawType !== 'audit' && step.loopTargetStepId?.trim()) {
-      errors.push(`非审计步骤「${sname}」不允许配置退回目标「${step.loopTargetStepId.trim()}」`);
+    if (rawType !== 'audit' && !isHumanGate && step.loopTargetStepId?.trim()) {
+      errors.push(`步骤「${sname}」（${rawType}）不允许配置退回目标「${step.loopTargetStepId.trim()}」`);
     }
 
-    if (step.bindingMode === 'role') {
-      // Role-inheriting node: agentId is only a legacy residue, resolved at run time via the 4-layer chain
-      const slot = (step.roleSlot || step.id || '').trim();
-      if (!slot) {
-        errors.push(`步骤「${sname}」声明继承角色默认，但未指定角色槽位`);
-      } else {
-        const tplAgent = pipeline.defaultRoles?.[slot]?.trim();
-        if (tplAgent && !options?.allowMissingAgents && !agentMap.has(tplAgent)) {
-          errors.push(`工作流模板默认角色「${slot}」指定的 AI 成员「${tplAgent}」不存在或已被删除`);
+    if (isHumanGate) {
+      if (step.onFailure === 'continue') {
+        errors.push(`人工审批节点「${sname}」（human_gate）不允许配置为失败后继续放行（onFailure: continue）`);
+      }
+      if (step.strictReadOnly === true) {
+        errors.push(`人工审批节点「${sname}」（human_gate）不允许标记 strictReadOnly: true`);
+      }
+      if (step.promptTemplate && step.promptTemplate.trim() && options?.validatePromptVars !== false) {
+        const tplCheck = inspectPromptTemplate(step.promptTemplate, stepIds);
+        if (tplCheck.unknownVariables.length > 0) {
+          errors.push(
+            `步骤「${sname}」的提示词包含未知变量：${tplCheck.unknownVariables.map((v) => `{{${v}}}`).join('、')}`
+          );
         }
       }
-    } else if (!step.agentId || !step.agentId.trim()) {
-      errors.push(`步骤「${sname}」未选择执行 AI 成员`);
-    } else if (!options?.allowMissingAgents && !agentMap.has(step.agentId.trim())) {
-      errors.push(`步骤「${sname}」指定的 AI 成员「${step.agentId}」不存在或已被删除`);
-    }
-
-    if (!step.promptTemplate || !step.promptTemplate.trim()) {
-      errors.push(`步骤「${sname}」的提示词模板不能为空`);
-    } else if (options?.validatePromptVars !== false) {
-      const tplCheck = inspectPromptTemplate(step.promptTemplate, stepIds);
-      if (tplCheck.unknownVariables.length > 0) {
-        errors.push(
-          `步骤「${sname}」的提示词包含未知变量：${tplCheck.unknownVariables.map((v) => `{{${v}}}`).join('、')}`
-        );
+    } else {
+      if (step.bindingMode === 'role') {
+        // Role-inheriting node: agentId is only a legacy residue, resolved at run time via the 4-layer chain
+        const slot = (step.roleSlot || step.id || '').trim();
+        if (!slot) {
+          errors.push(`步骤「${sname}」声明继承角色默认，但未指定角色槽位`);
+        } else {
+          const tplAgent = pipeline.defaultRoles?.[slot]?.trim();
+          if (tplAgent && !options?.allowMissingAgents && !agentMap.has(tplAgent)) {
+            errors.push(`工作流模板默认角色「${slot}」指定的 AI 成员「${tplAgent}」不存在或已被删除`);
+          }
+        }
+      } else if (!step.agentId || !step.agentId.trim()) {
+        errors.push(`步骤「${sname}」未选择执行 AI 成员`);
+      } else if (!options?.allowMissingAgents && !agentMap.has(step.agentId.trim())) {
+        errors.push(`步骤「${sname}」指定的 AI 成员「${step.agentId}」不存在或已被删除`);
       }
-      if (tplCheck.warnings.length > 0) {
-        for (const w of tplCheck.warnings) {
-          if (w.includes('不匹配')) {
-            errors.push(`步骤「${sname}」：${w}`);
-          } else {
-            warnings.push(`步骤「${sname}」：${w}`);
+
+      if (!step.promptTemplate || !step.promptTemplate.trim()) {
+        errors.push(`步骤「${sname}」的提示词模板不能为空`);
+      } else if (options?.validatePromptVars !== false) {
+        const tplCheck = inspectPromptTemplate(step.promptTemplate, stepIds);
+        if (tplCheck.unknownVariables.length > 0) {
+          errors.push(
+            `步骤「${sname}」的提示词包含未知变量：${tplCheck.unknownVariables.map((v) => `{{${v}}}`).join('、')}`
+          );
+        }
+        if (tplCheck.warnings.length > 0) {
+          for (const w of tplCheck.warnings) {
+            if (w.includes('不匹配')) {
+              errors.push(`步骤「${sname}」：${w}`);
+            } else {
+              warnings.push(`步骤「${sname}」：${w}`);
+            }
           }
         }
       }
@@ -684,13 +715,11 @@ export function validatePipelineDefinition(
     }
   });
 
-  // Loop topology checks (P2.0 supports sequential + at most 1 bounded audit loop)
+  // Loop topology checks (P2.1-B2: audit + human_gate back-edges share a single total budget 1..10)
   const loopSteps = steps.filter(
     (s) => typeof s.loopTargetStepId === 'string' && s.loopTargetStepId.trim().length > 0
   );
-  if (loopSteps.length > 1) {
-    errors.push('P2.0 暂不支持同一工作流中配置多个循环返工回路（最多允许 1 组审计返工回路）。');
-  }
+  let sharedBudget: number | undefined;
   for (const ls of loopSteps) {
     const targetId = ls.loopTargetStepId!.trim();
     const targetIdx = stepIndexById.get(targetId);
@@ -699,10 +728,16 @@ export function validatePipelineDefinition(
       errors.push(`步骤「${ls.name}」的返工目标步骤「${targetId}」不存在`);
     } else if (curIdx !== undefined && targetIdx > curIdx) {
       errors.push(`步骤「${ls.name}」的返工目标「${targetId}」不能指向后续步骤`);
+    } else if (ls.stepType === 'human_gate' && curIdx !== undefined && targetIdx === curIdx) {
+      errors.push(`人工审批节点「${ls.name}」的返工目标不能指向自身`);
     }
     const loopMax = ls.maxRounds ?? pipeline.defaultMaxRounds;
     if (typeof loopMax !== 'number' || !Number.isInteger(loopMax) || loopMax < 1 || loopMax > 10) {
       errors.push(`包含循环返工的工作流必须设置 1–10 的整数轮次上限（禁止无上限死循环）`);
+    } else if (sharedBudget !== undefined && sharedBudget !== loopMax) {
+      errors.push(`多条退回回路的轮次上限冲突（${sharedBudget} vs ${loopMax}），P2.1-B2 仅支持统一总轮次预算（1–10）`);
+    } else {
+      sharedBudget = loopMax;
     }
   }
 
@@ -868,6 +903,7 @@ export function buildPipelineRunSnapshot(params: {
   // Record bindings per step (NO deduplication by agentId) so each node freezes its exact model/effort/systemPrompt
   const agentBindings: SnapshotAgentBinding[] = [];
   for (const step of params.resolvedSteps) {
+    if (step.stepType === 'human_gate') continue;
     const ag = agentMap.get(step.agentId);
     if (!ag) continue;
     agentBindings.push(makeBinding(ag, step));

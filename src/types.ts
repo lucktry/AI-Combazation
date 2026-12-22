@@ -220,7 +220,74 @@ export interface AgentConfig {
   config: AgentAdapterConfig;
 }
 
-export type StepType = 'work' | 'audit' | 'notify';
+export type StepType = 'work' | 'audit' | 'notify' | 'human_gate';
+
+export type WaitingSource = 'human_gate' | 'manual_bridge' | 'clipboard_relay';
+
+export type HumanGateStatus =
+  | 'pending'
+  | 'decision_recorded'
+  | 'committed'
+  | 'invalidated'
+  | 'revoked'
+  | 'aborted';
+
+export type HumanGateAction = 'approve' | 'reject' | 'abort';
+
+export interface HumanGateArtifactBasis {
+  baselineSnapshotId?: string;
+  baselineDigest?: string;
+  capturedAt: string;
+  fileDigest: string;
+  fileCount: number;
+  changedFiles: string[];
+  lastTestCommand?: string;
+  lastTestExitCode?: number | null;
+  lastAuditExecutionId?: string;
+  lastAuditVerdict?: AuditVerdict;
+}
+
+export interface HumanGateDecision {
+  gateId: string;
+  action: HumanGateAction;
+  note: string;
+  decidedBy: string;
+  decidedAt: string;
+  roundConsumed?: boolean;
+}
+
+export interface HumanGateState {
+  gateId: string;
+  stepId: string;
+  stepName?: string;
+  round: number;
+  status: HumanGateStatus;
+  enteredAt: string;
+  hasRejectEdge?: boolean;
+  rejectTargetStepId?: string;
+  artifactBasis: HumanGateArtifactBasis;
+  decision?: HumanGateDecision;
+  nextStepId?: string;
+  invalidatedReason?: string;
+  invalidatedCode?: string;
+  revokedBy?: string;
+  revokedAt?: string;
+  postCommitVerificationFailed?: {
+    code: string;
+    reason: string;
+    changedFiles?: string[];
+    detectedAt: string;
+  };
+}
+
+export interface ApprovedGateBasisRef {
+  gateId: string;
+  stepId: string;
+  fileDigest: string;
+  baselineSnapshotId?: string;
+  baselineDigest?: string;
+  verifiedBeforeDispatch: boolean;
+}
 
 export type StandardRoleId = 'coordinator' | 'architect' | 'developer' | 'auditor' | 'tester';
 
@@ -442,6 +509,7 @@ export interface NodeExecutionRecord {
   round: number;
   attempt: number;
   batchIndex?: number;
+  dispatchId?: string;
   agentId: string;
   agentName: string;
   model?: string;
@@ -592,6 +660,8 @@ export interface RunContinuationState {
   actualPrevStepId?: string;
   stepRetryCount?: number;
   stepPhase?: 'preparing' | 'dispatched' | 'completed';
+  dispatchId?: string;
+  approvedGateBasisRef?: ApprovedGateBasisRef;
   stepOutputs: Record<string, PersistedStepOutput>;
   byRound?: Record<string, Record<string, PersistedStepOutput>>;
   prevOutput?: {
@@ -647,6 +717,16 @@ export interface RunRecord {
   fileChanges?: FileChangeSummary;
   forceApproved?: boolean;
   forceApproveNote?: string;
+  forceApprovedBy?: string;
+  forceApprovedAt?: string;
+  waitingSource?: WaitingSource;
+  pausedFromStatus?: 'running' | 'waiting_input';
+  pausedGateState?: HumanGateStatus;
+  baselineSnapshotId?: string;
+  baselineDigest?: string;
+  humanGate?: HumanGateState;
+  humanGateHistory?: HumanGateState[];
+  stateRevision?: number;
   errorInfo?: ClassifiedError;
   pipelineId: string;
   pipelineName: string;

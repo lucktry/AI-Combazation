@@ -34,6 +34,17 @@ export interface PendingTaskEntry {
   timeoutTimer?: NodeJS.Timeout;
 }
 
+export type InMemoryGatePhase = 'acquiring_lock' | 'verifying' | 'verified_dispatching';
+
+export interface ActiveGateWorker {
+  ownerToken: string;
+  gateId: string;
+  phase: InMemoryGatePhase;
+  epoch: number;
+  abortController: AbortController;
+  promise?: Promise<void>;
+}
+
 export interface RunControl {
   abortController: AbortController;
   paused: boolean;
@@ -59,10 +70,18 @@ export class Hub extends EventEmitter {
     {
       workspaceDir: string;
       activeRunId: string;
-      waiters: Array<{ runId: string; resolve: () => void; reject: (err: Error) => void }>;
+      activeOwnerToken?: string;
+      waiters: Array<{
+        runId: string;
+        ownerToken?: string;
+        resolve: () => void;
+        reject: (err: Error) => void;
+      }>;
     }
   > = new Map();
   private runWorkspaceKeys: Map<string, string> = new Map();
+  private activeGateWorkers: Map<string, ActiveGateWorker> = new Map();
+  private gateWorkerEpochSeq = 0;
   private latestClipboardCandidate: {
     taskId: string;
     agentId: string;
@@ -701,10 +720,56 @@ export class Hub extends EventEmitter {
     return out;
   }
 
+  beginGateWorker(runId: string, gateId: string): ActiveGateWorker | undefined {
+    if (this.activeGateWorkers.has(runId)) return undefined;
+    const worker: ActiveGateWorker = {
+      ownerToken: `gw_${crypto.randomBytes(8).toString('hex')}`,
+      gateId,
+      phase: 'acquiring_lock',
+      epoch: ++this.gateWorkerEpochSeq,
+      abortController: new AbortController(),
+    };
+    this.activeGateWorkers.set(runId, worker);
+    return worker;
+  }
+
+  getGateWorker(runId: string): ActiveGateWorker | undefined {
+    return this.activeGateWorkers.get(runId);
+  }
+
+  setGateWorkerPhase(runId: string, ownerToken: string, phase: InMemoryGatePhase): boolean {
+    const w = this.activeGateWorkers.get(runId);
+    if (!w || w.ownerToken !== ownerToken) return false;
+    w.phase = phase;
+    return true;
+  }
+
+  isGateWorkerCurrent(runId: string, ownerToken: string): boolean {
+    const w = this.activeGateWorkers.get(runId);
+    return Boolean(w && w.ownerToken === ownerToken && !w.abortController.signal.aborted);
+  }
+
+  cancelGateWorker(runId: string): void {
+    const w = this.activeGateWorkers.get(runId);
+    if (!w) return;
+    w.abortController.abort();
+    this.releaseWorkspaceSlot(runId, w.ownerToken);
+    this.activeGateWorkers.delete(runId);
+  }
+
+  endGateWorker(runId: string, ownerToken: string): void {
+    const w = this.activeGateWorkers.get(runId);
+    if (w && w.ownerToken === ownerToken) {
+      this.activeGateWorkers.delete(runId);
+    }
+  }
+
   async acquireWorkspaceSlot(
     runId: string,
     workspaceDir: string | undefined,
-    signal: AbortSignal
+    signal: AbortSignal,
+    ownerToken?: string,
+    timeoutMs = 30_000
   ): Promise<void> {
     if (!workspaceDir || !workspaceDir.trim()) return;
     const resolvedDir = path.resolve(workspaceDir.trim());
@@ -714,6 +779,7 @@ export class Hub extends EventEmitter {
       this.workspaceLocks.set(key, {
         workspaceDir: resolvedDir,
         activeRunId: runId,
+        activeOwnerToken: ownerToken,
         waiters: [],
       });
       this.runWorkspaceKeys.set(runId, key);
@@ -721,29 +787,59 @@ export class Hub extends EventEmitter {
       return;
     }
     if (existing.activeRunId === runId) {
-      return;
+      // P2.1-B2: Same runId may only re-enter with the EXACT matching ownerToken.
+      // Different/missing tokens from a concurrent recovery or worker MUST NOT bypass the lock!
+      if (ownerToken && existing.activeOwnerToken === ownerToken) {
+        return;
+      }
+      if (!ownerToken && !existing.activeOwnerToken) {
+        return;
+      }
     }
     if (signal.aborted) {
       throw new Error('Run aborted');
     }
     await new Promise<void>((resolve, reject) => {
+      let timer: NodeJS.Timeout | undefined;
+      const cleanup = () => {
+        signal.removeEventListener('abort', onAbort);
+        if (timer) clearTimeout(timer);
+      };
       const waiter = {
         runId,
+        ownerToken,
         resolve: () => {
-          signal.removeEventListener('abort', onAbort);
+          cleanup();
           resolve();
         },
         reject: (err: Error) => {
-          signal.removeEventListener('abort', onAbort);
+          cleanup();
           reject(err);
         },
       };
       const onAbort = () => {
         const idx = existing.waiters.indexOf(waiter);
         if (idx >= 0) existing.waiters.splice(idx, 1);
+        cleanup();
         this.emit('workspace:locks', this.getWorkspaceLocks());
         reject(new Error('Run aborted'));
       };
+      if (timeoutMs > 0 && Number.isFinite(timeoutMs)) {
+        timer = setTimeout(() => {
+          const idx = existing.waiters.indexOf(waiter);
+          if (idx >= 0) existing.waiters.splice(idx, 1);
+          cleanup();
+          this.emit('workspace:locks', this.getWorkspaceLocks());
+          const busyErr = new Error('工作区目录正被其他任务占用，抢锁超时，请稍后重试') as Error & {
+            code?: string;
+            statusCode?: number;
+          };
+          busyErr.code = 'workspace_busy';
+          busyErr.statusCode = 409;
+          reject(busyErr);
+        }, timeoutMs);
+        timer.unref?.();
+      }
       signal.addEventListener('abort', onAbort, { once: true });
       existing.waiters.push(waiter);
       this.emit('workspace:locks', this.getWorkspaceLocks());
@@ -752,31 +848,46 @@ export class Hub extends EventEmitter {
     this.emit('workspace:locks', this.getWorkspaceLocks());
   }
 
-  releaseWorkspaceSlot(runId: string): void {
+  releaseWorkspaceSlot(runId: string, ownerToken?: string): void {
     const key = this.runWorkspaceKeys.get(runId);
-    if (!key) return;
-    this.runWorkspaceKeys.delete(runId);
-    const lock = this.workspaceLocks.get(key);
-    if (!lock) return;
+    const lock = key
+      ? this.workspaceLocks.get(key)
+      : Array.from(this.workspaceLocks.values()).find(
+          (l) => l.activeRunId === runId || l.waiters.some((w) => w.runId === runId)
+        );
+    if (!lock) {
+      if (key) this.runWorkspaceKeys.delete(runId);
+      return;
+    }
+    const resolvedKey = path.resolve(lock.workspaceDir).toLowerCase();
     if (lock.activeRunId !== runId) {
-      const idx = lock.waiters.findIndex((w) => w.runId === runId);
+      const idx = lock.waiters.findIndex(
+        (w) => w.runId === runId && (ownerToken === undefined || w.ownerToken === ownerToken)
+      );
       if (idx >= 0) lock.waiters.splice(idx, 1);
       this.emit('workspace:locks', this.getWorkspaceLocks());
       return;
     }
+    // P2.1-B2: An old/superseded worker carrying a stale ownerToken MUST NEVER release a newer holder's lock!
+    if (ownerToken !== undefined && lock.activeOwnerToken !== ownerToken) {
+      return;
+    }
+    this.runWorkspaceKeys.delete(runId);
     const next = lock.waiters.shift();
     if (next) {
       lock.activeRunId = next.runId;
+      lock.activeOwnerToken = next.ownerToken;
+      this.runWorkspaceKeys.set(next.runId, resolvedKey);
       next.resolve();
     } else {
-      this.workspaceLocks.delete(key);
+      this.workspaceLocks.delete(resolvedKey);
     }
     this.emit('workspace:locks', this.getWorkspaceLocks());
   }
 
-  cleanupRunControl(runId: string): void {
+  cleanupRunControl(runId: string, ownerToken?: string): void {
     this.runControls.delete(runId);
-    this.releaseWorkspaceSlot(runId);
+    this.releaseWorkspaceSlot(runId, ownerToken);
     let releasedAgent = false;
     for (const [agentId, active] of Array.from(this.activeAgentRuns.entries())) {
       if (active.runId === runId) {
@@ -790,40 +901,70 @@ export class Hub extends EventEmitter {
   }
 
   isRunPaused(runId: string): boolean {
-    return Boolean(this.runControls.get(runId)?.paused);
+    return Boolean(this.runControls.get(runId)?.paused) || this.store.getRun(runId)?.status === 'paused';
   }
 
   pauseRun(runId: string): boolean {
     const ctrl = this.runControls.get(runId);
-    if (!ctrl) return false;
-    ctrl.paused = true;
     const run = this.store.getRun(runId);
+    if (!ctrl && !(run && run.status === 'waiting_input' && run.waitingSource === 'human_gate')) {
+      return false;
+    }
+    if (ctrl) ctrl.paused = true;
+    const worker = this.activeGateWorkers.get(runId);
+    if (worker) {
+      this.cancelGateWorker(runId);
+    }
     if (run && (run.status === 'running' || run.status === 'waiting_input')) {
+      run.pausedFromStatus = run.status;
+      run.pausedGateState =
+        run.waitingSource === 'human_gate' && run.humanGate ? run.humanGate.status : undefined;
       run.status = 'paused';
+      run.stateRevision = (run.stateRevision ?? 0) + 1;
       run.updatedAt = new Date().toISOString();
       this.store.saveRun(run);
       this.emit('run:updated', structuredClone(run));
+      return true;
     }
-    return true;
+    return Boolean(ctrl);
   }
 
   resumeRun(runId: string): boolean {
     const ctrl = this.runControls.get(runId);
-    if (!ctrl) return false;
-    ctrl.paused = false;
-    const waiters = ctrl.resumeWaiters.splice(0, ctrl.resumeWaiters.length);
-    for (const fn of waiters) fn();
     const run = this.store.getRun(runId);
+    if (!ctrl && !(run && run.status === 'paused' && run.waitingSource === 'human_gate')) {
+      return false;
+    }
+    if (ctrl) {
+      ctrl.paused = false;
+      const waiters = ctrl.resumeWaiters.splice(0, ctrl.resumeWaiters.length);
+      for (const fn of waiters) fn();
+    }
     if (run && run.status === 'paused') {
-      run.status = 'running';
+      if (run.waitingSource === 'human_gate' && run.humanGate) {
+        if (run.humanGate.status === 'pending' || run.pausedGateState === 'pending') {
+          run.status = 'waiting_input';
+        } else if (run.humanGate.status === 'decision_recorded') {
+          run.status = 'waiting_input';
+        } else {
+          run.status = run.pausedFromStatus || 'running';
+        }
+      } else {
+        run.status = run.pausedFromStatus || 'running';
+      }
+      run.pausedFromStatus = undefined;
+      run.pausedGateState = undefined;
+      run.stateRevision = (run.stateRevision ?? 0) + 1;
       run.updatedAt = new Date().toISOString();
       this.store.saveRun(run);
       this.emit('run:updated', structuredClone(run));
+      return true;
     }
-    return true;
+    return Boolean(ctrl);
   }
 
   abortRun(runId: string): boolean {
+    this.cancelGateWorker(runId);
     const ctrl = this.runControls.get(runId);
     if (ctrl) {
       ctrl.paused = false;
@@ -844,7 +985,22 @@ export class Hub extends EventEmitter {
         run.status === 'waiting_input' ||
         run.status === 'review_failed')
     ) {
+      if (
+        run.humanGate &&
+        (run.humanGate.status === 'pending' || run.humanGate.status === 'decision_recorded')
+      ) {
+        const prev = structuredClone(run.humanGate);
+        run.humanGate.status = 'aborted';
+        run.humanGateHistory = Array.isArray(run.humanGateHistory) ? run.humanGateHistory : [];
+        if (!run.humanGateHistory.some((h) => h.gateId === prev.gateId)) {
+          run.humanGateHistory.push(structuredClone(run.humanGate));
+        }
+        run.waitingSource = undefined;
+      }
       run.status = 'aborted';
+      run.pausedFromStatus = undefined;
+      run.pausedGateState = undefined;
+      run.stateRevision = (run.stateRevision ?? 0) + 1;
       run.updatedAt = new Date().toISOString();
       this.store.saveRun(run);
       this.emit('run:updated', run);

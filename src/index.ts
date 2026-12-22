@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process';
 import { detectAllClients } from './detector';
 import { Hub } from './hub';
 import { runMcpStdioProxy } from './mcp/stdio-proxy';
+import { recoverHumanGateRunsOnStartup } from './orchestrator';
 import { startServer } from './server';
 import { resolveDataDir, Store } from './store';
 
@@ -190,6 +191,7 @@ async function main(): Promise<void> {
   const store = new Store(dataDir, initialDetected);
   const hub = new Hub(store, initialDetected);
   await hub.refreshDetectedClients();
+  recoverHumanGateRunsOnStartup(hub);
 
   let server;
   try {

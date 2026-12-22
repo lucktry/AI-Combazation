@@ -32,12 +32,15 @@ import {
 import {
   collectRoundEvidence,
   controlRunRounds,
+  decideHumanGate,
   duplicateRun,
   formatRunAsMarkdown,
   forwardRunMessage,
   injectGuidanceToRun,
   postRunChatMessage,
+  processRecordedGateDecision,
   retryRun,
+  revokeHumanGate,
   sendDirectMessage,
   startPipelineRun,
   summarizeRunCollaboration,
@@ -1709,7 +1712,7 @@ export async function startServer(
             }
             nextDefaultMaxRounds = newBudget;
             nextSteps = existing.steps.map((s) =>
-              s.stepType === 'audit' && s.loopTargetStepId?.trim()
+              (s.stepType === 'audit' || s.stepType === 'human_gate') && s.loopTargetStepId?.trim()
                 ? { ...s, maxRounds: newBudget }
                 : { ...s }
             );
@@ -1725,27 +1728,41 @@ export async function startServer(
               nextGraph = gSync.graph;
             }
           } else if (hasExplicitSteps && !hasExplicitDefaultMax && Array.isArray(body.steps)) {
-            // Steps-only PUT without explicit defaultMaxRounds: derive defaultMaxRounds from updated loop step when changed
-            const incomingLoop = body.steps.find(
-              (s) => s.stepType === 'audit' && typeof s.loopTargetStepId === 'string' && s.loopTargetStepId.trim()
+            // Steps-only PUT without explicit defaultMaxRounds: derive defaultMaxRounds from updated loop step when unique
+            const incomingLoops = body.steps.filter(
+              (s) =>
+                (s.stepType === 'audit' || s.stepType === 'human_gate') &&
+                typeof s.loopTargetStepId === 'string' &&
+                s.loopTargetStepId.trim()
             );
-            if (incomingLoop && typeof incomingLoop.maxRounds === 'number') {
-              nextDefaultMaxRounds = incomingLoop.maxRounds;
+            const explicitLoopVals = incomingLoops
+              .map((ls) => ls.maxRounds)
+              .filter((v): v is number => typeof v === 'number');
+            if (explicitLoopVals.length > 0) {
+              if (!explicitLoopVals.every((v) => v === explicitLoopVals[0])) {
+                const msg = `多条退回回路的 maxRounds 冲突（${explicitLoopVals.join(' vs ')}），当前仅支持单一总轮次预算（1–10）。`;
+                return sendJson(res, 400, { error: msg, errors: [msg], warnings: [] });
+              }
+              nextDefaultMaxRounds = explicitLoopVals[0];
             }
           }
 
-          // Check explicit contradiction between body.defaultMaxRounds and body.steps loop step maxRounds
+          // Check explicit contradiction between body.defaultMaxRounds and body.steps loop steps maxRounds
           if (hasExplicitDefaultMax && Array.isArray(body.steps) && !hasExplicitGraph) {
-            const incomingLoop = body.steps.find(
-              (s) => s.stepType === 'audit' && typeof s.loopTargetStepId === 'string' && s.loopTargetStepId.trim()
+            const incomingLoops = body.steps.filter(
+              (s) =>
+                (s.stepType === 'audit' || s.stepType === 'human_gate') &&
+                typeof s.loopTargetStepId === 'string' &&
+                s.loopTargetStepId.trim()
             );
-            if (
-              incomingLoop &&
-              typeof incomingLoop.maxRounds === 'number' &&
-              incomingLoop.maxRounds !== body.defaultMaxRounds
-            ) {
-              const msg = `工作流默认最大轮次（${body.defaultMaxRounds}）与审计步骤「${incomingLoop.name || incomingLoop.id}」的 maxRounds（${incomingLoop.maxRounds}）冲突，当前仅支持单一总轮次预算（1–10）。`;
-              return sendJson(res, 400, { error: msg, errors: [msg], warnings: [] });
+            for (const incomingLoop of incomingLoops) {
+              if (
+                typeof incomingLoop.maxRounds === 'number' &&
+                incomingLoop.maxRounds !== body.defaultMaxRounds
+              ) {
+                const msg = `工作流默认最大轮次（${body.defaultMaxRounds}）与步骤「${incomingLoop.name || incomingLoop.id}」的 maxRounds（${incomingLoop.maxRounds}）冲突，当前仅支持单一总轮次预算（1–10）。`;
+                return sendJson(res, 400, { error: msg, errors: [msg], warnings: [] });
+              }
             }
           }
 
@@ -2094,6 +2111,29 @@ export async function startServer(
         return;
       }
 
+      const gateDecideMatch = pathname.match(/^\/api\/runs\/([^/]+)\/gates\/([^/]+)\/decide$/);
+      if (gateDecideMatch && method === 'POST') {
+        const runId = decodeURIComponent(gateDecideMatch[1]);
+        const gateId = decodeURIComponent(gateDecideMatch[2]);
+        const body = await readJsonBody<{ action?: unknown; note?: unknown; decidedBy?: unknown }>(req);
+        const { result } = decideHumanGate(hub, runId, gateId, body);
+        return sendJson(res, result.httpStatus, {
+          ok: true,
+          idempotent: result.idempotent || false,
+          gateStatus: result.gateStatus,
+          run: result.run,
+        });
+      }
+
+      const gateRevokeMatch = pathname.match(/^\/api\/runs\/([^/]+)\/gates\/([^/]+)\/revoke$/);
+      if (gateRevokeMatch && method === 'POST') {
+        const runId = decodeURIComponent(gateRevokeMatch[1]);
+        const gateId = decodeURIComponent(gateRevokeMatch[2]);
+        const body = await readJsonBody<{ revokedBy?: unknown }>(req);
+        const updated = revokeHumanGate(hub, runId, gateId, body);
+        return sendJson(res, 200, { ok: true, gateStatus: 'revoked', run: updated });
+      }
+
       const runActionMatch = pathname.match(
         /^\/api\/runs\/([^/]+)\/(pause|resume|abort|inject|takeover|chat|forward|summarize|duplicate|round-control)$/
       );
@@ -2104,7 +2144,12 @@ export async function startServer(
           return sendJson(res, 200, { ok: hub.pauseRun(runId) });
         }
         if (action === 'resume') {
-          return sendJson(res, 200, { ok: hub.resumeRun(runId) });
+          const ok = hub.resumeRun(runId);
+          const resumed = hub.store.getRun(runId);
+          if (ok && resumed?.humanGate?.status === 'decision_recorded' && !hub.getGateWorker(runId)) {
+            void processRecordedGateDecision(hub, runId, resumed.humanGate.gateId).catch(() => {});
+          }
+          return sendJson(res, 200, { ok });
         }
         if (action === 'abort') {
           return sendJson(res, 200, { ok: hub.abortRun(runId) });
@@ -2518,7 +2563,8 @@ export async function startServer(
       const knownKeys = hub.store.listAgents().map((a) => a.config.apiKey);
       const msg = redactSecrets(err instanceof Error ? err.message : String(err), knownKeys);
       const statusCode = err instanceof ValidationError ? err.statusCode : 500;
-      sendJson(res, statusCode, { error: msg });
+      const errCode = err instanceof ValidationError ? err.code : undefined;
+      sendJson(res, statusCode, { error: msg, ...(errCode ? { code: errCode } : {}) });
     }
   });
 
