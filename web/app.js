@@ -1245,7 +1245,7 @@
     const hasLoop =
       !readOnly &&
       Array.isArray(pl?.steps) &&
-      pl.steps.some((s) => s.stepType === 'audit' && Boolean(s.loopTargetStepId));
+      pl.steps.some((s) => (s.stepType === 'audit' || s.stepType === 'human_gate') && Boolean(s.loopTargetStepId));
     return {
       purpose,
       supportsReworkLoop: hasLoop,
@@ -1567,7 +1567,7 @@
           : '';
 
     const customAuditStep = selectedCustomPipeline?.steps?.find(
-      (s) => s.stepType === 'audit' && typeof s.maxRounds === 'number' && s.maxRounds > 0
+      (s) => (s.stepType === 'audit' || s.stepType === 'human_gate') && typeof s.maxRounds === 'number' && s.maxRounds > 0
     );
     const customEffectiveRounds = customCaps?.readOnly
       ? 1
@@ -1697,6 +1697,17 @@
                   ${(selectedCustomPipeline.steps || [])
                     .map((st, idx) => {
                       const stepOvr = (customOverridesObj.stepOverrides || {})[st.id] || {};
+                      if (st.stepType === 'human_gate') {
+                        return `
+                          <div class="custom-wf-step-chip">
+                            <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
+                              <strong>${idx + 1}. ${escapeHtml(st.name)}</strong>
+                              <span class="badge badge-warning" style="font-size:10.5px;">人工确认门禁</span>
+                            </div>
+                            <div class="muted">无 AI 成员 · 进入后释放工作区锁等待人工审批${st.loopTargetStepId ? ` · 退回目标：${escapeHtml(st.loopTargetStepId)}（≤${st.maxRounds || selectedCustomPipeline?.defaultMaxRounds || 3} 轮）` : ''}</div>
+                          </div>
+                        `;
+                      }
                       const rb = customStepBindings[idx] || resolveStepBindingClient(selectedCustomPipeline, st, matchedProject, d.roles, customOverridesObj.stepOverrides);
                       const ag = rb.agent;
                       const roInfo = rb.agentId && !rb.missing ? getAgentReadOnlyInfo(rb.agentId) : null;
@@ -7908,7 +7919,7 @@
         if (Number.isInteger(n) && n >= 1 && n <= 10) {
           ed.defaultMaxRounds = n;
           for (const s of ed.steps || []) {
-            if (s.stepType === 'audit' && s.loopTargetStepId) {
+            if ((s.stepType === 'audit' || s.stepType === 'human_gate') && s.loopTargetStepId) {
               s.maxRounds = n;
             }
           }
@@ -7938,7 +7949,21 @@
         if (!ed.steps[idx].maxRounds) ed.steps[idx].maxRounds = ed.defaultMaxRounds || 3;
         if (ed.steps[idx].auditFormatRetryLimit === undefined) ed.steps[idx].auditFormatRetryLimit = 2;
       }
-      if (key === 'maxRounds' && ed.steps[idx].stepType === 'audit' && ed.steps[idx].loopTargetStepId) {
+      if (key === 'stepType' && val === 'human_gate') {
+        delete ed.steps[idx].agentId;
+        delete ed.steps[idx].bindingMode;
+        delete ed.steps[idx].roleSlot;
+        delete ed.steps[idx].modelOverride;
+        delete ed.steps[idx].reasoningEffortOverride;
+        delete ed.steps[idx].systemPromptOverride;
+        delete ed.steps[idx].strictReadOnly;
+        delete ed.steps[idx].onFailure;
+        ed.steps[idx].promptTemplate = '';
+        if (ed.steps[idx].loopTargetStepId && !ed.steps[idx].maxRounds) {
+          ed.steps[idx].maxRounds = ed.defaultMaxRounds || 3;
+        }
+      }
+      if (key === 'maxRounds' && (ed.steps[idx].stepType === 'audit' || ed.steps[idx].stepType === 'human_gate') && ed.steps[idx].loopTargetStepId) {
         const n = Math.trunc(Number(val));
         if (Number.isInteger(n) && n >= 1 && n <= 10) {
           ed.steps[idx].maxRounds = n;
@@ -8155,8 +8180,8 @@
           <div style="display:flex;flex-direction:column;gap:10px;">
             ${ed.steps
               .map((st, idx) => {
-                const prevStepOpts = ed.steps
-                  .slice(0, idx + 1)
+                const isHumanGate = st.stepType === 'human_gate';
+                const prevStepOpts = (isHumanGate ? ed.steps.slice(0, idx) : ed.steps.slice(0, idx + 1))
                   .map(
                     (ps) =>
                       `<option value="${escapeHtml(ps.id)}" ${st.loopTargetStepId === ps.id ? 'selected' : ''}>退回：${escapeHtml(ps.name || ps.id)} (${escapeHtml(ps.id)})</option>`
@@ -8166,13 +8191,14 @@
                   <div class="wf-step-editor-card">
                     <div class="wf-step-editor-head">
                       <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;flex:1;">
-                        <span class="badge badge-primary">#${idx + 1}</span>
+                        <span class="badge ${isHumanGate ? 'badge-warning' : 'badge-primary'}">#${idx + 1}</span>
                         <input type="text" class="input input-sm mono" style="width:120px;" value="${escapeHtml(st.id)}" title="步骤 ID" oninput="window.appUI.setPipelineStepField(${idx}, 'id', this.value)" />
                         <input id="wfStepName_${idx}" type="text" class="input input-sm" style="flex:1;min-width:140px;" value="${escapeHtml(st.name)}" placeholder="步骤名称" oninput="window.appUI.setPipelineStepField(${idx}, 'name', this.value)" />
-                        <select class="select select-sm" style="width:120px;" onchange="window.appUI.setPipelineStepField(${idx}, 'stepType', this.value, true)">
+                        <select class="select select-sm" style="width:130px;" onchange="window.appUI.setPipelineStepField(${idx}, 'stepType', this.value, true)">
                           <option value="work" ${st.stepType === 'work' ? 'selected' : ''}>AI 执行</option>
                           <option value="audit" ${st.stepType === 'audit' ? 'selected' : ''}>代码审计</option>
                           <option value="notify" ${st.stepType === 'notify' ? 'selected' : ''}>汇总通知</option>
+                          <option value="human_gate" ${isHumanGate ? 'selected' : ''}>人工确认门禁</option>
                         </select>
                       </div>
                       <div style="display:flex;gap:4px;">
@@ -8182,6 +8208,25 @@
                       </div>
                     </div>
 
+                    ${
+                      isHumanGate
+                        ? `
+                      <div class="human-gate-banner" style="margin-top:4px;">人工确认门禁节点（无 AI 成员）：执行到此节点将释放工作区锁，等待人工批准、退回或中止。</div>
+                      <div class="advanced-grid">
+                        <div class="field-group">
+                          <label class="field-label">退回修改目标</label>
+                          <select class="select select-sm" onchange="window.appUI.setPipelineStepField(${idx}, 'loopTargetStepId', this.value)">
+                            <option value="" ${!st.loopTargetStepId ? 'selected' : ''}>不设置退回边（仅批准或中止）</option>
+                            ${prevStepOpts}
+                          </select>
+                        </div>
+                        <div class="field-group">
+                          <label class="field-label">共享循环轮次上限（1–10）</label>
+                          <input type="number" class="input input-sm" min="1" max="10" value="${st.maxRounds ?? ed.defaultMaxRounds ?? 3}" oninput="window.appUI.setPipelineStepField(${idx}, 'maxRounds', Number(this.value) || 3)" />
+                        </div>
+                      </div>
+                    `
+                        : `
                     <div class="advanced-grid">
                       <div class="field-group">
                         <label class="field-label">成员指派方式</label>
@@ -8275,6 +8320,8 @@
                       <textarea id="wfStepPrompt_${idx}" class="input" rows="4" oninput="window.appUI.setPipelineStepField(${idx}, 'promptTemplate', this.value)">${escapeHtml(st.promptTemplate || '')}</textarea>
                       <div id="wfPreviewArea_${idx}" class="hidden"></div>
                     </div>
+                    `
+                    }
                   </div>
                 `;
               })
@@ -8331,20 +8378,33 @@
         defaultTestCommand: (ed.defaultTestCommand || '').trim() || undefined,
         defaultRoles: ed.defaultRoles && Object.keys(ed.defaultRoles).length > 0 ? ed.defaultRoles : undefined,
         expectedRevision: ed.isEdit ? ed.expectedRevision : undefined,
-        steps: ed.steps.map((s) => ({
-          ...s,
-          id: (s.id || '').trim(),
-          name: (s.name || '').trim(),
-          bindingMode: s.bindingMode === 'role' || s.bindingMode === 'fixed' ? s.bindingMode : undefined,
-          roleSlot: s.bindingMode === 'role' ? (s.roleSlot || 'developer') : (s.roleSlot || undefined),
-          agentId: s.bindingMode === 'role' ? '' : (s.agentId || '').trim(),
-          strictReadOnly: s.strictReadOnly === true ? true : undefined,
-          modelOverride: (s.modelOverride || '').trim() || undefined,
-          reasoningEffortOverride: (s.reasoningEffortOverride || '').trim() || undefined,
-          loopTargetStepId: (s.loopTargetStepId || '').trim() || undefined,
-          maxRounds: s.stepType === 'audit' && s.loopTargetStepId ? Number(s.maxRounds) || ed.defaultMaxRounds || 3 : undefined,
-          timeoutSec: s.timeoutSec ? Number(s.timeoutSec) : undefined,
-        })),
+        steps: ed.steps.map((s) => {
+          if (s.stepType === 'human_gate') {
+            const target = (s.loopTargetStepId || '').trim() || undefined;
+            return {
+              id: (s.id || '').trim(),
+              name: (s.name || '').trim(),
+              stepType: 'human_gate',
+              promptTemplate: '',
+              loopTargetStepId: target,
+              maxRounds: target ? Number(s.maxRounds) || ed.defaultMaxRounds || 3 : undefined,
+            };
+          }
+          return {
+            ...s,
+            id: (s.id || '').trim(),
+            name: (s.name || '').trim(),
+            bindingMode: s.bindingMode === 'role' || s.bindingMode === 'fixed' ? s.bindingMode : undefined,
+            roleSlot: s.bindingMode === 'role' ? (s.roleSlot || 'developer') : (s.roleSlot || undefined),
+            agentId: s.bindingMode === 'role' ? '' : (s.agentId || '').trim(),
+            strictReadOnly: s.strictReadOnly === true ? true : undefined,
+            modelOverride: (s.modelOverride || '').trim() || undefined,
+            reasoningEffortOverride: (s.reasoningEffortOverride || '').trim() || undefined,
+            loopTargetStepId: (s.loopTargetStepId || '').trim() || undefined,
+            maxRounds: s.stepType === 'audit' && s.loopTargetStepId ? Number(s.maxRounds) || ed.defaultMaxRounds || 3 : undefined,
+            timeoutSec: s.timeoutSec ? Number(s.timeoutSec) : undefined,
+          };
+        }),
       };
 
       ed.saving = true;

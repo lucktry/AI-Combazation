@@ -15,7 +15,7 @@
    git status; git log --oneline -n 5
    ```
 3. **当前所处卡点说明**：
-   - **P2.1-A 已通过（`4bb00f7`）；P2.1-B1 已通过 Codex 正式验收（`f81081c`，`PASSED B1-f448c5ec-5`）；P2.1-B2 设计已批准（`a891e57`），Stage 2 实现已完成（`a89fc9b` → `af92ff4` → `6253ba8`），`B2-01..B2-26` 全 18 组、语料库 `104+21+40`、Scenarios `0–35` + EXE 冒烟/单实例、20 份历史 Codex 独立脚本 `127/127`、隔离浏览器审批卡片 QA 及密钥扫描全部通过**（`feat/v2-p2-1`，V2 EXE 大小 `95,136,256` 字节，SHA-256 `D6156CD305C1965627787B1724FD351245FF1284CAA7EA2DC0E774C67E57BADD`）。
+   - **P2.1-A 已通过（`4bb00f7`）；P2.1-B1 已通过 Codex 正式验收（`f81081c`，`PASSED B1-f448c5ec-5`）；P2.1-B2 设计已批准（`a891e57`），Stage 2 实现及 Codex 复验 4 项恢复阻塞 + 旧编辑器 `human_gate` 识别保留已全部修复，Codex B2 四份脚本 `29/29`（`gate 8/8`、`edges 8/8`、`crash 10/10`、`resume 3/3`）、`B2-01..B2-27` 全 19 组、语料库 `104+21+40`、Scenarios `0–35` + EXE 冒烟/单实例、隔离浏览器 QA 全部通过**（`feat/v2-p2-1`，V2 EXE 大小 `95,143,936` 字节，SHA-256 `840DC398DB8C7A82661EE968D75A990060B2B852D2F8688F71B9DAB4D7B41FBB`）。
    - **暂勿直接开工 P2.1-C、P2.1.1 或创建稳定标签/公开发布**，等待 Codex 通过 `AI-Combazation-协作.md` 完成 B2 独立验收后再推进 **P2.1-C → P2.1-D → P2.1.1 → Release-Gate**。
 
 ---

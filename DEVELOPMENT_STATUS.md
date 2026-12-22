@@ -1,6 +1,6 @@
 # AI Combazation 开发状态报告（DEVELOPMENT_STATUS）
 
-> 更新时间：2026-12-22 | 当前分支：`feat/v2-p2-1` | 所属基线：P2.0.4 (`fea9f96`) → P2.1-A (`4bb00f7`, ✅ 已验收) → Release-Gate 文档 (`684faea`) → P2.1-B1 (`f81081c`, ✅ 已验收) → P2.1-B2 设计 (`a891e57`, ✅ 已批准) → P2.1-B2 实现 (`a89fc9b` → `af92ff4` → `6253ba8`, 提交 Codex 独立复验中)
+> 更新时间：2026-12-22 | 当前分支：`feat/v2-p2-1` | 所属基线：P2.0.4 (`fea9f96`) → P2.1-A (`4bb00f7`, ✅ 已验收) → Release-Gate 文档 (`684faea`) → P2.1-B1 (`f81081c`, ✅ 已验收) → P2.1-B2 设计 (`a891e57`, ✅ 已批准) → P2.1-B2 实现及 Codex 复验修复（提交等待 Codex 终验）
 
 ---
 
@@ -16,7 +16,7 @@
 | **稳定前提基线** | `29db5ac` / `fea9f96`（P2.0.4）、`4bb00f7`（P2.1-A）、`f81081c`（P2.1-B1） |
 | **前期里程碑标签** | `v1.0.0` (`1f1db90`)、`v2.0-p1.6.2` (`2839c11`)（P2.0.2–P2.1 暂未创建稳定标签或公开发布，待 Release-Gate 与全阶段验收） |
 | **V2 单文件产物** | `dist/ai-combazation-v2.exe` |
-| **产物大小 / SHA-256** | `95,136,256` 字节（90.73 MB） / `D6156CD305C1965627787B1724FD351245FF1284CAA7EA2DC0E774C67E57BADD` |
+| **产物大小 / SHA-256** | `95,143,936` 字节（90.74 MB） / `840DC398DB8C7A82661EE968D75A990060B2B852D2F8688F71B9DAB4D7B41FBB` |
 | **本机 Hub 运行状态** | 未改动默认 `18765` Hub、试用 `18800` Hub 与宿主 `--mcp-stdio` 进程；全部测试与浏览器验收均在独立 `--port` / `--data-dir` 隔离运行 |
 
 ---
@@ -111,17 +111,17 @@
 
 ---
 
-## 8. 最新实测验证结果（对应 P2.1-B2 `6253ba8` 与 V2 EXE `D6156CD3...`）
+## 8. 最新实测验证结果（对应 P2.1-B2 第二轮修复与 V2 EXE `840DC398...`）
 
 | 验证项 | 命令 / 对象 | 结果 | 详情 |
 |---|---|---|---|
 | **TypeScript 类型检查** | `npx.cmd tsc --noEmit` | ✅ **0 错误** | 覆盖全部 `src/**/*.ts` |
 | **JS 语法检查** | `node --check web/app.js; tests/human-gate-b2.test.mjs; tests/workflow-graph-corpus.test.mjs; tests/integration.test.mjs` | ✅ **通过** | 全部 exit 0 |
-| **P2.1-B2 全量专项套件** | `node tests/human-gate-b2.test.mjs` | ✅ **18/18 组通过** | 覆盖 `B2-01..B2-26`（含 EIO、同大小同 mtime/`dist/`/越界符号链接/缺基线、锁 `ownerToken`、杀进程重启窗口 #1..#7、`continue_stage` 不绕过、`baselines/` 生命周期） |
-| **图编译器语料库** | `node tests/workflow-graph-corpus.test.mjs --seed 20261222` + `--replay gen-041` + 未知 ID | ✅ **104/104 + 21 + 40/40** | 含无成员 `human_gate` 往返；`--replay gen-041` exit 0，未知 ID exit 1 |
-| **官方全量集成测试** | `node tests/integration.test.mjs` | ✅ **Scenarios 0–35 + Bonus + EXE 冒烟/单实例** | 含 `34D-2` 打乱顺序 `work -> notify` 跨重启与 Scenario 35 `human_gate` 端到端 |
-| **Codex 历史独立脚本（20 份，只读）** | `P16-rounds` (8/8), `P161-recovery` (6/6), `P20-edge` (11/11), `P201-chain` (3/3), `P202-loop` (12/12), `P203-guard` (4/4), `P203-lineage` (3/3), `P21-identity` (2/2), `role-check` (4/4), `P21A-roles` (12/12), `P21A-freeze` (4/4), `P21A-claude-mcp` (4/4), `P21A-migration` (2/2), `P21A-migration-commit` (3/3), `P21B1-preflight` (8/8), `P21B1-semantics` (7/7), `P21B1-restart` (5/5), `P21B1-notify` (4/4), `P21B1-policy-extra` (13/13), `P21B1-regex-extra` (12/12) | ✅ **127/127 全通过（0 不一致）** | 零修改任何 Codex 脚本与断言 |
-| **隔离无头浏览器 QA** | 隔离新 V2 EXE (`#/run/<id>`) | ✅ **全部通过** | 验证审批卡片显示、退回生成新 `gateId`（`gate_b41b6c163554` → `gate_3118179b9bf7`）、批准完成、`clipboard_relay` 无门禁卡片隔离；0 控制台报错、0 HTTP 5xx |
+| **Codex B2 独立脚本（4 份，只读）** | `P21B2-gate` (`8/8`) + `P21B2-edges` (`8/8`) + `P21B2-crash` (`10/10`) + `P21B2-resume` (`3/3`) | ✅ **29/29 全通过（0 不一致）** | 覆盖 Window #8 尾节点 `completed`、中间节点 `completed`、`reject` `committed+preparing`、`>500` 条记录 `decision_recorded` 扫描 |
+| **P2.1-B2 全量专项套件** | `node tests/human-gate-b2.test.mjs` | ✅ **19/19 组通过** | 覆盖 `B2-01..B2-27` |
+| **图编译器语料库** | `node tests/workflow-graph-corpus.test.mjs --seed 20261222` | ✅ **104/104 + 21 + 40/40** | 含无成员 `human_gate` 往返 |
+| **官方全量集成测试** | `node tests/integration.test.mjs` | ✅ **Scenarios 0–35 + Bonus + EXE 冒烟/单实例** | 含 `34D-2` 与 Scenario 35 |
+| **隔离无头浏览器 QA** | 隔离新 V2 EXE | ✅ **全部通过** | 审批卡片（退回→新 `gateId`→批准完成、`clipboard_relay` 隔离）+ 旧版编辑器 `human_gate` 识别与退回边保留；0 控制台报错、0 HTTP 4xx/5xx |
 | **密钥扫描** | `git grep` + `dist/bundle.cjs` | ✅ **0 命中** | 未发现泄露凭据 |
 | **Codex 浏览器圆桌实测** | `AI-Combazation-P21A-ui.mjs`（`http://127.0.0.1:58036/#/home`） | ✅ **1/1 通过 (`Mismatches: 0/1`, 0 控制台/网络报错)** | 工作台三下拉默认显示 `qa-arch / qa-aud / qa-coord`，按序完成 `run_1e4d1eb23fd2` |
 | **图编译器语料库与确定性重放** | `node tests/workflow-graph-corpus.test.mjs --seed 20261222` | ✅ **104/104 合法 + 21 链 + 37/37 异常通过** | `gen-041` (`alt=true`) 单跑与全跑 SHA-256 一致（`c2af232980ce05da`）；未知/缺参 `--replay` 非零退出；演示缩减器与真实失败缩减已明确区分 |

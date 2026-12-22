@@ -6280,20 +6280,53 @@ export function revokeHumanGate(
 
 /**
  * Startup crash-recovery pass executed when Hub boots:
+ * - Scans ALL non-deleted runs (no 500-run truncation cap).
  * - Window #1 (`pending`): keep waiting_input, lock released, preserve original baselineSnapshotId.
  * - Windows #2–5 (`decision_recorded`): re-acquire lock & re-verify original basis via single-flight worker.
- * - Window #6 (`committed + preparing`): leave ready for recovery/continue_stage (guard stays armed!).
+ * - Window #6 (`committed + preparing` approve): resume through executePipeline Window #6 guard (never rebuild baseline).
+ * - Reject rework (`committed + preparing` loop_back): resume target rework step at committed round (no double deduction).
  * - Window #7 (`dispatched` + `running` nodeExecution): honest unknown outcome -> mark `failed`, NEVER auto-resend!
+ * - Window #8 (`running` + `stepPhase === 'completed'`): tail node -> finalize `completed`; intermediate -> advance next step (re-checking audit/test gate if audit step!).
  */
 export function recoverHumanGateRunsOnStartup(hub: Hub): void {
-  const runs = hub.store.listRuns(500, { includeDeleted: false });
+  const runs = hub.store.listRuns(Number.MAX_SAFE_INTEGER, { includeDeleted: false });
   const now = new Date().toISOString();
+  const launchResume = (runCopy: RunRecord, pipeline: PipelineConfig, stepIdx: number) => {
+    const abortController = new AbortController();
+    const completion = executePipeline(
+      hub,
+      runCopy,
+      pipeline,
+      {
+        pipelineId: pipeline.id,
+        input: runCopy.input,
+        initiatorAgentId: runCopy.initiatorAgentId,
+        projectId: runCopy.projectId,
+        workspaceDir: runCopy.workspaceDir,
+        testCommand: runCopy.testCommand,
+        includeGitDiff: true,
+        timeoutSec: runCopy.pipelineSnapshot?.policy.timeoutSec,
+      },
+      abortController,
+      hub.store.getSettings().defaultTimeoutSec,
+      stepIdx
+    );
+    hub.registerRunControl(runCopy.id, {
+      abortController,
+      paused: false,
+      resumeWaiters: [],
+      completionPromise: completion,
+    });
+    void completion.catch(() => {});
+  };
+
   for (const r of runs) {
     // Window #7: External call was dispatched before process crashed -> outcome unknown, NEVER auto-resend!
+    const hasRunningNodeExec = (r.nodeExecutions || []).some((e) => e.status === 'running');
     const hasDispatchedInFlight =
       r.status === 'running' &&
       r.continuationState?.stepPhase === 'dispatched' &&
-      (r.nodeExecutions || []).some((e) => e.status === 'running');
+      hasRunningNodeExec;
     if (hasDispatchedInFlight) {
       const updated = structuredClone(r);
       for (const exec of updated.nodeExecutions || []) {
@@ -6318,47 +6351,6 @@ export function recoverHumanGateRunsOnStartup(hub: Hub): void {
       continue;
     }
 
-    // Window #6: Committed approve gate interrupted before first downstream external dispatch -> resume through guard!
-    if (
-      r.status === 'running' &&
-      r.continuationState?.stepPhase === 'preparing' &&
-      r.continuationState?.approvedGateBasisRef &&
-      !r.continuationState.approvedGateBasisRef.verifiedBeforeDispatch
-    ) {
-      const pipeline = getRunFrozenPipeline(r);
-      const stepIdx = pipeline ? pipeline.steps.findIndex((s) => s.id === r.currentStepId) : -1;
-      if (pipeline && stepIdx >= 0) {
-        const abortController = new AbortController();
-        const runCopy = structuredClone(r);
-        const completion = executePipeline(
-          hub,
-          runCopy,
-          pipeline,
-          {
-            pipelineId: pipeline.id,
-            input: runCopy.input,
-            initiatorAgentId: runCopy.initiatorAgentId,
-            projectId: runCopy.projectId,
-            workspaceDir: runCopy.workspaceDir,
-            testCommand: runCopy.testCommand,
-            includeGitDiff: true,
-            timeoutSec: runCopy.pipelineSnapshot?.policy.timeoutSec,
-          },
-          abortController,
-          hub.store.getSettings().defaultTimeoutSec,
-          stepIdx
-        );
-        hub.registerRunControl(runCopy.id, {
-          abortController,
-          paused: false,
-          resumeWaiters: [],
-          completionPromise: completion,
-        });
-        void completion.catch(() => {});
-      }
-      continue;
-    }
-
     // Windows #2–5: Recorded uncommitted decision (not paused, not aborted) -> trigger single-flight re-lock + re-verify
     if (
       r.humanGate?.status === 'decision_recorded' &&
@@ -6367,6 +6359,124 @@ export function recoverHumanGateRunsOnStartup(hub: Hub): void {
       !isTerminalStatus(r.status)
     ) {
       void processRecordedGateDecision(hub, r.id, r.humanGate.gateId).catch(() => {});
+      continue;
+    }
+
+    // Window #8 (tail completed) & intermediate step completed (never re-run completed step, never skip audit/test gate!)
+    if (r.status === 'running' && r.continuationState?.stepPhase === 'completed' && !hasRunningNodeExec) {
+      const pipeline = getRunFrozenPipeline(r);
+      const stepIdx = pipeline ? pipeline.steps.findIndex((s) => s.id === r.currentStepId) : -1;
+      if (!pipeline || stepIdx < 0) continue;
+      const step = pipeline.steps[stepIdx];
+
+      if (step.stepType === 'audit') {
+        const caps = getRunCapabilities(r, pipeline);
+        const lastSnap = [...(r.roundSnapshots || [])]
+          .reverse()
+          .find((s) => s.stepId === step.id && s.round === r.round);
+        const stepTestCmd = resolveEffectiveTestCommand(caps, r, step);
+        const gate = evaluateCompletionGate({
+          run: r,
+          verdict: lastSnap?.verdict,
+          evidence: {
+            changedFiles: lastSnap?.changedFiles || [],
+            fileChanges: lastSnap?.fileChanges || {
+              added: [],
+              modified: [],
+              deleted: [],
+              preExisting: [],
+              preExistingModified: [],
+              totalProjectFiles: 0,
+              isGitRepo: false,
+            },
+            gitDiff: lastSnap?.gitDiff || '',
+            testResult: lastSnap?.testCommand
+              ? {
+                  command: lastSnap.testCommand,
+                  exitCode: lastSnap.testExitCode ?? 1,
+                  output: lastSnap.testOutput || '',
+                }
+              : undefined,
+            snapshot: {
+              rootDir: r.workspaceDir || '',
+              files: {},
+              isGitRepo: false,
+              gitDirtyPaths: [],
+              capturedAt: lastSnap?.timestamp || now,
+            },
+          },
+          requiresAuditVerdict: true,
+          requiresDeliverableFiles: caps.requiresDeliverableFiles,
+          effectiveTestCommand: stepTestCmd,
+        });
+        if (!lastSnap || lastSnap.verdict !== 'APPROVE' || !gate.passed) {
+          const updated = structuredClone(r);
+          updated.status = 'review_failed';
+          updated.waitingSource = undefined;
+          updated.error =
+            gate.reason || '进程重启前审计门禁结果未确认通过，已拦截自动推进，请人工核对处理。';
+          updated.delivery = buildDeliverySummary(hub, updated);
+          updated.stateRevision = (r.stateRevision ?? 0) + 1;
+          updated.updatedAt = now;
+          try {
+            hub.store.saveRun(updated);
+          } catch {
+            // Leave disk untouched if save fails
+          }
+          continue;
+        }
+      }
+
+      if (stepIdx + 1 >= pipeline.steps.length) {
+        const updated = structuredClone(r);
+        updated.status = 'completed';
+        updated.waitingSource = undefined;
+        updated.error = undefined;
+        updated.errorInfo = undefined;
+        const tailOut =
+          updated.continuationState?.prevOutput?.content ||
+          updated.continuationState?.stepOutputs?.[step.id]?.content;
+        if (tailOut) {
+          updated.finalOutput = tailOut;
+        }
+        updated.delivery = buildDeliverySummary(hub, updated);
+        updated.stateRevision = (r.stateRevision ?? 0) + 1;
+        updated.updatedAt = now;
+        try {
+          hub.store.saveRun(updated);
+        } catch {
+          // Leave disk untouched if save fails
+        }
+        continue;
+      }
+
+      const nextStep = pipeline.steps[stepIdx + 1];
+      const runCopy = structuredClone(r);
+      const cont = ensureContinuationState(runCopy);
+      runCopy.currentStepId = nextStep.id;
+      cont.currentStepId = nextStep.id;
+      cont.entryTransition = 'linear';
+      cont.actualPrevStepId = step.id;
+      cont.stepRetryCount = 0;
+      cont.stepPhase = 'preparing';
+      runCopy.stateRevision = (r.stateRevision ?? 0) + 1;
+      runCopy.updatedAt = now;
+      try {
+        hub.store.saveRun(runCopy);
+      } catch {
+        continue;
+      }
+      launchResume(runCopy, pipeline, stepIdx + 1);
+      continue;
+    }
+
+    // Window #6 (committed approve + preparing) & reject rework (committed reject + preparing, loop_back)
+    if (r.status === 'running' && r.continuationState?.stepPhase === 'preparing' && !hasRunningNodeExec) {
+      const pipeline = getRunFrozenPipeline(r);
+      const stepIdx = pipeline ? pipeline.steps.findIndex((s) => s.id === r.currentStepId) : -1;
+      if (pipeline && stepIdx >= 0) {
+        launchResume(structuredClone(r), pipeline, stepIdx);
+      }
     }
   }
 }

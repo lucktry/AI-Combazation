@@ -1129,6 +1129,133 @@ async function main() {
           rmDirSafe(ws);
         }
       });
+
+      // B2-27: Window #8 tail completed, intermediate dev completed -> human_gate, reject committed+preparing rework, and >500 runs decision_recorded scan
+      await runCase('B2-27', 'Window #8 tail completed, intermediate completed, reject rework resume, and >500 runs recovery', async () => {
+        const d = makeTempDir('comb-b2-27-data-');
+        const ws = makeTempDir('comb-b2-27-ws-');
+        const log27 = path.join(ws, 'calls27.log');
+        const ctrlDir = makeTempDir('comb-b2-27-ctrl-');
+        const ctrlLog = path.join(ctrlDir, 'calls.log');
+        let h = spawnHub(d);
+        try {
+          let u = await waitForUrl(h);
+          await setMockCliAgent(
+            u,
+            'r27-dev',
+            'R27Dev',
+            '开发者',
+            `const fs=require('fs'),p=require('path'); let s=''; process.stdin.on('data',c=>s+=c); process.stdin.on('end',()=>{ fs.appendFileSync(${JSON.stringify(ctrlLog)}, 'DEV:'+(s.includes('REJ27')?'R2':'R1')+'\\n'); fs.writeFileSync(p.join(process.cwd(),'art27.txt'),'V1'); console.log('DEV27_OUT'); });`
+          );
+          await setMockCliAgent(
+            u,
+            'r27-tail',
+            'R27Tail',
+            '通知',
+            `const fs=require('fs'); let s=''; process.stdin.on('data',c=>s+=c); process.stdin.on('end',()=>{ fs.appendFileSync(${JSON.stringify(ctrlLog)}, 'TAIL:'+(s.includes('APP27')?'OK':'NO')+'\\n'); console.log('TAIL27_OUT'); });`
+          );
+          await createPipeline(u, {
+            id: 'r27-wf',
+            name: 'R27',
+            purpose: 'custom',
+            defaultMaxRounds: 2,
+            defaultAutoFinalFix: false,
+            requiresDeliverableFiles: false,
+            steps: [
+              { id: 'dev', name: 'Dev', stepType: 'work', agentId: 'r27-dev', bindingMode: 'fixed', promptTemplate: '{{input}} {{prev_output}}' },
+              { id: 'gate', name: 'Gate', stepType: 'human_gate', promptTemplate: '', loopTargetStepId: 'dev', maxRounds: 2 },
+              { id: 'tail', name: 'Tail', stepType: 'notify', agentId: 'r27-tail', bindingMode: 'fixed', promptTemplate: '{{prev_output}}' },
+            ],
+          });
+
+          // 1) Window #8: tail step persisted completed before run.status='completed' -> restart completes WITHOUT re-running any step
+          const sW8 = await apiJson(u, '/api/runs', { method: 'POST', body: JSON.stringify({ pipelineId: 'r27-wf', input: 'w8', workspaceDir: ws }) });
+          const wW8 = await waitForStatus(u, sW8.data.run.id, 'waiting_input');
+          await apiJson(u, `/api/runs/${wW8.id}/gates/${wW8.humanGate.gateId}/decide`, { method: 'POST', body: JSON.stringify({ action: 'approve', note: 'APP27' }) });
+          await waitForStatus(u, wW8.id, 'completed');
+          await stopHub(h);
+          const pW8 = path.join(d, 'runs', `${wW8.id}.json`);
+          const recW8 = JSON.parse(fs.readFileSync(pW8, 'utf8'));
+          recW8.status = 'running';
+          recW8.currentStepId = 'tail';
+          recW8.continuationState.currentStepId = 'tail';
+          recW8.continuationState.stepPhase = 'completed';
+          fs.writeFileSync(pW8, JSON.stringify(recW8, null, 2));
+          fs.writeFileSync(ctrlLog, '', 'utf8');
+
+          // 2) Intermediate dev completed -> restart advances to gate WITHOUT re-running dev
+          const recUp = structuredClone(recW8);
+          recUp.id = 'run_b227_upstream';
+          recUp.status = 'running';
+          recUp.currentStepId = 'dev';
+          recUp.humanGate = undefined;
+          recUp.humanGateHistory = undefined;
+          recUp.waitingSource = undefined;
+          recUp.continuationState.currentStepId = 'dev';
+          recUp.continuationState.stepPhase = 'completed';
+          recUp.continuationState.approvedGateBasisRef = undefined;
+          fs.writeFileSync(path.join(d, 'runs', `${recUp.id}.json`), JSON.stringify(recUp, null, 2));
+
+          // 3) Reject committed + preparing (round=2, loop_back) -> restart runs dev round 2 with reject note and re-enters gate
+          const recRew = structuredClone(recW8);
+          recRew.id = 'run_b227_rework';
+          recRew.status = 'running';
+          recRew.round = 2;
+          recRew.currentStepId = 'dev';
+          recRew.waitingSource = undefined;
+          recRew.humanGate = { ...recW8.humanGate, gateId: 'gate_old_rej', status: 'committed', decision: { gateId: 'gate_old_rej', action: 'reject', note: 'REJ27', decidedBy: 'local-user', decidedAt: new Date().toISOString(), roundConsumed: true } };
+          recRew.continuationState.currentRound = 2;
+          recRew.continuationState.currentStepId = 'dev';
+          recRew.continuationState.entryTransition = 'loop_back';
+          recRew.continuationState.actualPrevStepId = 'gate';
+          recRew.continuationState.stepPhase = 'preparing';
+          recRew.continuationState.approvedGateBasisRef = undefined;
+          recRew.continuationState.prevOutput = { stepId: 'gate', round: 1, content: '【人工确认退回（local-user）】REJ27', sourceRunId: recRew.id, recordedAt: new Date().toISOString() };
+          fs.writeFileSync(path.join(d, 'runs', `${recRew.id}.json`), JSON.stringify(recRew, null, 2));
+
+          // 4) >500 newer completed runs hiding an older decision_recorded run
+          const sRec = structuredClone(wW8);
+          sRec.id = 'run_b227_old_rec';
+          sRec.status = 'waiting_input';
+          sRec.waitingSource = 'human_gate';
+          sRec.updatedAt = new Date(Date.now() - 60_000).toISOString();
+          sRec.humanGate = {
+            ...wW8.humanGate,
+            gateId: 'gate_old_rec',
+            status: 'decision_recorded',
+            decision: { gateId: 'gate_old_rec', action: 'approve', note: 'APP27', decidedBy: 'local-user', decidedAt: new Date().toISOString(), roundConsumed: false },
+          };
+          fs.writeFileSync(path.join(d, 'runs', `${sRec.id}.json`), JSON.stringify(sRec, null, 2));
+          for (let i = 0; i < 502; i++) {
+            const uid = `run_pad_${String(i).padStart(4, '0')}`;
+            const ts = new Date(Date.now() + 5000 + i).toISOString();
+            fs.writeFileSync(path.join(d, 'runs', `${uid}.json`), JSON.stringify({
+              id: uid, title: 'pad', input: 'pad', pipelineId: 'r27-wf', pipelineName: 'R27',
+              status: 'completed', updatedAt: ts, createdAt: ts, round: 1, maxRounds: 2,
+              logs: [], messages: [], sessions: {}, nodeExecutions: [], roundSnapshots: [],
+            }));
+          }
+
+          h = spawnHub(d);
+          u = await waitForUrl(h);
+          assert.equal((await waitForStatus(u, wW8.id, 'completed')).status, 'completed', 'Window #8 tail completed must finalize completed');
+          const upDone = await waitForStatus(u, recUp.id, 'waiting_input');
+          assert.equal(upDone.humanGate.status, 'pending', 'Intermediate dev completed must advance to human_gate');
+          const rewDone = await waitForStatus(u, recRew.id, 'waiting_input');
+          assert.equal(rewDone.round, 2, 'Reject rework must resume round 2');
+          assert.notEqual(rewDone.humanGate.gateId, 'gate_old_rej');
+          const oldRecDone = await waitForStatus(u, sRec.id, 'completed');
+          assert.equal(oldRecDone.status, 'completed', 'Older decision_recorded hidden behind 502 runs must still recover');
+          const lines = fs.readFileSync(ctrlLog, 'utf8').trim().split(/\r?\n/).filter(Boolean);
+          assert.deepEqual(lines.sort(), ['DEV:R2', 'TAIL:OK'], `Expected only rework DEV:R2 and old_rec TAIL:OK, got ${lines}`);
+        } finally {
+          await stopHub(h);
+          rmDirSafe(d);
+          rmDirSafe(ws);
+          rmDirSafe(ctrlDir);
+          void log27;
+        }
+      });
     } finally {
       await stopHub(mainHub);
       rmDirSafe(mainData);
