@@ -76,7 +76,8 @@ AI Combazation/
 │   ├── types.ts                 # 全量共享类型定义（Agent、Pipeline、Capabilities、Snapshot、NodeExecution、RunRecord、lastFailure）
 │   ├── errors.ts                # 领域错误定义（ValidationError）
 │   ├── role-resolution.ts       # P2.1-A 四级角色与成员解析器（task→workflow→project→global、只读/写入门禁、接管与总结成员解析）
-│   ├── workflow-graph.ts        # P2.1-B1 双向工作流图编译器（WorkflowGraph<->PipelineStep[] 无损往返、端口/拓扑/枚举/预算校验、元数据保留、单源预算同步、敏感字段脱敏 diff）
+│   ├── gate-artifact.ts         # P2.1-B2 人工门禁 fail-closed 工作区完整性校验器与独立 baselines/ 目录管理
+│   ├── workflow-graph.ts        # P2.1-B1/B2 双向工作流图编译器（WorkflowGraph<->PipelineStep[] 无损往返、human_gate 解锁、共享预算校验、敏感字段脱敏 diff）
 │   ├── store.ts                 # 本地 JSON 持久化存储（config.json、v2→v3 备份迁移、projects、runs/*.json、回收站软删除与兼容迁移）
 │   ├── orchestrator.ts          # 协作编排核心引擎（startPipelineRun、executePipeline、门禁校验、审计官接管收尾、retryRun、pause/resume/control）
 │   ├── pipeline-engine.ts       # P2.0 工作流引擎（目的推导、能力计算、静态校验、按节点冻结快照、双花括号模板渲染）

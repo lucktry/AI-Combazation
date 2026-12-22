@@ -1,6 +1,6 @@
 # AI Combazation 开发状态报告（DEVELOPMENT_STATUS）
 
-> 更新时间：2026-12-22 | 当前分支：`feat/v2-p2-1` | 最新功能/测试提交：`85a0a98` | 所属基线：P2.0.4 (`fea9f96`) → P2.1-A (`4bb00f7`, ✅ 已验收) → Release-Gate 文档 (`684faea`) → P2.1-B1 (`91d4074` → `e929691` → `930c6c2` → `1337461` → `f2b0c91` → `a33346c` → `6bd0759` → `85a0a98`, 提交 Codex 复验中)
+> 更新时间：2026-12-22 | 当前分支：`feat/v2-p2-1` | 所属基线：P2.0.4 (`fea9f96`) → P2.1-A (`4bb00f7`, ✅ 已验收) → Release-Gate 文档 (`684faea`) → P2.1-B1 (`f81081c`, ✅ 已验收) → P2.1-B2 设计 (`a891e57`, ✅ 已批准) → P2.1-B2 实现 (`a89fc9b` → `af92ff4` → `6253ba8`, 提交 Codex 独立复验中)
 
 ---
 
@@ -11,12 +11,13 @@
 | **当前分支** | `feat/v2-p2-1`（基于已验收基线 `fea9f96` 创建，原 `feat/v2-p2-0` 完整保留；已推送至 `origin/feat/v2-p2-1`） |
 | **P2.1-A 功能提交** | `9f90a8f` → `4bb00f7`（✅ 已通过 Codex 独立验收） |
 | **Release-Gate 安全规划提交** | `684faea5ece2c76402d7715026a1feed4fc68094` (`docs(security): add pre-release BYOK credential security and release isolation gate`) |
-| **P2.1-B1 第二轮复核修复提交** | `930c6c2`（正则空白保留）→ `1337461`（编辑器超时继承与恢复）→ `f2b0c91`（非审计 `onFailure=continue`）→ `a33346c`（语料库重放、Scenario 34 扩充与 B2 设计修订）→ `6bd0759`（`upsertPipeline` `replace: true` 防覆盖清空项）→ `85a0a98`（Scenario 34C/34F-2 断言与接口修正） |
-| **稳定前提基线** | `29db5ac` / `fea9f96`（P2.0.4）、`4bb00f7`（P2.1-A） |
+| **P2.1-B1 验收基线** | `f81081c` (✅ Codex 正式通过 `PASSED B1-f448c5ec-5`，137/137 独立核验) |
+| **P2.1-B2 设计与代码提交** | `40e7c6e` → `a891e57`（✅ 设计批准）→ `a89fc9b`（核心状态机/验证器/API）→ `af92ff4`（最小审批卡片 UI）→ `6253ba8`（锁/重放/retryRun 加固 + `B2-01..B2-26` + Scenario 35） |
+| **稳定前提基线** | `29db5ac` / `fea9f96`（P2.0.4）、`4bb00f7`（P2.1-A）、`f81081c`（P2.1-B1） |
 | **前期里程碑标签** | `v1.0.0` (`1f1db90`)、`v2.0-p1.6.2` (`2839c11`)（P2.0.2–P2.1 暂未创建稳定标签或公开发布，待 Release-Gate 与全阶段验收） |
 | **V2 单文件产物** | `dist/ai-combazation-v2.exe` |
-| **产物大小 / SHA-256** | `95,055,360` 字节（90.65 MB） / `84F212047FA47592F1FE39D073B98855794A1E03DA93A98AAF88DE5B4613BD49` |
-| **本机 Hub 运行状态** | 未改动默认 `18765` Hub 与宿主 `--mcp-stdio` 进程；全部测试与浏览器验收均在独立 `--port` / `--data-dir` 隔离运行 |
+| **产物大小 / SHA-256** | `95,136,256` 字节（90.73 MB） / `D6156CD305C1965627787B1724FD351245FF1284CAA7EA2DC0E774C67E57BADD` |
+| **本机 Hub 运行状态** | 未改动默认 `18765` Hub、试用 `18800` Hub 与宿主 `--mcp-stdio` 进程；全部测试与浏览器验收均在独立 `--port` / `--data-dir` 隔离运行 |
 
 ---
 
@@ -36,7 +37,8 @@
 | **P2.0.3 审计退回游标与轮次配额修复** | `fd1e342` (✅ 已完成) | 在 `RunContinuationState` 持久化运行态游标（`currentRound`、`currentStepId`、`entryTransition`、`actualPrevStepId`、`stepRetryCount`），统一恢复审计退回后的实际前驱 `{{prev_output}}`、`{{last_audit}}` 与真实轮次上限，区分单步重试与返工轮次 |
 | **P2.0.4 执行状态与恢复上下文隔离** | `29db5ac` / `fea9f96` (✅ Codex 已验收放行) | 节点进入原子化持久化（`commitStepEntry` + `stepPhase`）、`executionScopeId` / `runOrigin` 隔离上下文与游标一致性校验 |
 | **P2.1-A 角色自由分配与厂商解耦** | `4bb00f7` (✅ **Codex 正式验收通过**) | 独立统筹师/架构师自由分配、互换与兼任；四级解析（`单步覆盖→任务→模板→项目→全局`）；内置圆桌主角色键优先与失效阻断；克隆失效 fail-fast 400；严格只读与传统模拟审计区分；冻结空提示词/未指定模型/未指定推理强度/真实能力；准备阶段失败精确归因（`lastFailure`）与换人弹窗修复；原子写删校验 v2→v3 备份防覆盖 |
-| **P2.1-B1 双向工作流图编译器（含 5h 加固）** | `91d4074` → `13edb89` (**✅ 专项预检 8/8 + 74/74 + 1/1 UI + 4/4 MCP + Scenarios 0–34 全通过，待 Codex 独立复验**) | 平铺 `WorkflowGraph` 与确定性编译/反编译（[src/workflow-graph.ts](file:///I:/Antigravity/Antigravity%20Project/AI%20Combazation/src/workflow-graph.ts)）；旧编辑器 `steps` 保存保留 `viewport`/自定义 `start`/`end`/连线 ID 与自定义标签；纯预算 `PUT` 单源同步与冲突 400；规范化前原始枚举/类型严格校验（`bindingMode`/`onFailure`/`purpose`）；双输入冲突统一（`compile-graph` 400、`validate` 200 `valid:false`、`POST`/`PUT` 400，敏感/长文本 diff 脱敏）；104 合法 + 37 异常种子语料库（[workflow-graph-corpus.test.mjs](file:///I:/Antigravity/Antigravity%20Project/AI%20Combazation/tests/workflow-graph-corpus.test.mjs)）；**Scenario 33–34**；P2.1-B2 设计稿（[P2.1-B2-HUMAN-GATE-DESIGN.md](file:///I:/Antigravity/Antigravity%20Project/AI%20Combazation/docs/P2.1-B2-HUMAN-GATE-DESIGN.md)） |
+| **P2.1-B1 双向工作流图编译器（含 5h 加固）** | `f81081c` (✅ **Codex 正式验收通过 `PASSED B1-f448c5ec-5`**) | 平铺 `WorkflowGraph` 与确定性编译/反编译（[src/workflow-graph.ts](file:///I:/Antigravity/Antigravity%20Project/AI%20Combazation/src/workflow-graph.ts)）；旧编辑器 `steps` 保存保留 `viewport`/自定义 `start`/`end`/连线 ID 与自定义标签；纯预算 `PUT` 单源同步与冲突 400；规范化前原始枚举/类型严格校验；双输入冲突统一（敏感/长文本 diff 脱敏）；语料库与 Scenarios 0–34 全通过 |
+| **P2.1-B2 人工确认与崩溃恢复（`human_gate`）** | `a89fc9b` → `af92ff4` → `6253ba8` (**✅ B2 18/18 组 + Scenarios 0–35 + 20 份 Codex 历史脚本 127/127 + 隔离浏览器 QA 全通过，待 Codex 独立复验**) | 无成员 `human_gate` 解锁与共享预算校验；[src/gate-artifact.ts](file:///I:/Antigravity/Antigravity%20Project/AI%20Combazation/src/gate-artifact.ts) 全量流式 SHA-256 校验（含 `dist/`、防越界符号链接、`baselines/` 独立目录）；`store.saveRun` 落盘优先与 `fsync`；`activeGateWorkers` 单飞 + 严格 `ownerToken` 锁保护；11 级决策优先级与 `revoke`；窗口 #1..#7 重启恢复（#6 原子 `verifiedBeforeDispatch`、#7 `interrupted_unknown_outcome` 禁止自动重发）；收尾终审通过继续推进下游；最小前端审批卡片与非门禁 `waiting_input` 隔离 |
 
 ---
 
@@ -109,15 +111,18 @@
 
 ---
 
-## 8. 最新实测验证结果（对应 `85a0a98` 与当前 V2 EXE `84F21204...`）
+## 8. 最新实测验证结果（对应 P2.1-B2 `6253ba8` 与 V2 EXE `D6156CD3...`）
 
 | 验证项 | 命令 / 对象 | 结果 | 详情 |
 |---|---|---|---|
 | **TypeScript 类型检查** | `npx.cmd tsc --noEmit` | ✅ **0 错误** | 覆盖全部 `src/**/*.ts` |
-| **JS 语法检查** | `node --check web/app.js; tests/integration.test.mjs; tests/workflow-graph-corpus.test.mjs` | ✅ **通过** | 全部 exit 0 |
-| **Codex B1 全部专项脚本（4 份）** | `P21B1-preflight` (8/8) + `P21B1-semantics` (7/7) + `P21B1-restart` (5/5) + `P21B1-ui-inherit` (3/3) | ✅ **23/23 全通过** | 零修改任何 Codex 脚本与断言；`ui-inherit` 浏览器原样保存保持 `v1`、`123s` 继承、`0` 报错 |
-| **Codex 历史独立脚本（13 份）** | `P21A-migration` (2/2) + `P21A-migration-commit` (3/3) + `P21A-roles` (12/12) + `P21A-freeze` (4/4) + `P21-identity` (2/2) + `role-check` (4/4) + `P203-guard` (4/4) + `P203-lineage` (3/3) + `P202-loop` (12/12) + `P201-chain` (3/3) + `P20-edge` (11/11) + `P16-rounds` (8/8) + `P161-recovery` (6/6) | ✅ **74/74 全通过** | 与上项及 MCP 4/4 合计自动化脚本 **98/98** |
-| **Codex Claude MCP 模拟验证** | `AI-Combazation-P21A-claude-mcp.mjs` | ✅ **4/4 通过 (`Mismatches: 0/4`)** | 仍如实记录 `reported client Gemini 4`（归入 P2.1.1 清理） |
+| **JS 语法检查** | `node --check web/app.js; tests/human-gate-b2.test.mjs; tests/workflow-graph-corpus.test.mjs; tests/integration.test.mjs` | ✅ **通过** | 全部 exit 0 |
+| **P2.1-B2 全量专项套件** | `node tests/human-gate-b2.test.mjs` | ✅ **18/18 组通过** | 覆盖 `B2-01..B2-26`（含 EIO、同大小同 mtime/`dist/`/越界符号链接/缺基线、锁 `ownerToken`、杀进程重启窗口 #1..#7、`continue_stage` 不绕过、`baselines/` 生命周期） |
+| **图编译器语料库** | `node tests/workflow-graph-corpus.test.mjs --seed 20261222` + `--replay gen-041` + 未知 ID | ✅ **104/104 + 21 + 40/40** | 含无成员 `human_gate` 往返；`--replay gen-041` exit 0，未知 ID exit 1 |
+| **官方全量集成测试** | `node tests/integration.test.mjs` | ✅ **Scenarios 0–35 + Bonus + EXE 冒烟/单实例** | 含 `34D-2` 打乱顺序 `work -> notify` 跨重启与 Scenario 35 `human_gate` 端到端 |
+| **Codex 历史独立脚本（20 份，只读）** | `P16-rounds` (8/8), `P161-recovery` (6/6), `P20-edge` (11/11), `P201-chain` (3/3), `P202-loop` (12/12), `P203-guard` (4/4), `P203-lineage` (3/3), `P21-identity` (2/2), `role-check` (4/4), `P21A-roles` (12/12), `P21A-freeze` (4/4), `P21A-claude-mcp` (4/4), `P21A-migration` (2/2), `P21A-migration-commit` (3/3), `P21B1-preflight` (8/8), `P21B1-semantics` (7/7), `P21B1-restart` (5/5), `P21B1-notify` (4/4), `P21B1-policy-extra` (13/13), `P21B1-regex-extra` (12/12) | ✅ **127/127 全通过（0 不一致）** | 零修改任何 Codex 脚本与断言 |
+| **隔离无头浏览器 QA** | 隔离新 V2 EXE (`#/run/<id>`) | ✅ **全部通过** | 验证审批卡片显示、退回生成新 `gateId`（`gate_b41b6c163554` → `gate_3118179b9bf7`）、批准完成、`clipboard_relay` 无门禁卡片隔离；0 控制台报错、0 HTTP 5xx |
+| **密钥扫描** | `git grep` + `dist/bundle.cjs` | ✅ **0 命中** | 未发现泄露凭据 |
 | **Codex 浏览器圆桌实测** | `AI-Combazation-P21A-ui.mjs`（`http://127.0.0.1:58036/#/home`） | ✅ **1/1 通过 (`Mismatches: 0/1`, 0 控制台/网络报错)** | 工作台三下拉默认显示 `qa-arch / qa-aud / qa-coord`，按序完成 `run_1e4d1eb23fd2` |
 | **图编译器语料库与确定性重放** | `node tests/workflow-graph-corpus.test.mjs --seed 20261222` | ✅ **104/104 合法 + 21 链 + 37/37 异常通过** | `gen-041` (`alt=true`) 单跑与全跑 SHA-256 一致（`c2af232980ce05da`）；未知/缺参 `--replay` 非零退出；演示缩减器与真实失败缩减已明确区分 |
 | **项目集成回归测试** | `node tests/integration.test.mjs` | ✅ **Scenarios 0–34 + Bonus + EXE 冒烟与单实例全通过** | Scenario 34 已强化 `34C` 双端全量比对、`34D` 真跨重启失败恢复、`34F` 正则空白/全局超时继承与 `null` 恢复/`onFailure` 三态/旧校验对照 |

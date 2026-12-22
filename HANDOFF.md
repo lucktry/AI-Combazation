@@ -15,8 +15,8 @@
    git status; git log --oneline -n 5
    ```
 3. **当前所处卡点说明**：
-   - **P2.1-A 已正式通过 Codex 独立验收（`4bb00f7`）；全平台凭据安全与发布隔离前置阶段已独立入库（`684faea`）；P2.1-B1 第二轮复核修复已完成（正则空白保留、编辑器超时继承与 `null` 恢复、`upsertPipeline` `replace: true`、非审计 `onFailure=continue`、确定性重放、真跨重启 Scenario 34D/34F、B2 设计稿修订），Codex 17 份自动脚本 98/98、`ui-inherit` 3/3、圆桌 UI 1/1、语料库 104+37 与 Scenarios 0–34 全通过**（`feat/v2-p2-1`，最新提交 `85a0a98`，V2 EXE 大小 `95,055,360` 字节，SHA-256 `84F212047FA47592F1FE39D073B98855794A1E03DA93A98AAF88DE5B4613BD49`）。
-   - **暂勿直接开工 P2.1-B2、C 或 Claude 适配，暂不创建稳定标签或公开发布**，等待 Codex 通过 `AI-Combazation-协作.md` 复验通过后再按 **P2.1-B2（设计稿见 [P2.1-B2-HUMAN-GATE-DESIGN.md](file:///I:/Antigravity/Antigravity%20Project/AI%20Combazation/docs/P2.1-B2-HUMAN-GATE-DESIGN.md)）→ P2.1-C → P2.1-D → P2.1.1 → Release-Gate** 推进。
+   - **P2.1-A 已通过（`4bb00f7`）；P2.1-B1 已通过 Codex 正式验收（`f81081c`，`PASSED B1-f448c5ec-5`）；P2.1-B2 设计已批准（`a891e57`），Stage 2 实现已完成（`a89fc9b` → `af92ff4` → `6253ba8`），`B2-01..B2-26` 全 18 组、语料库 `104+21+40`、Scenarios `0–35` + EXE 冒烟/单实例、20 份历史 Codex 独立脚本 `127/127`、隔离浏览器审批卡片 QA 及密钥扫描全部通过**（`feat/v2-p2-1`，V2 EXE 大小 `95,136,256` 字节，SHA-256 `D6156CD305C1965627787B1724FD351245FF1284CAA7EA2DC0E774C67E57BADD`）。
+   - **暂勿直接开工 P2.1-C、P2.1.1 或创建稳定标签/公开发布**，等待 Codex 通过 `AI-Combazation-协作.md` 完成 B2 独立验收后再推进 **P2.1-C → P2.1-D → P2.1.1 → Release-Gate**。
 
 ---
 
@@ -27,7 +27,8 @@
 | [src/types.ts](file:///I:/Antigravity/Antigravity%20Project/AI%20Combazation/src/types.ts) | 核心数据模型：`AgentConfig`、`PipelineConfig`、`PipelineStep`、`PipelineCapabilities`、`SnapshotAgentBinding`、`RunLastFailure`、`PipelineRunSnapshot`、`NodeExecutionRecord`、`PersistedStepOutput`、`RunContinuationState`、`WorkflowGraph`、`RunRecord`、`FinalizationRoundRecord` |
 | [src/errors.ts](file:///I:/Antigravity/Antigravity%20Project/AI%20Combazation/src/errors.ts) | `ValidationError` 领域校验异常（400/409 状态区分） |
 | [src/role-resolution.ts](file:///I:/Antigravity/Antigravity%20Project/AI%20Combazation/src/role-resolution.ts) | **P2.1-A 核心**：四级解析（`单步覆盖→任务角色→模板→项目→全局`）、`legacy`/`fixed`/`role` 三绑定模式、`isStrictReadOnlyStep`、`resolveTakeoverAuditorId`、`assertTakeoverWriteCapable`、`resolveSummarizerAgentId` |
-| [src/workflow-graph.ts](file:///I:/Antigravity/Antigravity%20Project/AI%20Combazation/src/workflow-graph.ts) | **P2.1-B1 核心**：`validateRawWorkflowGraphInput`、`compileWorkflowGraphToSteps`、`decompileStepsToWorkflowGraph`、`syncWorkflowGraphFromSteps`、`syncWorkflowGraphBudget`、`arePipelineStepsSemanticallyEqual`（敏感/长文本字段脱敏 diff）、`isLayoutOnlyPipelineUpdate` |
+| [src/gate-artifact.ts](file:///I:/Antigravity/Antigravity%20Project/AI%20Combazation/src/gate-artifact.ts) | **P2.1-B2 核心**：`human_gate` 专属 fail-closed 完整性校验（全量流式 SHA-256 含 `dist/`、`lstatSync` 防越界符号链接、`writeFileAtomicFsync`、`<dataDir>/baselines/` 独立目录生命周期） |
+| [src/workflow-graph.ts](file:///I:/Antigravity/Antigravity%20Project/AI%20Combazation/src/workflow-graph.ts) | **P2.1-B1/B2 核心**：`validateRawWorkflowGraphInput`、`compileWorkflowGraphToSteps`、`decompileStepsToWorkflowGraph`（已解锁无成员 `human_gate` 与共享预算校验）、`syncWorkflowGraphFromSteps`、`syncWorkflowGraphBudget` |
 | [src/pipeline-engine.ts](file:///I:/Antigravity/Antigravity%20Project/AI%20Combazation/src/pipeline-engine.ts) | `validateRawPipelineInput`、`inferPipelinePurpose`、`computePipelineCapabilities`、`normalizePipelineConfig`（保留 `graph` 与旧版 `bindingMode: undefined`、不吞没显式预算冲突）、`validatePipelineDefinition`（联动图校验与冲突检测）、`buildPipelineRunSnapshot`、`renderTemplate`、`getRunCapabilities` |
 | [src/orchestrator.ts](file:///I:/Antigravity/Antigravity%20Project/AI%20Combazation/src/orchestrator.ts) | `startPipelineRun`（单次解析+冻结）、`executePipeline`（`commitStepEntry` + `recordLastFailure` + 按 `agentId::stepId::ro|rw` 隔离会话）、`resolveEffectiveTestCommand`、`evaluateCompletionGate`、`resolveFrozenStepAgent`、`runFinalizationLoop`、`takeoverRun`、`retryRun`、`summarizeRunCollaboration`、`formatRunAsMarkdown` |
 | [src/server.ts](file:///I:/Antigravity/Antigravity%20Project/AI%20Combazation/src/server.ts) | REST API & WebSocket 服务。含 `POST /api/pipelines/resolve-bindings`、兼容物化 `POST /api/pipelines/:id/clone`、成员/工作流 **`PUT`** 路由、`/mcp` 与脱敏 `sanitizeAgentForClient` |

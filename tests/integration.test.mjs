@@ -6032,7 +6032,7 @@ process.stdin.on('end',()=>{
         };
         await setMockCliAgent(baseUrl, 'p35-dev', 'P35Dev', '开发者', `const fs=require('fs'); const p=require('path'); let s=''; process.stdin.on('data',c=>s+=c); process.stdin.on('end',()=>{ fs.appendFileSync(${JSON.stringify(log35)}, 'DEV:'+(s.includes('FIX_THIS')?'REJ':'INIT')+'\\n'); fs.writeFileSync(p.join(process.cwd(),'artifact.txt'), s.includes('FIX_THIS')?'v2':'v1'); console.log('DEV_OUT_'+(s.includes('FIX_THIS')?'V2':'V1')); });`);
         await setMockCliAgent(baseUrl, 'p35-aud', 'P35Aud', '审计官', `require('fs').appendFileSync(${JSON.stringify(log35)}, 'AUD\\n'); console.log('[VERDICT: APPROVE] AUD_OK');`);
-        await setMockCliAgent(baseUrl, 'p35-ntf', 'P35Ntf', '通知', `const fs=require('fs'); let s=''; process.stdin.on('data',c=>s+=c); process.stdin.on('end',()=>{ fs.appendFileSync(${JSON.stringify(log35)}, 'NTF:'+s.includes('DEV_OUT_V2')+':'+s.includes('SHIP_NOTE')+'\\n'); console.log('NTF_OK'); });`);
+        await setMockCliAgent(baseUrl, 'p35-ntf', 'P35Ntf', '通知', `const fs=require('fs'); let s=''; process.stdin.on('data',c=>s+=c); process.stdin.on('end',()=>{ fs.appendFileSync(${JSON.stringify(log35)}, 'NTF:'+s.includes('AUD_OK')+':'+s.includes('DEV_OUT_V2')+':'+s.includes('SHIP_NOTE')+'\\n'); console.log('NTF_OK'); });`);
 
         const p35 = await apiJson(baseUrl, '/api/pipelines', {
           method: 'POST',
@@ -6047,7 +6047,7 @@ process.stdin.on('end',()=>{
               { id: 'dev', name: '开发', stepType: 'work', agentId: 'p35-dev', bindingMode: 'fixed', promptTemplate: 'DEV {{input}} {{prev_output}}' },
               { id: 'aud', name: '审计', stepType: 'audit', agentId: 'p35-aud', bindingMode: 'fixed', promptTemplate: 'AUD {{prev_output}}' },
               { id: 'gate', name: '人工确认', stepType: 'human_gate', promptTemplate: '', loopTargetStepId: 'dev', maxRounds: 3 },
-              { id: 'ntf', name: '交付通知', stepType: 'notify', agentId: 'p35-ntf', bindingMode: 'fixed', promptTemplate: 'NTF {{prev_output}} | {{last_audit}}' },
+              { id: 'ntf', name: '交付通知', stepType: 'notify', agentId: 'p35-ntf', bindingMode: 'fixed', promptTemplate: 'NTF {{prev_output}} | DEV={{step.dev.output}} | {{last_audit}}' },
             ],
           }),
         });
@@ -6088,7 +6088,7 @@ process.stdin.on('end',()=>{
         assert.equal(r35Done.status, 'completed');
         assert.deepEqual(
           fs.readFileSync(log35, 'utf8').trim().split(/\r?\n/),
-          ['DEV:INIT', 'AUD', 'DEV:REJ', 'AUD', 'NTF:true:true']
+          ['DEV:INIT', 'AUD', 'DEV:REJ', 'AUD', 'NTF:true:true:true']
         );
 
         // 2) Mutate workspace while waiting at human_gate -> approve invalidated -> replay returns 409 gate_invalidated

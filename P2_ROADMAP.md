@@ -1,6 +1,6 @@
 # AI Combazation P2 演进路线图与设计规范（P2_ROADMAP）
 
-> 说明：P2 总体方案与分段节奏已根据 Codex 独立审查（`AI-Combazation-P21-review-fea9f96.md`）修订：P2.0.4 稳定基线保留于 `feat/v2-p2-0` (`fea9f96`)；P2.1 拆分为 **P2.1-A → P2.1-B1 → P2.1-B2 → P2.1-C → P2.1-D**，后续接 **P2.1.1 → P2.2 → P2.3 → P2.4 → Release-Gate**。**当前 P2.1-A 已通过验收（`4bb00f7`），P2.1-B1 图编译器及第二轮复核修复已全部完成（`85a0a98`），正通过本地协作板等待 Codex 独立复验后方可启动 P2.1-B2。**
+> 说明：P2 总体方案与分段节奏已根据 Codex 独立审查（`AI-Combazation-P21-review-fea9f96.md`）修订：P2.0.4 稳定基线保留于 `feat/v2-p2-0` (`fea9f96`)；P2.1 拆分为 **P2.1-A → P2.1-B1 → P2.1-B2 → P2.1-C → P2.1-D**，后续接 **P2.1.1 → P2.2 → P2.3 → P2.4 → Release-Gate**。**当前 P2.1-A（`4bb00f7`）与 P2.1-B1（`f81081c`）均已验收通过；P2.1-B2 设计已批准（`a891e57`）、Stage 2 实现与全量验证已完成（`a89fc9b` → `af92ff4` → `6253ba8`），等待 Codex 独立复验后方可启动 P2.1-C。**
 
 ---
 
@@ -43,7 +43,7 @@
 
 #### P2.1-B1 与 P2.1-B2：图编译器与人工确认机制
 
-- **P2.1-B1（工作流双向图编译器 — ✅ 已完成第二轮复核修复 `85a0a98`，提交 Codex 复验中）**：
+- **P2.1-B1（工作流双向图编译器 — ✅ Codex 正式验收通过 `f81081c`）**：
   - **单一平铺节点结构**（[src/types.ts](file:///I:/Antigravity/Antigravity%20Project/AI%20Combazation/src/types.ts)）：`WorkflowGraph`（`schemaVersion: 1`、`viewport?`、`nodes[]`、`edges[]`）；可执行节点采用与 `PipelineStep` 对齐的平铺字段（`work`/`audit`/`notify` 含 `agentId`、`bindingMode` 区分 `undefined`/`fixed`/`role`、`roleSlot`、`promptTemplate`、`modelOverride`、`reasoningEffortOverride`、`systemPromptOverride`、`timeoutSec`、`testCommand`、`readOnly`、`strictReadOnly`、`onFailure`、`approvePattern`、`rejectPattern`、`auditFormatRetryLimit`、`maxRounds`）。
   - **合法端口与拓扑规则**（[src/workflow-graph.ts](file:///I:/Antigravity/Antigravity%20Project/AI%20Combazation/src/workflow-graph.ts)）：唯一 `start`（无入边、1 条 `out` 出边）、唯一 `end`（无出边、正向入度 1）、`work`/`notify`（仅 `out` 出口）、`audit`（仅 `approve` 必选 + 至多 1 条 `reject` 退回连线）；目标端口固定为 `'in'`；拒绝重名/保留 ID 冲突（Executable 禁止 `start`/`end`/`__start__`/`__end__`/`init`/`hub`/`human`/`system`/`auditor-fix`/`final-audit`）、悬空边、非法分支（`fan-out > 1`）、非法汇入（`fan-in > 1`）、不可达节点、正向死循环、向下游退回以及超过 1 组退回回路；`human_gate` 在编译、校验及 `startPipelineRun` 运行前一律返回 HTTP 400 明确拒绝，绝不静默跳过。
   - **原始枚举/类型前置校验**（`validateRawWorkflowGraphInput` + `validateRawPipelineInput`）：在规范化之前严格拦截非法 `bindingMode`（如 `'fixd'`、`''`、非字符串；省略 `undefined` 保持 `legacy`）、非法 `onFailure`（仅 `'fail' | 'review_failed' | 'continue'`）、非法 `purpose`（仅 `'code_dev' | 'roundtable' | 'code_review' | 'single_ai' | 'custom'`）、越界整数与无效正则。
@@ -53,7 +53,7 @@
     - 仅 `graph` 更新：强制 `expectedRevision`（缺失 400、并发或陈旧值 409 且失败不改写）；纯布局或无语义变更保存仅递增 `revision` 保持执行 `version` 不变（`layoutOnly: true`），语义变更同时递增 `version` 与 `revision`。
     - `graph` 与 `steps` 同传冲突：`/api/pipelines/compile-graph` 返回 **HTTP 400**（`valid: false`），`/api/pipelines/validate` 返回 **HTTP 200**（`valid: false`），`POST`/`PUT` 返回 **HTTP 400**；差异报告对 `promptTemplate` / `systemPromptOverride` / `testCommand` 脱敏不回显长文或敏感正文。
   - **无损反编译保护与语料库**：支持 4 个内置模板及兼容的旧自定义线性模板 `steps → graph → steps` 无损往返与 `bindingMode: undefined` 保留；无法无损表达时（如 `work` 携带 `loopTargetStepId`、多回路或无界环）直接报错拒绝。自动化语料库见 [tests/workflow-graph-corpus.test.mjs](file:///I:/Antigravity/Antigravity%20Project/AI%20Combazation/tests/workflow-graph-corpus.test.mjs)（`104` 合法 + `37` 异常、最小化复现器与 5/20/50/100 节点性能基准）。
-- **P2.1-B2（人工确认 `human_gate` 与重启恢复 — 📝 详细技术设计已就绪 [P2.1-B2-HUMAN-GATE-DESIGN.md](file:///I:/Antigravity/Antigravity%20Project/AI%20Combazation/docs/P2.1-B2-HUMAN-GATE-DESIGN.md)，未启动运行代码开发）**：
+- **P2.1-B2（人工确认 `human_gate` 与崩溃恢复 — ✅ 实现与全量自测已完成 `6253ba8`，设计见 [P2.1-B2-HUMAN-GATE-DESIGN.md](file:///I:/Antigravity/Antigravity%20Project/AI%20Combazation/docs/P2.1-B2-HUMAN-GATE-DESIGN.md)，待 Codex 独立复验）**：
   - **收尾不绕过下游节点**：审计官接管修复并独立终审通过后（或手动接管复审通过后），必须沿着工作流图的审计「通过出口」继续推进至下游 `human_gate` / `notify` / `end`，不得直接跳过而返回 `completed`；强制人工放行需显式记录授权轨迹且不得伪装成自动通过。
   - **释放锁后重校验成果**：等待 `human_gate` 期间释放工作区目录锁并记录基线引用、待确认时文件哈希状态、最新测试结果及审计对应版本；重新加锁后核验，若文件已发生外部变更则作废旧批准，要求重新审计或测试。
   - **单次决策幂等与游标输出分离**：每次进入门禁生成新 `gateId`，加锁/校验并持久化后再唤醒下游，并发重复提交幂等只推进一次，冲突动作/不同批注返回 409；区分 `gateId` 决策游标与稳定 `stepId` 模板输出，保留人工批注真实来源不伪造审计结论。
