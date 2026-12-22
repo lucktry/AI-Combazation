@@ -2851,6 +2851,27 @@ pre,
   box-shadow: 0 0 0 2px var(--primary-soft);
 }
 
+.wfc-member-btn[draggable="true"] {
+  cursor: grab;
+}
+
+.wfc-member-btn.dragging {
+  opacity: 0.55;
+}
+
+.wfc-node.drop-target {
+  border-color: var(--primary);
+  background: var(--primary-soft);
+  box-shadow: 0 0 0 3px var(--primary-soft);
+  transform: scale(1.03);
+  transition: transform 0.1s ease, border-color 0.1s ease;
+}
+
+.wfc-node.drop-invalid {
+  border-color: var(--error);
+  opacity: 0.7;
+}
+
 .wfc-node-head {
   display: flex;
   align-items: center;

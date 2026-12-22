@@ -163,6 +163,7 @@
     let ctx = null; // active canvas editor state
     let validateTimer = null;
     let dragState = null;
+    let draggingMemberId = null;
 
     function pushHistory() {
       if (!ctx) return;
@@ -547,6 +548,9 @@
               style="left:${Number(n.position?.x) || 0}px;top:${Number(n.position?.y) || 0}px;"
               onmousedown="window.workflowCanvas.onNodeMouseDown(event, '${esc(n.id)}')"
               onclick="window.workflowCanvas.selectNode('${esc(n.id)}')"
+              ondragover="window.workflowCanvas.onNodeDragOver(event, '${esc(n.id)}')"
+              ondragleave="window.workflowCanvas.onNodeDragLeave(event, '${esc(n.id)}')"
+              ondrop="window.workflowCanvas.onNodeDrop(event, '${esc(n.id)}')"
             >
               ${n.kind !== 'start' ? `<div class="wfc-port wfc-port-in" data-port="in" title="拖到这里连接" onmousedown="event.stopPropagation();event.preventDefault()" onclick="event.stopPropagation()" onmouseup="window.workflowCanvas.onPortMouseUp(event, '${esc(n.id)}', 'in')"></div>` : ''}
               <div class="wfc-node-head">
@@ -602,11 +606,11 @@
                   )
                   .join('')}
               </div>
-              <div class="wfc-left-title" style="margin-top:14px;">点一下成员直接加入流程</div>
+              <div class="wfc-left-title" style="margin-top:14px;">拖拽成员到卡片换人 · 点击直接加入</div>
               <div class="wfc-members">
                 ${agents
                   .map(
-                    (a) => `<button type="button" class="wfc-member-btn" onclick="window.workflowCanvas.addMemberNode('${esc(a.id)}')">
+                    (a) => `<button type="button" class="wfc-member-btn" draggable="true" data-agent-id="${esc(a.id)}" ondragstart="window.workflowCanvas.onMemberDragStart(event, '${esc(a.id)}')" ondragend="window.workflowCanvas.onMemberDragEnd(event)" onclick="window.workflowCanvas.addMemberNode('${esc(a.id)}')">
                       <span class="truncate"><strong>${esc(a.name)}</strong></span>
                       <span class="subtle" style="font-size:11px;">${esc(a.adapter === 'file_relay' ? '共享文件' : a.adapter === 'cli' ? (a.config?.cliPreset || 'cli') : a.adapter)}</span>
                     </button>`
@@ -614,7 +618,7 @@
                   .join('')}
               </div>
             </div>
-            <div class="wfc-center" id="wfcStageWrap" onmousemove="window.workflowCanvas.onStageMouseMove(event)" onmouseup="window.workflowCanvas.onStageMouseUp(event)">
+            <div class="wfc-center" id="wfcStageWrap" onmousemove="window.workflowCanvas.onStageMouseMove(event)" onmouseup="window.workflowCanvas.onStageMouseUp(event)" ondragover="window.workflowCanvas.onStageDragOver(event)" ondrop="window.workflowCanvas.onStageDrop(event)">
               <div class="wfc-stage" id="wfcStage" style="transform:scale(${zoom});transform-origin:0 0;">
                 ${buildEdgesSvg()}
                 ${nodesHtml}
@@ -996,6 +1000,93 @@
       scheduleValidate();
     }
 
+    function clearMemberDropStyles() {
+      document.querySelectorAll('.wfc-node.drop-target, .wfc-node.drop-invalid').forEach((el) => {
+        el.classList.remove('drop-target', 'drop-invalid');
+      });
+    }
+
+    function onMemberDragStart(ev, agentId) {
+      draggingMemberId = agentId;
+      try {
+        ev.dataTransfer?.setData('text/plain', agentId);
+        if (ev.dataTransfer) ev.dataTransfer.effectAllowed = 'copy';
+      } catch {}
+      ev.currentTarget?.classList?.add('dragging');
+    }
+
+    function onMemberDragEnd(ev) {
+      draggingMemberId = null;
+      ev.currentTarget?.classList?.remove('dragging');
+      clearMemberDropStyles();
+    }
+
+    function hasMemberDragData(ev) {
+      if (draggingMemberId) return true;
+      const types = ev.dataTransfer?.types;
+      return Boolean(types && Array.from(types).includes('text/plain'));
+    }
+
+    function onNodeDragOver(ev, nodeId) {
+      if (!hasMemberDragData(ev)) return;
+      ev.stopPropagation();
+      const n = getNode(nodeId);
+      if (n && !['start', 'end', 'human_gate'].includes(n.kind)) {
+        ev.preventDefault();
+        if (ev.dataTransfer) ev.dataTransfer.dropEffect = 'copy';
+        ev.currentTarget?.classList?.remove('drop-invalid');
+        ev.currentTarget?.classList?.add('drop-target');
+      } else {
+        ev.currentTarget?.classList?.remove('drop-target');
+        ev.currentTarget?.classList?.add('drop-invalid');
+      }
+    }
+
+    function onNodeDragLeave(ev) {
+      if (ev.relatedTarget && ev.currentTarget?.contains(ev.relatedTarget)) return;
+      ev.currentTarget?.classList?.remove('drop-target', 'drop-invalid');
+    }
+
+    function onNodeDrop(ev, nodeId) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      ev.currentTarget?.classList?.remove('drop-target', 'drop-invalid');
+      clearMemberDropStyles();
+      const agentId = draggingMemberId || ev.dataTransfer?.getData('text/plain') || '';
+      draggingMemberId = null;
+      if (!ctx || !agentId) return;
+      const n = getNode(nodeId);
+      const ag = getAgents().find((a) => a.id === agentId);
+      if (!n || !ag) return;
+      if (['start', 'end', 'human_gate'].includes(n.kind)) {
+        toast(`「${n.name || KIND_META[n.kind]?.label}」不需要绑定 AI 成员`, 'info');
+        return;
+      }
+      n.bindingMode = 'fixed';
+      n.agentId = ag.id;
+      ctx.selectedNodeId = n.id;
+      ctx.selectedEdgeId = null;
+      pushHistory();
+      renderOverlay();
+      scheduleValidate();
+      toast(`已指派「${ag.name}」负责「${n.name || KIND_META[n.kind]?.label}」`, 'success');
+    }
+
+    function onStageDragOver(ev) {
+      if (!hasMemberDragData(ev)) return;
+      ev.preventDefault();
+      if (ev.dataTransfer) ev.dataTransfer.dropEffect = 'copy';
+    }
+
+    function onStageDrop(ev) {
+      ev.preventDefault();
+      clearMemberDropStyles();
+      const agentId = draggingMemberId || ev.dataTransfer?.getData('text/plain') || '';
+      draggingMemberId = null;
+      if (!ctx || !agentId) return;
+      addMemberNode(agentId);
+    }
+
     function onNodeMouseDown(ev, id) {
       if (ev.target.classList?.contains('wfc-port')) return;
       const n = getNode(id);
@@ -1148,6 +1239,13 @@
       zoomBy,
       undo,
       redo,
+      onMemberDragStart,
+      onMemberDragEnd,
+      onNodeDragOver,
+      onNodeDragLeave,
+      onNodeDrop,
+      onStageDragOver,
+      onStageDrop,
       onNodeMouseDown,
       onPortMouseDown,
       onPortMouseUp,
