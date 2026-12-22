@@ -4389,24 +4389,35 @@
         <div class="section-header">
           <div>
             <h2 class="page-h2">工作流管理</h2>
-            <p class="page-desc">复制内置模板或创建自定义工作流，自由指定 AI 成员、节点模型、双花括号提示词与返工轮次，并可在工作台直接运行。</p>
+            <p class="page-desc">挑一个常用场景直接开用，或点「新建画布工作流」像搭积木一样拼出自己的协作流程，不用懂代码语法。</p>
           </div>
           <div style="display:flex;gap:8px;flex-wrap:wrap;">
             <button id="createCanvasWorkflowBtn" class="btn btn-primary btn-sm" onclick="window.appUI.openCanvasEditor(null, 'dev_audit')">
               ${icon('workflow', 'svg-icon-sm')}<span>新建画布工作流</span>
             </button>
             <button id="createWorkflowBtn" class="btn btn-secondary btn-sm" onclick="window.appUI.openPipelineEditorModal()">
-              ${icon('plus', 'svg-icon-sm')}<span>表单新建</span>
+              ${icon('plus', 'svg-icon-sm')}<span>高级表单新建</span>
             </button>
           </div>
         </div>
 
-        <div class="card-subtle" style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;">
-          <div>
-            <strong>P2.1-C 可视化画布工作流已启用 · 连线即共享文件交接</strong>
-            <div class="muted" style="font-size:13px;">支持三栏拖拽连线、四种开箱即用预设与实时图编译校验；每条连线均遵循 协作.md 接力协议，点击连线可查看交接机制与退回轮次。</div>
-          </div>
-          <span class="badge badge-success">P2.1-C 已就绪</span>
+        <div class="wf-quickstart-grid" aria-label="常用工作流场景">
+          <button type="button" class="wf-quickstart-card" onclick="window.appUI.openCanvasEditor(null, 'dev_audit')">
+            <strong>写代码 + 自动找茬</strong>
+            <span>一个 AI 写，另一个 AI 检查，有问题自动打回重改，直到通过。</span>
+          </button>
+          <button type="button" class="wf-quickstart-card" onclick="window.appUI.openCanvasEditor(null, 'dev_audit_gate')">
+            <strong>做完让我点头再交</strong>
+            <span>AI 做完查完先暂停，等你亲自批准后再完成交付。</span>
+          </button>
+          <button type="button" class="wf-quickstart-card" onclick="window.appUI.openCanvasEditor(null, 'file_relay_pair')">
+            <strong>跨客户端文件接力</strong>
+            <span>像 Gemini 和 GPT 一样通过 协作.md 轮流接单协作。</span>
+          </button>
+          <button type="button" class="wf-quickstart-card" onclick="window.appUI.openCanvasEditor(null, 'blank')">
+            <strong>空白画布自己拼</strong>
+            <span>点左侧 AI 成员自动串成一条线，再按需要拖拽调整。</span>
+          </button>
         </div>
 
         <div class="wf-section-title">
@@ -4716,6 +4727,7 @@
             </div>
             <div style="display:flex;gap:8px;flex-wrap:wrap;">
               <button class="btn btn-primary btn-sm" onclick="window.appUI.writeAntigravityMcp()">一键写入 Antigravity MCP 配置</button>
+              <button class="btn btn-secondary btn-sm" onclick="window.appUI.writeClaudeDesktopMcp('desktop_global', 'claude-code-local')">一键写入 Claude 桌面版 MCP 配置</button>
               <button class="btn btn-secondary btn-sm" onclick="window.appUI.exportBrowserExtension()">导出浏览器桥接扩展</button>
               <a class="btn btn-secondary btn-sm" href="/bridge/combazation-bridge.user.js" download="combazation-bridge.user.js">下载油猴脚本</a>
             </div>
@@ -5301,14 +5313,20 @@
         }
       `;
     } else if (f.adapter === 'mcp') {
+      const mcpTargetId = (f.id || 'claude-code-local').trim() || 'claude-code-local';
       channelSectionHtml = `
-        <div class="detect-status-bar">
+        <div class="detect-status-bar" style="flex-direction:column;align-items:stretch;gap:8px;">
           <div>
             <div style="display:flex;align-items:center;gap:7px;">
               <span class="dot ${agClient?.installed || claudeDesktop?.installed ? 'dot-success' : 'dot-warning'}"></span>
-              <strong>通用 MCP 通道（模型由外部客户端控制）</strong>
+              <strong>通用 MCP 通道（支持 Claude 桌面版 / Antigravity / 外部客户端）</strong>
             </div>
-            <div class="muted" style="font-size:12px;margin-top:3px;">支持 Antigravity、Claude Code Desktop 及任意兼容 MCP 的外部客户端。实际推理模型由外部客户端当前会话决定，Hub 如实显示“外部客户端控制”，不读取客户端登录凭据。</div>
+            <div class="muted" style="font-size:12px;margin-top:3px;">实际授权与登录状态由外部客户端自己管理，Hub 只合并 <code>mcpServers.ai-combazation</code>（自动备份原文件，绝不读取登录凭据）。</div>
+          </div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;">
+            <button type="button" class="btn btn-primary btn-xs" onclick="window.appUI.writeClaudeDesktopMcp('desktop_global', ${jsArg(mcpTargetId)})">一键写入 Claude 桌面版全局配置</button>
+            <button type="button" class="btn btn-secondary btn-xs" onclick="window.appUI.writeClaudeDesktopMcp('project_mcp', ${jsArg(mcpTargetId)})">写入当前项目 .mcp.json</button>
+            <button type="button" class="btn btn-secondary btn-xs" onclick="window.appUI.copyClaudeMcpJson(${jsArg(mcpTargetId)})">${icon('copy', 'svg-icon-sm')}<span>复制 MCP JSON</span></button>
           </div>
         </div>
       `;
@@ -5415,8 +5433,12 @@
                     </button>`
                   : ''
               }
-              <button class="btn btn-secondary btn-xs" onclick="window.appUI.toggleAgentManualModel()">${f.manualModelMode ? '返回列表选择' : '手动输入 ID'}</button>
-              ${f.models.some((m) => m.isDefault) ? `<button class="btn btn-ghost btn-xs" onclick="window.appUI.restoreDefaultModelInForm()">恢复默认</button>` : ''}
+              ${
+                !isExternalControlled
+                  ? `<button class="btn btn-secondary btn-xs" onclick="window.appUI.toggleAgentManualModel()">${f.manualModelMode ? '返回列表选择' : '手动输入 ID'}</button>`
+                  : ''
+              }
+              ${!isExternalControlled && f.models.some((m) => m.isDefault) ? `<button class="btn btn-ghost btn-xs" onclick="window.appUI.restoreDefaultModelInForm()">恢复默认</button>` : ''}
             </div>
           </div>
 
@@ -5431,7 +5453,13 @@
           ${dr?.warning ? `<div class="muted" style="font-size:12px;">${escapeHtml(dr.warning)}</div>` : ''}
 
           ${
-            f.manualModelMode || isExternalControlled || f.models.length === 0
+            isExternalControlled
+              ? `
+            <div class="muted" style="font-size:12.5px;line-height:1.55;padding:4px 2px;">
+              无需在此选择模型：模型由外部客户端（<strong>Claude 桌面版 / Antigravity</strong>）自行控制，请直接在客户端界面内切换模型。如需填写备注名称，可在下方「高级设置」中修改。
+            </div>
+          `
+              : f.manualModelMode || f.models.length === 0
               ? `
             <div class="form-row-2">
               <div class="field-group">
@@ -7596,7 +7624,13 @@
         window.workflowCanvas = window.createWorkflowCanvasController({
           api,
           getAgents: () => state.agents,
-          getRoles: () => ['developer', 'auditor', 'architect', 'coordinator', 'reviewer'],
+          getRoles: () => [
+          { id: 'developer', label: '开发工程师' },
+          { id: 'auditor', label: '代码审计员' },
+          { id: 'architect', label: '架构师' },
+          { id: 'coordinator', label: '统筹师' },
+          { id: 'reviewer', label: '复审员' },
+        ],
           toast: showToast,
           onSaved: async () => {
             await refreshStateSilent();
@@ -7689,6 +7723,40 @@
         showToast('已复制共享文件接力接入引导（--relay-cli）', 'success');
       } catch (err) {
         showToast(`获取接入引导失败：${err.message}`, 'error');
+      }
+    },
+
+    async writeClaudeDesktopMcp(target = 'desktop_global', explicitAgentId = '') {
+      const f = state.agentForm;
+      const agentId = (explicitAgentId || f?.id || 'claude-code-local').trim() || 'claude-code-local';
+      let projectDir = '';
+      if (target === 'project_mcp') {
+        const activeProj = state.projects.find((p) => p.id === state.draft?.projectId);
+        const fallbackDir = activeProj?.workspaceDir || state.draft?.workspaceDir || state.settings?.defaultWorkspaceDir || '';
+        projectDir = (window.prompt('请输入要写入 .mcp.json 的项目根目录绝对路径：', fallbackDir) || '').trim();
+        if (!projectDir) return;
+      }
+      try {
+        const res = await api('/api/clients/claude_desktop/mcp-config', {
+          method: 'POST',
+          body: JSON.stringify({ agentId, target, projectDir: projectDir || undefined }),
+        });
+        await refreshStateSilent();
+        showToast(res.message || '已写入 Claude MCP 配置', 'success');
+      } catch (err) {
+        showToast(`写入失败：${err.message}`, 'error');
+      }
+    },
+
+    async copyClaudeMcpJson(explicitAgentId = '') {
+      const f = state.agentForm;
+      const agentId = (explicitAgentId || f?.id || 'claude-code-local').trim() || 'claude-code-local';
+      try {
+        const res = await api(`/api/clients/claude_desktop/mcp-config?agentId=${encodeURIComponent(agentId)}`);
+        await navigator.clipboard.writeText(res.snippet || '');
+        showToast(`已复制 MCP 配置 JSON（成员 ID：${agentId}）`, 'success');
+      } catch (err) {
+        showToast(`复制失败：${err.message}`, 'error');
       }
     },
 
@@ -9337,7 +9405,13 @@
       window.workflowCanvas = window.createWorkflowCanvasController({
         api,
         getAgents: () => state.agents,
-        getRoles: () => ['developer', 'auditor', 'architect', 'coordinator', 'reviewer'],
+        getRoles: () => [
+          { id: 'developer', label: '开发工程师' },
+          { id: 'auditor', label: '代码审计员' },
+          { id: 'architect', label: '架构师' },
+          { id: 'coordinator', label: '统筹师' },
+          { id: 'reviewer', label: '复审员' },
+        ],
         toast: showToast,
         onSaved: async () => {
           await refreshStateSilent();

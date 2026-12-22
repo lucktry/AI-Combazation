@@ -932,6 +932,85 @@ process.stdin.on('end', () => {
     }
   });
 
+  // ------------------------------------------------------------------
+  // 6. Claude Desktop / Project .mcp.json auto-write (non-destructive merge, backup, invalid JSON 400)
+  // ------------------------------------------------------------------
+  await test('Claude Desktop MCP config API merges safely, creates backup, rejects invalid JSON, and supports project .mcp.json', async () => {
+    const dataDir = makeTempDir('comb-p21c-claudemcp-');
+    const cfgDir = makeTempDir('comb-p21c-cfg-');
+    const projDir = makeTempDir('comb-p21c-proj-');
+    const cfgPath = path.join(cfgDir, 'claude_desktop_config.json');
+    const proc = spawnHub(dataDir);
+    try {
+      const baseUrl = await waitForUrl(proc);
+
+      const getRes = await apiJson(baseUrl, '/api/clients/claude_desktop/mcp-config?agentId=claude-code-local');
+      assert.equal(getRes.status, 200);
+      assert.equal(getRes.data.agentId, 'claude-code-local');
+      assert.ok(Array.isArray(getRes.data.entry?.args) && getRes.data.entry.args.includes('--no-auto-start'));
+      assert.ok(getRes.data.entry.args.includes('--agent') && getRes.data.entry.args.includes('claude-code-local'));
+
+      // Pre-seed existing global config with another server + custom key
+      fs.writeFileSync(
+        cfgPath,
+        JSON.stringify({ theme: 'dark', mcpServers: { other: { command: 'node', args: ['other.js'] } } }, null, 2),
+        'utf8'
+      );
+
+      const writeGlobal = await apiJson(baseUrl, '/api/clients/claude_desktop/mcp-config', {
+        method: 'POST',
+        body: JSON.stringify({
+          agentId: 'claude-code-local',
+          target: 'desktop_global',
+          overrideConfigPath: cfgPath,
+        }),
+      });
+      assert.equal(writeGlobal.status, 200, JSON.stringify(writeGlobal.data));
+      assert.equal(writeGlobal.data.ok, true);
+      assert.ok(writeGlobal.data.backupPath && fs.existsSync(writeGlobal.data.backupPath), 'must create .bak-* backup');
+
+      const merged = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+      assert.equal(merged.theme, 'dark', 'must preserve unrelated top-level keys');
+      assert.ok(merged.mcpServers.other, 'must preserve other mcpServers');
+      assert.ok(merged.mcpServers['ai-combazation'].args.includes('--no-auto-start'));
+      assert.ok(merged.mcpServers['ai-combazation'].args.includes('claude-code-local'));
+
+      // Invalid JSON must be rejected with 400 and NEVER overwritten
+      fs.writeFileSync(cfgPath, '{broken-json', 'utf8');
+      const badRes = await apiJson(baseUrl, '/api/clients/claude_desktop/mcp-config', {
+        method: 'POST',
+        body: JSON.stringify({
+          agentId: 'claude-code-local',
+          target: 'desktop_global',
+          overrideConfigPath: cfgPath,
+        }),
+      });
+      assert.equal(badRes.status, 400);
+      assert.equal(fs.readFileSync(cfgPath, 'utf8'), '{broken-json', 'corrupt file must stay untouched');
+
+      // Project .mcp.json write
+      const writeProj = await apiJson(baseUrl, '/api/clients/claude_desktop/mcp-config', {
+        method: 'POST',
+        body: JSON.stringify({
+          agentId: 'claude-code-local',
+          target: 'project_mcp',
+          projectDir: projDir,
+        }),
+      });
+      assert.equal(writeProj.status, 200, JSON.stringify(writeProj.data));
+      const projMcp = path.join(projDir, '.mcp.json');
+      assert.ok(fs.existsSync(projMcp));
+      const projJson = JSON.parse(fs.readFileSync(projMcp, 'utf8'));
+      assert.ok(projJson.mcpServers['ai-combazation'].args.includes('--mcp-stdio'));
+      assert.ok(projJson.mcpServers['ai-combazation'].args.includes('--no-auto-start'));
+    } finally {
+      await stopHub(proc);
+      rmDirSafe(dataDir);
+      rmDirSafe(cfgDir);
+      rmDirSafe(projDir);
+    }
+  });
+
   console.log(`\nP2.1-C suite finished: ${passed} passed, ${failed} failed`);
   if (failed > 0) process.exit(1);
 }

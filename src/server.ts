@@ -16,9 +16,12 @@ import {
 import { writeClipboard } from './clipboard';
 import {
   applyOneClickClientConfig,
+  buildClaudeMcpEntry,
   detectAntigravity,
   detectCodex,
   detectDeepSeekHarness,
+  inspectClaudeDesktopMcpConfig,
+  writeClaudeDesktopMcpConfig,
 } from './detector';
 import {
   buildRelayConnectGuide,
@@ -688,14 +691,52 @@ export async function startServer(
         return sendJson(res, 200, { clients });
       }
 
+      if (method === 'GET' && pathname === '/api/clients/claude_desktop/mcp-config') {
+        const agentId = (reqUrl.searchParams.get('agentId') || 'claude-code-local').trim() || 'claude-code-local';
+        const hostHeader = req.headers.host || `${options.host}:${options.port}`;
+        const hubUrl = `http://${hostHeader}`;
+        const info = inspectClaudeDesktopMcpConfig();
+        const entry = buildClaudeMcpEntry(hubUrl, agentId);
+        return sendJson(res, 200, {
+          ...info,
+          agentId,
+          entry,
+          snippet: JSON.stringify({ mcpServers: { 'ai-combazation': entry } }, null, 2),
+        });
+      }
+
+      if (method === 'POST' && pathname === '/api/clients/claude_desktop/mcp-config') {
+        const body = await readJsonBody<{
+          agentId?: string;
+          target?: 'desktop_global' | 'project_mcp';
+          projectDir?: string;
+          overrideConfigPath?: string;
+        }>(req);
+        const target = body.target === 'project_mcp' ? 'project_mcp' : 'desktop_global';
+        const agentId = (body.agentId || 'claude-code-local').trim() || 'claude-code-local';
+        const hostHeader = req.headers.host || `${options.host}:${options.port}`;
+        const hubUrl = `http://${hostHeader}`;
+        const result = writeClaudeDesktopMcpConfig({
+          hubUrl,
+          agentId,
+          target,
+          projectDir: body.projectDir,
+          overrideConfigPath: body.overrideConfigPath,
+        });
+        await hub.refreshDetectedClients();
+        broadcastUi('state:snapshot', buildStateSnapshot(req.headers.host));
+        return sendJson(res, 200, result);
+      }
+
       const clientApplyMatch = pathname.match(/^\/api\/clients\/([^/]+)\/apply$/);
       if (clientApplyMatch && method === 'POST') {
         const clientId = decodeURIComponent(clientApplyMatch[1]) as DetectedClientId;
-        const body = await readJsonBody<{ writeAntigravityMcpFile?: boolean }>(req);
+        const body = await readJsonBody<{ writeAntigravityMcpFile?: boolean; writeClaudeMcpFile?: boolean }>(req);
         const hostHeader = req.headers.host || `${options.host}:${options.port}`;
         const result = await applyOneClickClientConfig(hub, clientId, {
           hubUrl: `http://${hostHeader}`,
           writeAntigravityMcpFile: Boolean(body.writeAntigravityMcpFile),
+          writeClaudeMcpFile: Boolean(body.writeClaudeMcpFile),
         });
         await hub.refreshDetectedClients();
         broadcastUi('state:snapshot', buildStateSnapshot(req.headers.host));

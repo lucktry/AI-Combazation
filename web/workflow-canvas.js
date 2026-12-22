@@ -6,13 +6,44 @@
   'use strict';
 
   const KIND_META = {
-    start: { label: '开始', badge: 'badge-muted', color: 'var(--text-subtle)' },
-    work: { label: 'AI 执行', badge: 'badge-primary', color: 'var(--primary)' },
-    audit: { label: '复验审计', badge: 'badge-purple', color: 'var(--purple)' },
-    human_gate: { label: '人工确认', badge: 'badge-warning', color: 'var(--warning)' },
-    notify: { label: '汇总通知', badge: 'badge-success', color: 'var(--success)' },
-    end: { label: '结束', badge: 'badge-muted', color: 'var(--text-subtle)' },
+    start: { label: '开始', sub: '任务入口', badge: 'badge-muted', color: 'var(--text-subtle)' },
+    work: { label: 'AI 做事', sub: '写代码 / 出方案 / 写文档', badge: 'badge-primary', color: 'var(--primary)' },
+    audit: { label: 'AI 找茬复验', sub: '检查结果，不通过自动打回', badge: 'badge-purple', color: 'var(--purple)' },
+    human_gate: { label: '等我点头确认', sub: '暂停等你批准再继续', badge: 'badge-warning', color: 'var(--warning)' },
+    notify: { label: '汇总交付', sub: '整理最终结论', badge: 'badge-success', color: 'var(--success)' },
+    end: { label: '结束', sub: '完成交付', badge: 'badge-muted', color: 'var(--text-subtle)' },
   };
+
+  const DEFAULT_ROLE_LABELS = {
+    developer: '开发工程师',
+    auditor: '代码审计员',
+    architect: '架构师',
+    coordinator: '统筹师',
+    reviewer: '复审员',
+  };
+
+  const QUICK_TASK_CHIPS = [
+    {
+      label: '写代码 / 改文件',
+      kind: 'work',
+      template: '请根据任务需求完成代码编写或修改，并简要说明改了什么：\n{{input}}\n{{#if last_audit}}\n需要修正的问题：\n{{last_audit}}\n{{/if}}',
+    },
+    {
+      label: '查问题 / 找 Bug',
+      kind: 'audit',
+      template: '请认真检查上一环节的结果和改动，指出问题并给出结论（首行输出 [VERDICT: APPROVE] 或 [VERDICT: REJECT]）：\n{{prev_output}}',
+    },
+    {
+      label: '出方案 / 拆需求',
+      kind: 'work',
+      template: '请帮我分析需求，给出清晰的执行方案和步骤：\n{{input}}',
+    },
+    {
+      label: '做总结 / 写汇报',
+      kind: 'notify',
+      template: '请把前面所有步骤的结果整理成一份通俗易懂的最终汇报：\n{{prev_output}}',
+    },
+  ];
 
   function esc(v) {
     return String(v ?? '')
@@ -212,9 +243,20 @@
       return ag ? ag.name : agentId || '未指派';
     }
 
+    function normalizedRoles() {
+      const raw = getRoles() || [];
+      if (!raw.length) {
+        return Object.entries(DEFAULT_ROLE_LABELS).map(([id, label]) => ({ id, label }));
+      }
+      return raw.map((x) => {
+        if (typeof x === 'string') return { id: x, label: DEFAULT_ROLE_LABELS[x] || x };
+        return { id: x.id, label: x.label || DEFAULT_ROLE_LABELS[x.id] || x.id };
+      });
+    }
+
     function roleLabel(roleSlot) {
-      const r = (getRoles() || []).find((x) => x.id === roleSlot);
-      return r ? r.label : roleSlot || '默认角色';
+      const r = normalizedRoles().find((x) => x.id === roleSlot);
+      return r ? r.label : DEFAULT_ROLE_LABELS[roleSlot] || roleSlot || '默认角色';
     }
 
     function portPos(node, side) {
@@ -366,7 +408,7 @@
       const isGate = node.kind === 'human_gate';
       const isAudit = node.kind === 'audit';
       const agents = getAgents();
-      const roles = getRoles() || [];
+      const roles = normalizedRoles();
       const rejectEdge = ctx.graph.edges.find((e) => e.source === node.id && e.sourcePort === 'reject');
       const targetOpts = ctx.graph.nodes
         .filter((n) => n.kind !== 'start' && n.kind !== 'end' && n.id !== node.id)
@@ -376,36 +418,36 @@
       return `
         <div class="wfc-insp-section">
           <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
-            <strong>${esc(km.label)}设置</strong>
+            <strong>${esc(km.label)}</strong>
             <span class="badge ${km.badge}">${esc(km.label)}</span>
           </div>
           <div class="field-group">
-            <label class="field-label">节点名称</label>
-            <input class="input input-sm" value="${esc(node.name || '')}" oninput="window.workflowCanvas.updateNode('${esc(node.id)}', 'name', this.value)" />
+            <label class="field-label">① 这一步叫什么</label>
+            <input class="input input-sm" value="${esc(node.name || '')}" placeholder="比如：写代码 / 查问题" oninput="window.workflowCanvas.updateNode('${esc(node.id)}', 'name', this.value)" />
           </div>
           ${
             !isGate
               ? `
             <div class="field-group">
-              <label class="field-label">谁来做</label>
+              <label class="field-label">② 谁来做</label>
               <select class="select select-sm" onchange="window.workflowCanvas.updateNode('${esc(node.id)}', 'bindingMode', this.value, true)">
-                <option value="role" ${node.bindingMode === 'role' ? 'selected' : ''}>按角色默认分配</option>
                 <option value="fixed" ${node.bindingMode === 'fixed' || !node.bindingMode ? 'selected' : ''}>指定固定 AI 成员</option>
+                <option value="role" ${node.bindingMode === 'role' ? 'selected' : ''}>按角色默认分配</option>
               </select>
             </div>
             ${
               node.bindingMode === 'role'
                 ? `
               <div class="field-group">
-                <label class="field-label">角色槽位</label>
+                <label class="field-label">选择角色</label>
                 <select class="select select-sm" onchange="window.workflowCanvas.updateNode('${esc(node.id)}', 'roleSlot', this.value)">
-                  ${roles.map((r) => `<option value="${esc(r.id)}" ${(node.roleSlot || 'developer') === r.id ? 'selected' : ''}>${esc(r.label)}</option>`).join('')}
+                  ${roles.map((r) => `<option value="${esc(r.id)}" ${(node.roleSlot || (isAudit ? 'auditor' : 'developer')) === r.id ? 'selected' : ''}>${esc(r.label)}</option>`).join('')}
                 </select>
               </div>
             `
                 : `
               <div class="field-group">
-                <label class="field-label">AI 成员</label>
+                <label class="field-label">选择 AI 成员</label>
                 <select class="select select-sm" onchange="window.workflowCanvas.updateNode('${esc(node.id)}', 'agentId', this.value)">
                   ${agents.map((a) => `<option value="${esc(a.id)}" ${node.agentId === a.id ? 'selected' : ''}>${esc(a.name)}</option>`).join('')}
                 </select>
@@ -413,31 +455,41 @@
             `
             }
           `
-              : `<div class="muted" style="font-size:12px;">人工确认节点不绑定 AI 成员；运行至此将释放目录锁等待您批准、退回或中止。</div>`
+              : `<div class="muted" style="font-size:12px;">这一步不需要选 AI。流程走到这里会暂停，等你检查后点「批准」或「退回」。</div>`
           }
           <div class="field-group">
-            <label class="field-label">${isGate ? '审批说明（可选）' : '做什么'}</label>
-            <textarea class="textarea" rows="3" placeholder="${isGate ? '提醒自己重点检查的内容...' : '简述该节点要完成的工作...'}" oninput="window.workflowCanvas.updateNode('${esc(node.id)}', 'promptTemplate', this.value)">${esc(node.promptTemplate || '')}</textarea>
+            <label class="field-label">${isGate ? '③ 给自己的检查提醒（可选）' : '③ 让他干嘛（直接点快捷按钮或写大白话）'}</label>
+            ${
+              !isGate
+                ? `<div class="wfc-chip-row">
+                    ${QUICK_TASK_CHIPS.map(
+                      (c, idx) =>
+                        `<button type="button" class="wfc-task-chip" onclick="window.workflowCanvas.applyQuickTask('${esc(node.id)}', ${idx})">${esc(c.label)}</button>`
+                    ).join('')}
+                  </div>`
+                : ''
+            }
+            <textarea class="textarea" rows="3" placeholder="${isGate ? '提醒自己重点检查哪些内容...' : '直接写大白话，不需要懂任何代码语法...'}" oninput="window.workflowCanvas.updateNode('${esc(node.id)}', 'promptTemplate', this.value)">${esc(node.promptTemplate || '')}</textarea>
           </div>
           ${
             isAudit || isGate
               ? `
             <div class="field-group">
-              <label class="field-label">不通过时退回谁</label>
+              <label class="field-label">不通过时退回给谁</label>
               <select class="select select-sm" onchange="window.workflowCanvas.setRejectTarget('${esc(node.id)}', this.value)">
                 <option value="">不自动退回</option>
                 ${targetOpts}
               </select>
             </div>
             <div class="field-group">
-              <label class="field-label">共享总轮次上限（1–10）</label>
+              <label class="field-label">最多来回改几次（总轮次 1–10）</label>
               <input type="number" class="input input-sm" min="1" max="10" value="${node.maxRounds || ctx.defaultMaxRounds || 3}" onchange="window.workflowCanvas.updateBudget(this.value)" />
             </div>
           `
               : ''
           }
           <details class="wfc-advanced">
-            <summary>高级设置</summary>
+            <summary>高级设置（模型 / 超时 / 只读）</summary>
             <div style="display:flex;flex-direction:column;gap:8px;margin-top:8px;">
               <div class="field-group">
                 <label class="field-label">节点 ID（稳定标识）</label>
@@ -463,7 +515,7 @@
               }
             </div>
           </details>
-          <button type="button" class="btn btn-secondary btn-sm" style="color:var(--error);" onclick="window.workflowCanvas.deleteNode('${esc(node.id)}')">删除此节点</button>
+          <button type="button" class="btn btn-secondary btn-sm" style="color:var(--error);" onclick="window.workflowCanvas.deleteNode('${esc(node.id)}')">删除这一步</button>
         </div>
       `;
     }
@@ -515,23 +567,19 @@
             <div style="display:flex;align-items:center;gap:10px;min-width:0;flex:1;">
               <button type="button" class="btn btn-ghost btn-sm" onclick="window.workflowCanvas.close()">← 返回</button>
               <input class="input input-sm" style="width:230px;font-weight:600;" value="${esc(ctx.name)}" oninput="window.workflowCanvas.setMeta('name', this.value)" />
-              <span id="wfcValidateBadge" class="badge badge-muted">校验中...</span>
+              <span id="wfcValidateBadge" class="badge badge-muted">检查中...</span>
             </div>
             <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
               <select class="select select-sm" style="width:160px;" onchange="window.workflowCanvas.applyPreset(this.value);this.value='';">
-                <option value="">切换预设模板...</option>
-                <option value="dev_audit">双 AI 开发与复验</option>
-                <option value="dev_audit_gate">开发 → 复验 → 人工批准</option>
-                <option value="file_relay_pair">跨客户端共享文件接力</option>
-                <option value="blank">空白画布</option>
+                <option value="">换模板...</option>
+                <option value="dev_audit">写代码 + 自动找茬</option>
+                <option value="dev_audit_gate">做完让我点头再交</option>
+                <option value="file_relay_pair">跨客户端文件接力</option>
+                <option value="blank">空白画布自己拼</option>
               </select>
-              <button type="button" class="btn btn-secondary btn-xs" onclick="window.workflowCanvas.autoConnect()" title="按从左到右顺序自动串连">自动连线</button>
-              <button type="button" class="btn btn-secondary btn-xs" onclick="window.workflowCanvas.autoLayout()">自动排列</button>
+              <button type="button" class="btn btn-secondary btn-xs" onclick="window.workflowCanvas.autoLayout()">整理排版</button>
               <button type="button" class="btn btn-secondary btn-xs" onclick="window.workflowCanvas.undo()">撤销</button>
               <button type="button" class="btn btn-secondary btn-xs" onclick="window.workflowCanvas.redo()">重做</button>
-              <button type="button" class="btn btn-secondary btn-xs" onclick="window.workflowCanvas.zoomBy(-0.1)">−</button>
-              <span class="subtle" style="font-size:12px;">${Math.round(zoom * 100)}%</span>
-              <button type="button" class="btn btn-secondary btn-xs" onclick="window.workflowCanvas.zoomBy(0.1)">+</button>
               <button type="button" id="wfcSaveBtn" class="btn btn-secondary btn-sm" onclick="window.workflowCanvas.save(false)">保存工作流</button>
               <button type="button" class="btn btn-primary btn-sm" onclick="window.workflowCanvas.save(true)">保存并运行</button>
             </div>
@@ -539,14 +587,18 @@
           <div id="wfcValidationBox" class="wfc-validation-err hidden"></div>
           <div class="wfc-body">
             <div class="wfc-left">
-              <div class="wfc-left-title">添加节点</div>
+              <div class="wfc-left-title">加一个环节（点一下自动连好）</div>
               <div class="wfc-palette">
-                <button type="button" class="wfc-palette-btn" onclick="window.workflowCanvas.addNode('work')">+ AI 执行</button>
-                <button type="button" class="wfc-palette-btn" onclick="window.workflowCanvas.addNode('audit')">+ 复验审计</button>
-                <button type="button" class="wfc-palette-btn" onclick="window.workflowCanvas.addNode('human_gate')">+ 人工确认</button>
-                <button type="button" class="wfc-palette-btn" onclick="window.workflowCanvas.addNode('notify')">+ 汇总通知</button>
+                ${['work', 'audit', 'human_gate', 'notify']
+                  .map(
+                    (k) => `<button type="button" class="wfc-palette-btn" style="flex-direction:column;align-items:flex-start;gap:2px;" onclick="window.workflowCanvas.addNode('${k}')">
+                      <strong>+ ${esc(KIND_META[k].label)}</strong>
+                      <span class="subtle" style="font-size:11px;font-weight:400;">${esc(KIND_META[k].sub)}</span>
+                    </button>`
+                  )
+                  .join('')}
               </div>
-              <div class="wfc-left-title" style="margin-top:14px;">团队成员（点击加入画布）</div>
+              <div class="wfc-left-title" style="margin-top:14px;">点一下成员直接加入流程</div>
               <div class="wfc-members">
                 ${agents
                   .map(
@@ -562,6 +614,12 @@
               <div class="wfc-stage" id="wfcStage" style="transform:scale(${zoom});transform-origin:0 0;">
                 ${buildEdgesSvg()}
                 ${nodesHtml}
+              </div>
+              <div class="wfc-float-bar">
+                <button type="button" class="btn btn-secondary btn-xs" onclick="window.workflowCanvas.autoConnect()" title="按从左到右顺序自动串连">自动连线</button>
+                <button type="button" class="btn btn-secondary btn-xs" onclick="window.workflowCanvas.zoomBy(-0.1)">−</button>
+                <span class="subtle" style="font-size:12px;">${Math.round(zoom * 100)}%</span>
+                <button type="button" class="btn btn-secondary btn-xs" onclick="window.workflowCanvas.zoomBy(0.1)">+</button>
               </div>
             </div>
             <div class="wfc-right" id="wfcInspector">${renderInspector()}</div>
@@ -670,20 +728,91 @@
         id,
         kind,
         name: extra.name || `${KIND_META[kind]?.label || kind} ${count + 1}`,
-        position: { x: 200 + (count % 4) * 210, y: 120 + Math.floor(count / 4) * 120 },
+        position: { x: 200 + (count % 4) * 210, y: 160 },
         ...(kind !== 'human_gate'
           ? {
               agentId: extra.agentId || agents[0]?.id || '',
               bindingMode: extra.agentId ? 'fixed' : 'role',
               roleSlot: kind === 'audit' ? 'auditor' : 'developer',
-              promptTemplate: kind === 'audit' ? '请审查改动，首行输出 [VERDICT: APPROVE] 或 [VERDICT: REJECT]：\n{{prev_output}}' : '{{input}}',
+              promptTemplate:
+                kind === 'audit'
+                  ? '请审查改动，首行输出 [VERDICT: APPROVE] 或 [VERDICT: REJECT]：\n{{prev_output}}'
+                  : kind === 'notify'
+                    ? '请把前面所有步骤的结果整理成清晰的最终汇报：\n{{prev_output}}'
+                    : '请根据需求完成工作：\n{{input}}',
             }
           : { promptTemplate: '' }),
         ...(kind === 'audit' || kind === 'human_gate' ? { maxRounds: ctx.defaultMaxRounds || 3 } : {}),
       };
+
+      // Auto-insert cleanly before __end__ and wire edges automatically!
+      const startNode = ctx.graph.nodes.find((n) => n.kind === 'start');
+      const endNode = ctx.graph.nodes.find((n) => n.kind === 'end');
+      const prevWorkNode = [...ctx.graph.nodes].reverse().find((n) => n.kind === 'work');
       ctx.graph.nodes.push(node);
+
+      if (endNode) {
+        const toEndEdges = ctx.graph.edges.filter((e) => e.target === endNode.id && e.sourcePort !== 'reject');
+        const newOutPort = kind === 'audit' || kind === 'human_gate' ? 'approve' : 'out';
+        if (toEndEdges.length > 0) {
+          for (const ed of toEndEdges) {
+            ed.target = id;
+            ed.targetPort = 'in';
+          }
+        } else if (startNode) {
+          ctx.graph.edges.push({
+            id: uniqueEdgeId(),
+            source: startNode.id,
+            sourcePort: 'out',
+            target: id,
+            targetPort: 'in',
+          });
+        }
+        ctx.graph.edges.push({
+          id: uniqueEdgeId(),
+          source: id,
+          sourcePort: newOutPort,
+          target: endNode.id,
+          targetPort: 'in',
+          label: '交接',
+        });
+      }
+
+      // If adding an audit node with a preceding work node and no reject loop yet, auto-add reject loop
+      if (kind === 'audit' && prevWorkNode && !ctx.graph.edges.some((e) => e.sourcePort === 'reject')) {
+        ctx.graph.edges.push({
+          id: uniqueEdgeId(),
+          source: id,
+          sourcePort: 'reject',
+          target: prevWorkNode.id,
+          targetPort: 'in',
+          maxRounds: Number(ctx.defaultMaxRounds) || 3,
+          label: '退回修改',
+        });
+      }
+
+      // Keep horizontal layout tidy automatically
+      const ordered = [
+        startNode,
+        ...ctx.graph.nodes.filter((n) => n.kind !== 'start' && n.kind !== 'end'),
+        endNode,
+      ].filter(Boolean);
+      ordered.forEach((n, idx) => {
+        n.position = { x: 40 + idx * 230, y: 160 };
+      });
+
       ctx.selectedNodeId = id;
       ctx.selectedEdgeId = null;
+      pushHistory();
+      renderOverlay();
+      scheduleValidate();
+    }
+
+    function applyQuickTask(nodeId, chipIdx) {
+      const n = getNode(nodeId);
+      const chip = QUICK_TASK_CHIPS[chipIdx];
+      if (!n || !chip) return;
+      n.promptTemplate = chip.template;
       pushHistory();
       renderOverlay();
       scheduleValidate();
@@ -992,6 +1121,7 @@
       applyPreset,
       addNode,
       addMemberNode,
+      applyQuickTask,
       deleteNode,
       deleteEdge,
       selectNode,

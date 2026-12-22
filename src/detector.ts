@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { Hub } from './hub';
+import { ValidationError } from './errors';
 import type { AdapterType, AgentConfig, DetectedClientId, DetectedClientInfo } from './types';
 
 function execCapture(
@@ -487,9 +488,171 @@ export async function detectClaudeCli(configuredPath?: string): Promise<Detected
   };
 }
 
+export function resolveClaudeDesktopConfigPath(): {
+  configPath: string;
+  source: 'msix' | 'roaming' | 'macos' | 'linux';
+} {
+  if (process.platform === 'win32') {
+    const localAppData = process.env.LOCALAPPDATA || '';
+    const appData = process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming');
+    if (localAppData) {
+      const pkgsDir = path.join(localAppData, 'Packages');
+      if (fs.existsSync(pkgsDir)) {
+        try {
+          const entries = fs.readdirSync(pkgsDir, { withFileTypes: true });
+          const claudePkg = entries.find((e) => e.isDirectory() && /^Claude_/i.test(e.name));
+          if (claudePkg) {
+            return {
+              configPath: path.join(pkgsDir, claudePkg.name, 'LocalCache', 'Roaming', 'Claude', 'claude_desktop_config.json'),
+              source: 'msix',
+            };
+          }
+        } catch {
+          // Fallback to standard roaming path
+        }
+      }
+    }
+    return {
+      configPath: path.join(appData, 'Claude', 'claude_desktop_config.json'),
+      source: 'roaming',
+    };
+  }
+  if (process.platform === 'darwin') {
+    return {
+      configPath: path.join(os.homedir(), 'Library', 'Application Support', 'Claude', 'claude_desktop_config.json'),
+      source: 'macos',
+    };
+  }
+  return {
+    configPath: path.join(os.homedir(), '.config', 'Claude', 'claude_desktop_config.json'),
+    source: 'linux',
+  };
+}
+
+export function buildClaudeMcpEntry(hubUrl: string, agentId: string): { command: string; args: string[] } {
+  const isSea = process.env.AI_COMBAZATION_SEA === '1';
+  const command = process.execPath;
+  const baseArgs = isSea ? [] : [path.resolve(process.argv[1] || 'dist/bundle.cjs')];
+  return {
+    command,
+    args: [...baseArgs, '--mcp-stdio', '--hub', hubUrl, '--agent', agentId, '--no-auto-start'],
+  };
+}
+
+export function inspectClaudeDesktopMcpConfig(configPath?: string): {
+  detectedConfigPath: string;
+  source: 'msix' | 'roaming' | 'macos' | 'linux';
+  exists: boolean;
+  configured: boolean;
+} {
+  const resolved = configPath
+    ? { configPath, source: 'roaming' as const }
+    : resolveClaudeDesktopConfigPath();
+  if (!fs.existsSync(resolved.configPath)) {
+    return { detectedConfigPath: resolved.configPath, source: resolved.source, exists: false, configured: false };
+  }
+  try {
+    const raw = fs.readFileSync(resolved.configPath, 'utf8').trim();
+    if (!raw) {
+      return { detectedConfigPath: resolved.configPath, source: resolved.source, exists: true, configured: false };
+    }
+    const parsed = JSON.parse(raw) as { mcpServers?: Record<string, unknown> };
+    return {
+      detectedConfigPath: resolved.configPath,
+      source: resolved.source,
+      exists: true,
+      configured: Boolean(parsed?.mcpServers && parsed.mcpServers['ai-combazation']),
+    };
+  } catch {
+    return { detectedConfigPath: resolved.configPath, source: resolved.source, exists: true, configured: false };
+  }
+}
+
+export function writeClaudeDesktopMcpConfig(options: {
+  hubUrl: string;
+  agentId: string;
+  target: 'desktop_global' | 'project_mcp';
+  projectDir?: string;
+  overrideConfigPath?: string;
+}): {
+  ok: true;
+  targetPath: string;
+  backupPath?: string;
+  entry: { command: string; args: string[] };
+  snippet: string;
+  message: string;
+} {
+  const safeAgentId = (options.agentId || 'claude-code-local').trim() || 'claude-code-local';
+  const safeHubUrl = (options.hubUrl || 'http://127.0.0.1:18765').trim().replace(/\/+$/, '');
+  let targetPath = '';
+
+  if (options.target === 'project_mcp') {
+    const dir = (options.projectDir || '').trim();
+    if (!dir) {
+      throw new ValidationError('请先指定有效的项目根目录路径再写入 .mcp.json', 400, 'invalid_project_dir');
+    }
+    const resolvedDir = path.resolve(dir);
+    if (!fs.existsSync(resolvedDir) || !fs.statSync(resolvedDir).isDirectory()) {
+      throw new ValidationError(`项目目录不存在或不是文件夹：${resolvedDir}`, 400, 'invalid_project_dir');
+    }
+    targetPath = path.join(resolvedDir, '.mcp.json');
+  } else {
+    targetPath = options.overrideConfigPath
+      ? path.resolve(options.overrideConfigPath)
+      : resolveClaudeDesktopConfigPath().configPath;
+  }
+
+  let currentObj: { mcpServers?: Record<string, unknown>; [k: string]: unknown } = {};
+  let backupPath: string | undefined;
+
+  if (fs.existsSync(targetPath)) {
+    const raw = fs.readFileSync(targetPath, 'utf8').trim();
+    if (raw) {
+      try {
+        const parsed = JSON.parse(raw);
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          throw new Error('Root JSON must be an object');
+        }
+        currentObj = parsed as typeof currentObj;
+      } catch {
+        throw new ValidationError(
+          `现有配置文件不是合法 JSON，已拒绝覆盖以保护原数据：${targetPath}`,
+          400,
+          'invalid_mcp_json'
+        );
+      }
+      const ts = new Date().toISOString().replace(/[:.]/g, '-');
+      backupPath = `${targetPath}.bak-${ts}.json`;
+      fs.writeFileSync(backupPath, raw, 'utf8');
+    }
+  } else {
+    fs.mkdirSync(path.dirname(targetPath), { recursive: true });
+  }
+
+  const entry = buildClaudeMcpEntry(safeHubUrl, safeAgentId);
+  currentObj.mcpServers =
+    currentObj.mcpServers && typeof currentObj.mcpServers === 'object' && !Array.isArray(currentObj.mcpServers)
+      ? currentObj.mcpServers
+      : {};
+  currentObj.mcpServers['ai-combazation'] = entry;
+
+  const tmpPath = `${targetPath}.tmp-${process.pid}-${Date.now()}`;
+  fs.writeFileSync(tmpPath, JSON.stringify(currentObj, null, 2) + '\n', 'utf8');
+  fs.renameSync(tmpPath, targetPath);
+
+  const snippet = JSON.stringify({ mcpServers: { 'ai-combazation': entry } }, null, 2);
+  const message =
+    options.target === 'project_mcp'
+      ? `已写入项目级 ${targetPath}，在 Claude Code 标签页打开该目录并允许 MCP 连接即可。`
+      : `已写入 Claude 桌面版全局配置 ${targetPath}，请完全退出并重启 Claude 桌面版使其生效。`;
+
+  return { ok: true, targetPath, backupPath, entry, snippet, message };
+}
+
 export async function detectClaudeDesktop(): Promise<DetectedClientInfo> {
   const checkedAt = new Date().toISOString();
   const candidates: string[] = [];
+  let msixPkgPath: string | undefined;
   if (process.platform === 'win32') {
     const localAppData = process.env.LOCALAPPDATA || '';
     if (localAppData) {
@@ -497,24 +660,39 @@ export async function detectClaudeDesktop(): Promise<DetectedClientInfo> {
         path.join(localAppData, 'AnthropicClaude', 'claude.exe'),
         path.join(localAppData, 'Programs', 'claude-desktop', 'Claude.exe')
       );
+      const pkgsDir = path.join(localAppData, 'Packages');
+      if (fs.existsSync(pkgsDir)) {
+        try {
+          const hit = fs
+            .readdirSync(pkgsDir, { withFileTypes: true })
+            .find((e) => e.isDirectory() && /^Claude_/i.test(e.name));
+          if (hit) msixPkgPath = path.join(pkgsDir, hit.name);
+        } catch {
+          // ignore
+        }
+      }
     }
   } else if (process.platform === 'darwin') {
     candidates.push('/Applications/Claude.app');
   }
-  const foundPath = candidates.find((p) => p && fs.existsSync(p));
+  const foundPath = candidates.find((p) => p && fs.existsSync(p)) || msixPkgPath;
+  const mcpInfo = inspectClaudeDesktopMcpConfig();
   return {
     id: 'claude_desktop',
     name: 'Claude Desktop (MCP)',
-    installed: Boolean(foundPath),
+    installed: Boolean(foundPath || mcpInfo.exists),
     executablePath: foundPath,
     authStatus: 'unknown',
-    authMethod: '由 Claude 桌面版独立管理授权（通过 .mcp.json 连接 Hub）',
+    authMethod: '由 Claude 桌面版独立管理授权（通过 MCP 配置文件连接 Hub）',
     availableChannels: ['mcp'],
     recommendedChannel: 'mcp',
-    connected: false,
-    detail: foundPath
-      ? `已检测到 Claude 桌面版（${foundPath}），可通过 MCP 协议接入协作。`
-      : '未在默认路径检测到 Claude 桌面版；仍可手动配置 .mcp.json 接入。',
+    connected: mcpInfo.configured,
+    entryPath: mcpInfo.detectedConfigPath,
+    detail: mcpInfo.configured
+      ? `已写入 Claude MCP 配置（${mcpInfo.detectedConfigPath}），重启 Claude 桌面版即可使用。`
+      : foundPath
+        ? `已检测到 Claude 桌面版（${foundPath}），可点击「一键写入 Claude 桌面版 MCP 配置」接入。`
+        : '未在默认路径检测到 Claude 桌面版；仍可点击写入全局配置或项目 .mcp.json 接入。',
     checkedAt,
   };
 }
@@ -543,7 +721,7 @@ export async function detectAllClients(hub?: Hub): Promise<DetectedClientInfo[]>
 export async function applyOneClickClientConfig(
   hub: Hub,
   clientId: DetectedClientId,
-  options: { hubUrl?: string; writeAntigravityMcpFile?: boolean } = {}
+  options: { hubUrl?: string; writeAntigravityMcpFile?: boolean; writeClaudeMcpFile?: boolean } = {}
 ): Promise<{ ok: boolean; message: string; agent?: AgentConfig; client: DetectedClientInfo }> {
   const clients = await detectAllClients(hub);
   const client = clients.find((c) => c.id === clientId);
@@ -622,6 +800,41 @@ export async function applyOneClickClientConfig(
     return {
       ok: true,
       message: `已一键配置「${updated.name}」为原生 Codex CLI (只读沙箱: ${updated.config.codexSandbox})`,
+      agent: updated,
+      client,
+    };
+  }
+
+  if (clientId === 'claude_desktop') {
+    const existing =
+      hub.store.getAgent('claude-code-local') ||
+      hub.store.listAgents().find((a) => a.adapter === 'mcp' && /claude/i.test(`${a.id} ${a.name}`));
+    const updated = hub.store.upsertAgent({
+      id: existing?.id || 'claude-code-local',
+      name: existing?.name || 'Claude 桌面版 (MCP)',
+      role: existing?.role || '架构师',
+      color: existing?.color || '#d97757',
+      avatar: existing?.avatar || 'CL',
+      adapter: 'mcp',
+      systemPrompt: existing?.systemPrompt || '',
+      config: existing?.config ?? {},
+    });
+    if (options.writeClaudeMcpFile) {
+      const wrote = writeClaudeDesktopMcpConfig({
+        hubUrl: options.hubUrl || 'http://127.0.0.1:18765',
+        agentId: updated.id,
+        target: 'desktop_global',
+      });
+      return {
+        ok: true,
+        message: wrote.message,
+        agent: updated,
+        client: await detectClaudeDesktop(),
+      };
+    }
+    return {
+      ok: true,
+      message: '已创建/确认 Claude 桌面版 (MCP) 成员，可一键写入全局配置或项目 .mcp.json。',
       agent: updated,
       client,
     };

@@ -15,8 +15,8 @@
    git status; git log --oneline -n 5
    ```
 3. **当前所处卡点说明**：
-   - **P2.1-A (`4bb00f7`)、P2.1-B1 (`f81081c`)、P2.1-B2 (`c899bf0`, `PASSED B2-37b5d689-21 code`) 均已通过 Codex 正式验收；P2.1-C 已完成本地实现与全量隔离验证**（`feat/v2-p2-1`，V2 EXE 大小 `95,281,664` 字节 / 90.87 MB，SHA-256 `794DCFAD32591AF7E20E95898D3F19E737E1B5B452CD57BAAE169294185090E8`）。
-   - P2.1-C 验证汇总：`tests/p21c-relay-canvas-claude.test.mjs` **5/5**、`workflow-graph-corpus` **104+21+40**、`human-gate-b2` **20/20 组**、`integration.test.mjs` **Scenarios 0–35 + Bonus + EXE 冒烟/单实例**、Codex 只读回归脚本 **38/38**（`gate 8/8`、`edges 8/8`、`crash 10/10`、`resume 3/3`、`editor 5/5`、`claude-mcp 4/4`）、密钥扫描 **0 匹配**、隔离浏览器 QA（8 快速卡 + Claude Code 诚实检测、三栏画布 + 连线交接卡片 + 保存刷新持久化、`file_relay` 专属等待卡片与 `human_gate` 隔离、0 控制台/HTTP 错误）全部通过。
+   - **P2.1-A (`4bb00f7`)、P2.1-B1 (`f81081c`)、P2.1-B2 (`c899bf0`, `PASSED B2-37b5d689-21 code`) 均已通过 Codex 正式验收；P2.1-C 及极简 UX / Claude 桌面版一键写入 MCP 均已完成本地实现与验证**（`feat/v2-p2-1`，V2 EXE 大小 `95,303,680` 字节 / 90.89 MB，SHA-256 `8969732FC1CAD2B8752866DDAF78063561829A15178D4E6F449C61EF5198F4BF`）。
+   - 验证汇总：`tests/p21c-relay-canvas-claude.test.mjs` **6/6**、`human-gate-b2` **20/20 组**、Codex 只读回归 `editor.mjs` **5/5** & `claude-mcp.mjs` **4/4**、密钥扫描 **0 匹配**、隔离浏览器 UX QA（4 大场景卡、空白画布点击成员自动连线且校验通过、中文角色下拉 5 项、大白话快捷任务按钮、点击连线查看交接机制、保存刷新持久化、MCP 模型区大白话提示 + 3 个 Claude MCP 配置按钮、0 控制台错误）全部通过。
    - **尚未验证的范围**：Claude Code CLI、Anthropic API 与 `file_relay` 均通过模拟可执行脚本 / 本地模拟 HTTP / 模拟客户端验证；真实 Claude 账号终端/桌面版/API、Linux 构建与付费远端模型调用尚未运行。
    - **Codex 额度已耗尽**：当前不再向 `AI-Combazation-协作.md` 提验或轮询。后续按 **P2.1-D → 真机/跨平台校验 → Release-Gate** 推进，暂不创建稳定标签或公开发布。
 

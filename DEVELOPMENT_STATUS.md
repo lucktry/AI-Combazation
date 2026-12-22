@@ -13,11 +13,11 @@
 | **Release-Gate 安全规划提交** | `684faea5ece2c76402d7715026a1feed4fc68094` (`docs(security): add pre-release BYOK credential security and release isolation gate`) |
 | **P2.1-B1 验收基线** | `f81081c` (✅ Codex 正式通过 `PASSED B1-f448c5ec-5`，137/137 独立核验) |
 | **P2.1-B2 设计与代码提交** | `a891e57` → `a89fc9b` → `af92ff4` → `6253ba8` → `25edff2` → `c899bf0`（✅ Codex 正式通过 `PASSED B2-37b5d689-21 code`，161/161 独立核验） |
-| **P2.1-C 共享文件接力、画布编辑器与 Claude 接入** | 当前本地提交（✅ `p21c 5/5`、`corpus 104+21+40`、`B2 20/20`、`integration 0–35 + Bonus + EXE smoke`、Codex 只读回归 `38/38`、密钥扫描 `0`、隔离浏览器 QA 全通过） |
+| **P2.1-C 共享文件接力、画布编辑器与 Claude 接入** | `e372493` + 本轮极简 UX 与 Claude MCP 自动写入提交（✅ `p21c 6/6`、`B2 20/20`、Codex `editor 5/5` + `claude-mcp 4/4`、密钥扫描 `0`、隔离浏览器 UX QA 全通过） |
 | **稳定前提基线** | `29db5ac` / `fea9f96`（P2.0.4）、`4bb00f7`（P2.1-A）、`f81081c`（P2.1-B1）、`c899bf0`（P2.1-B2） |
 | **前期里程碑标签** | `v1.0.0` (`1f1db90`)、`v2.0-p1.6.2` (`2839c11`)（P2.0.2–P2.1 暂未创建稳定标签或公开发布，待 Release-Gate 与全阶段验收） |
 | **V2 单文件产物** | `dist/ai-combazation-v2.exe` |
-| **产物大小 / SHA-256** | `95,281,664` 字节（90.87 MB） / `794DCFAD32591AF7E20E95898D3F19E737E1B5B452CD57BAAE169294185090E8` |
+| **产物大小 / SHA-256** | `95,303,680` 字节（90.89 MB） / `8969732FC1CAD2B8752866DDAF78063561829A15178D4E6F449C61EF5198F4BF` |
 | **本机 Hub 运行状态** | 未改动默认 `18765` Hub、试用 `18800` Hub 与宿主 `--mcp-stdio` 进程；全部测试与浏览器验收均在独立 `--port` / `--data-dir` 隔离运行 |
 
 ---
