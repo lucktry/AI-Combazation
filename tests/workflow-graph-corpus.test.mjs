@@ -385,7 +385,17 @@ function makeInvalidCorpus() {
   add('unreachable-node', () => { const x = g(); x.nodes.push({ id: 'orphan', kind: 'work', name: 'Orphan', position: { x: 0, y: 90 }, agentId: 'a1', promptTemplate: 'x' }); return { type: 'compile', graph: x }; }, /不可达|孤立/);
   add('illegal-branch', () => { const x = g(); x.edges.push({ id: 'ef', source: 'w1', sourcePort: 'out', target: '__end__', targetPort: 'in' }); return { type: 'compile', graph: x }; }, /多条出边/);
   add('forward-cycle', () => { const x = g(); x.edges[2].target = 'w1'; return { type: 'compile', graph: x }; }, /环路|无法到达|汇入/);
-  add('human-gate-blocked', () => { const x = g(); x.nodes[1].kind = 'human_gate'; return { type: 'compile', graph: x }; }, /human_gate/);
+  add('unknown-node-kind', () => { const x = g(); x.nodes[1].kind = 'unknown_kind'; return { type: 'compile', graph: x }; }, /未知节点类型|kind|node/);
+  add('human-gate-strict-readonly', () => { const x = g(); x.nodes.splice(2, 0, { id: 'hg_bad', kind: 'human_gate', name: 'HG', position: { x: 300, y: 0 }, strictReadOnly: true }); return { type: 'compile', graph: x }; }, /strictReadOnly|human_gate/);
+  add('human-gate-onfailure-continue', () => { const x = g(); x.nodes.splice(2, 0, { id: 'hg_bad2', kind: 'human_gate', name: 'HG', position: { x: 300, y: 0 }, onFailure: 'continue' }); return { type: 'compile', graph: x }; }, /onFailure|human_gate/);
+  add('human-gate-budget-conflict', () => {
+    const x = g();
+    x.nodes.push({ id: 'hg_c', kind: 'human_gate', name: 'HG', position: { x: 500, y: 0 }, maxRounds: 4 });
+    x.edges[2].target = 'hg_c';
+    x.edges.push({ id: 'hg_fwd', source: 'hg_c', sourcePort: 'approve', target: '__end__', targetPort: 'in' });
+    x.edges.push({ id: 'hg_rej', source: 'hg_c', sourcePort: 'reject', target: 'w1', targetPort: 'in', maxRounds: 4 });
+    return { type: 'compile', graph: x };
+  }, /冲突|预算|maxRounds/);
   add('non-lossless-work-loop', () => ({ type: 'decompile', steps: [{ id: 'w1', name: 'W', agentId: 'a1', stepType: 'work', promptTemplate: 'x', loopTargetStepId: 'w1', maxRounds: 2 }] }), /audit|非审计/);
   add('conflict-budget', () => ({ type: 'compile', graph: g(), defaultMaxRounds: 4 }), /冲突/);
   add('raw-pipeline-bad-binding', () => ({ type: 'rawPipeline', payload: { id: 'x', name: 'x', steps: [{ id: 'w1', name: 'w', agentId: 'a1', stepType: 'work', bindingMode: 'fixd', promptTemplate: 'x' }] } }), /bindingMode/);
@@ -565,6 +575,25 @@ try {
     const minExecCount = minimized.nodes.filter((n) => n.kind !== 'start' && n.kind !== 'end').length;
     assert.equal(minExecCount, 1, `Minimizer should shrink 8-node fault to 1 node, got ${minExecCount}`);
     console.log(`[corpus] PASS minimizer-demo (synthetic 8-node fault -> ${minExecCount} exec node n5)`);
+  }
+
+  // P2.1-B2: Agentless human_gate valid lossless round-trip check
+  if (!REPLAY_ID) {
+    const hgSteps = [
+      { id: 'w1', name: 'Work', stepType: 'work', agentId: 'a1', bindingMode: 'fixed', promptTemplate: '{{input}}' },
+      { id: 'a1', name: 'Audit', stepType: 'audit', agentId: 'a2', bindingMode: 'fixed', promptTemplate: '{{prev_output}}', loopTargetStepId: 'w1', maxRounds: 3 },
+      { id: 'hg1', name: 'Confirm', stepType: 'human_gate', promptTemplate: '', loopTargetStepId: 'w1', maxRounds: 3 },
+      { id: 'n1', name: 'Notify', stepType: 'notify', agentId: 'a1', bindingMode: 'fixed', promptTemplate: '{{prev_output}}' },
+    ];
+    const hgDec = wg.decompileStepsToWorkflowGraph({ steps: hgSteps, defaultMaxRounds: 3 });
+    assert.equal(hgDec.valid, true, `human_gate decompile failed: ${hgDec.errors.join('; ')}`);
+    const hgComp = wg.compileWorkflowGraphToSteps(hgDec.graph, { defaultMaxRounds: 3 });
+    assert.equal(hgComp.valid, true, `human_gate compile failed: ${hgComp.errors.join('; ')}`);
+    assert.equal(hgComp.steps.length, 4);
+    assert.equal(hgComp.steps[2].stepType, 'human_gate');
+    assert.equal(hgComp.steps[2].loopTargetStepId, 'w1');
+    assert.equal(hgComp.steps[2].maxRounds, 3);
+    console.log('[corpus] PASS human_gate agentless round-trip (coexisting audit+human_gate shared budget)');
   }
 
   // Bounded performance benchmark (Bonus #2)

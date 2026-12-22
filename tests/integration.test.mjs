@@ -2546,17 +2546,29 @@ async function runTests() {
       });
       assert.equal(stalePut.status, 409);
 
-      // Reject unknown var, missing agent, undefined loop target, >1 loops, human_gate, audit onFailure: continue
+      // Reject unknown var, missing agent, undefined loop target, unknown_kind, audit onFailure: continue (and accept agentless human_gate!)
       for (const badBody of [
         { id: 'bad-agent', name: 'Bad', steps: [{ id: 's1', name: 'S1', agentId: 'no-such-agent', stepType: 'work', promptTemplate: '{{input}}' }] },
         { id: 'bad-loop', name: 'Bad', steps: [{ id: 's1', name: 'S1', agentId: 'p20-dev-c', stepType: 'audit', loopTargetStepId: 'missing', maxRounds: 2, promptTemplate: '{{input}}' }] },
         { id: 'bad-var', name: 'Bad', steps: [{ id: 's1', name: 'S1', agentId: 'p20-dev-c', stepType: 'work', promptTemplate: '{{unknown_var_xyz}}' }] },
-        { id: 'bad-node', name: 'Bad', steps: [{ id: 's1', name: 'S1', agentId: 'p20-dev-c', stepType: 'human_gate', promptTemplate: '{{input}}' }] },
+        { id: 'bad-node', name: 'Bad', steps: [{ id: 's1', name: 'S1', agentId: 'p20-dev-c', stepType: 'unknown_kind', promptTemplate: '{{input}}' }] },
         { id: 'bad-cont', name: 'Bad', steps: [{ id: 's1', name: 'S1', agentId: 'p20-aud-d', stepType: 'audit', onFailure: 'continue', promptTemplate: '{{input}}' }] },
       ]) {
         const res = await apiJson(baseUrl, '/api/pipelines', { method: 'POST', body: JSON.stringify(badBody) });
         assert.equal(res.status, 400, `Expected 400 for invalid pipeline ${badBody.id}`);
       }
+      const validHgSave = await apiJson(baseUrl, '/api/pipelines', {
+        method: 'POST',
+        body: JSON.stringify({
+          id: 'p20-valid-human-gate',
+          name: 'Valid Human Gate',
+          steps: [
+            { id: 's1', name: 'Dev', agentId: 'p20-dev-c', stepType: 'work', promptTemplate: '{{input}}' },
+            { id: 'hg1', name: 'Approve', stepType: 'human_gate', promptTemplate: '' },
+          ],
+        }),
+      });
+      assert.equal(validHgSave.status, 201, 'Agentless human_gate workflow must save cleanly in P2.1-B2');
 
       // Secret redaction check in frozen snapshot & run export using an API agent with secret key
       const secretKey = 'sk-p20-super-secret-999';
@@ -5274,7 +5286,9 @@ process.stdin.on('end',()=>{
           ['downstream-reject', (() => { const g = structuredClone(baseValidGraph); g.edges.find((e) => e.sourcePort === 'reject').target = 'done_note'; return g; })()],
           ['budget-zero', (() => { const g = structuredClone(baseValidGraph); g.edges.find((e) => e.sourcePort === 'reject').maxRounds = 0; g.nodes.find((n) => n.id === 'qa').maxRounds = 0; return g; })()],
           ['budget-over10', (() => { const g = structuredClone(baseValidGraph); g.edges.find((e) => e.sourcePort === 'reject').maxRounds = 11; g.nodes.find((n) => n.id === 'qa').maxRounds = 11; return g; })()],
-          ['human-gate', (() => { const g = structuredClone(baseValidGraph); g.nodes[1].kind = 'human_gate'; return g; })()],
+          ['unknown-node-kind', (() => { const g = structuredClone(baseValidGraph); g.nodes[1].kind = 'unknown_kind'; return g; })()],
+          ['human-gate-strict-readonly', (() => { const g = structuredClone(baseValidGraph); g.nodes.splice(2, 0, { id: 'hg_bad', kind: 'human_gate', name: 'HG', position: { x: 300, y: 0 }, strictReadOnly: true }); return g; })()],
+          ['human-gate-budget-conflict', (() => { const g = structuredClone(baseValidGraph); g.nodes.push({ id: 'hg_c', kind: 'human_gate', name: 'HG', position: { x: 500, y: 0 }, maxRounds: 4 }); g.edges.find((e) => e.source === 'qa' && e.sourcePort === 'approve').target = 'hg_c'; g.edges.push({ id: 'hg_fwd', source: 'hg_c', sourcePort: 'approve', target: 'done_note', targetPort: 'in' }); g.edges.push({ id: 'hg_rej', source: 'hg_c', sourcePort: 'reject', target: 'prep', targetPort: 'in', maxRounds: 4 }); return g; })()],
         ];
         for (const [label, g] of badCases) {
           const cBad = await apiJson(baseUrl, '/api/pipelines/compile-graph', {
@@ -5283,7 +5297,7 @@ process.stdin.on('end',()=>{
           });
           assert.equal(cBad.status, 400, `compile-graph must reject negative case: ${label}`);
         }
-        // Non-lossless decompile guard (non-audit step with loopTargetStepId)
+        // Non-lossless decompile guard (non-audit/non-human_gate step with loopTargetStepId)
         const nonLossless = await apiJson(baseUrl, '/api/pipelines/decompile-graph', {
           method: 'POST',
           body: JSON.stringify({
@@ -5292,39 +5306,37 @@ process.stdin.on('end',()=>{
         });
         assert.equal(nonLossless.status, 400, 'decompile-graph must refuse non-audit step with loopTargetStepId');
 
-        // Seed human_gate workflow directly in temp config & prove startPipelineRun rejects it (never skipped!)
-        const hgCfg = JSON.parse(fs.readFileSync(path.join(tempDataDir, 'config.json'), 'utf8'));
-        hgCfg.pipelines.push({
-          id: 'p33-hg-seeded',
-          name: 'Seeded HG',
-          description: 'hg',
-          steps: [{ id: 'hg', name: 'Gate', agentId: 'p33-fixed-prep', stepType: 'human_gate', promptTemplate: 'Confirm' }],
-        });
-        // Check via /api/pipelines/validate AND via separate mini-hub reload on hgCfg
-        const hgVal = await apiJson(baseUrl, '/api/pipelines/validate', {
+        // Validate rejects unknown stepType and conflicting human_gate + audit budgets (while accepting valid agentless human_gate!)
+        const unkVal = await apiJson(baseUrl, '/api/pipelines/validate', {
           method: 'POST',
-          body: JSON.stringify({ id: 'hg-val', name: 'hg', steps: [{ id: 'hg', name: 'Gate', agentId: 'p33-fixed-prep', stepType: 'human_gate', promptTemplate: 'Confirm' }] }),
+          body: JSON.stringify({ id: 'unk-val', name: 'unk', steps: [{ id: 'u1', name: 'U', agentId: 'p33-fixed-prep', stepType: 'unknown_kind', promptTemplate: 'Confirm' }] }),
         });
-        assert.equal(hgVal.data.valid, false);
-        assert.ok(hgVal.data.errors.some((e) => e.includes('human_gate')));
-        const hgDir = makeTempDir('combazation-p33-hg-');
-        try {
-          fs.writeFileSync(path.join(hgDir, 'config.json'), JSON.stringify(hgCfg, null, 2), 'utf8');
-          const hgHub = spawn(process.execPath, [bundlePath, '--port', '0', '--data-dir', hgDir, '--no-open'], { cwd: rootDir, windowsHide: true });
-          try {
-            const hgUrl = await waitForUrl(hgHub);
-            const hgRun = await apiJson(hgUrl, '/api/runs', {
-              method: 'POST',
-              body: JSON.stringify({ pipelineId: 'p33-hg-seeded', input: 'Should reject human_gate' }),
-            });
-            assert.equal(hgRun.status, 400, 'Runtime must reject human_gate workflow rather than silently skipping it');
-          } finally {
-            hgHub.kill();
-            await new Promise((r) => hgHub.once('exit', () => r()));
-          }
-        } finally {
-          try { fs.rmSync(hgDir, { recursive: true, force: true }); } catch {}
-        }
+        assert.equal(unkVal.data.valid, false);
+        const hgConflictVal = await apiJson(baseUrl, '/api/pipelines/validate', {
+          method: 'POST',
+          body: JSON.stringify({
+            id: 'hg-conflict-val',
+            name: 'hg-conflict',
+            steps: [
+              { id: 'w1', name: 'W', agentId: 'p33-fixed-prep', stepType: 'work', promptTemplate: '{{input}}' },
+              { id: 'a1', name: 'A', agentId: 'p33-fixed-prep', stepType: 'audit', promptTemplate: '{{prev_output}}', loopTargetStepId: 'w1', maxRounds: 2 },
+              { id: 'hg', name: 'Gate', stepType: 'human_gate', promptTemplate: '', loopTargetStepId: 'w1', maxRounds: 4 },
+            ],
+          }),
+        });
+        assert.equal(hgConflictVal.data.valid, false, 'Conflicting audit + human_gate budgets must fail validation');
+        const hgValidVal = await apiJson(baseUrl, '/api/pipelines/validate', {
+          method: 'POST',
+          body: JSON.stringify({
+            id: 'hg-ok-val',
+            name: 'hg-ok',
+            steps: [
+              { id: 'w1', name: 'W', agentId: 'p33-fixed-prep', stepType: 'work', promptTemplate: '{{input}}' },
+              { id: 'hg', name: 'Gate', stepType: 'human_gate', promptTemplate: '' },
+            ],
+          }),
+        });
+        assert.equal(hgValidVal.data.valid, true, 'Agentless human_gate must pass validation in P2.1-B2');
 
         // 33C: Simultaneous graph + conflicting steps -> 400; matching graph + steps -> 200/201; legacy steps-only preserved
         const curGraphWf33 = (await apiJson(baseUrl, '/api/pipelines/p33-graph-wf')).data.pipeline;
@@ -5766,6 +5778,61 @@ process.stdin.on('end',()=>{
           try { fs.rmSync(r34dWs, { recursive: true, force: true }); } catch {}
         }
 
+        // 34D-2: Shuffled work -> notify cross-restart continue_stage regression (preserved alongside 34D audit case)
+        const r34dnData = makeTempDir('combazation-p34dn-data-');
+        const r34dnWs = makeTempDir('combazation-p34dn-ws-');
+        const r34dnLog = path.join(r34dnWs, 'calls.log');
+        const r34dnFlag = path.join(r34dnWs, 'fail-once.flag');
+        try {
+          let dnHub = spawn(process.execPath, [bundlePath, '--port', '0', '--data-dir', r34dnData, '--no-open'], { cwd: rootDir, windowsHide: true });
+          try {
+            let dnUrl = await waitForUrl(dnHub);
+            fs.writeFileSync(r34dnFlag, '1', 'utf8');
+            await setMockCliAgent(dnUrl, 'p34dn-work', 'DNWork', '开发者', `require('fs').appendFileSync(${JSON.stringify(r34dnLog)}, 'WORK\\n'); console.log('WORK_OK_PAYLOAD')`);
+            await setMockCliAgent(dnUrl, 'p34dn-nA', 'DNNotA', '通知', `const fs=require('fs'); let p=''; process.stdin.on('data',c=>p+=c); process.stdin.on('end',()=>{ fs.appendFileSync(${JSON.stringify(r34dnLog)}, 'NA:'+p.includes('TOK_NA')+':'+p.includes('WORK_OK_PAYLOAD')+'\\n'); if(fs.existsSync(${JSON.stringify(r34dnFlag)})){ fs.unlinkSync(${JSON.stringify(r34dnFlag)}); process.exit(2); } console.log('NA_DONE'); });`);
+            await setMockCliAgent(dnUrl, 'p34dn-nB', 'DNNotB', '通知', `const fs=require('fs'); let p=''; process.stdin.on('data',c=>p+=c); process.stdin.on('end',()=>{ fs.appendFileSync(${JSON.stringify(r34dnLog)}, 'NB:'+p.includes('TOK_NB')+':'+p.includes('WORK_OK_PAYLOAD')+'\\n'); console.log('NB_DONE'); });`);
+            const dnGraph = {
+              schemaVersion: 1,
+              nodes: [
+                { id: 'end_n', kind: 'end', name: 'End', position: { x: 600, y: 0 } },
+                { id: 'ntf_n', kind: 'notify', name: 'Notify', position: { x: 400, y: 0 }, agentId: 'p34dn-nA', bindingMode: 'fixed', promptTemplate: 'TOK_NA {{prev_output}}' },
+                { id: 'start_n', kind: 'start', name: 'Start', position: { x: 0, y: 0 } },
+                { id: 'wrk_n', kind: 'work', name: 'Work', position: { x: 200, y: 0 }, agentId: 'p34dn-work', bindingMode: 'fixed', promptTemplate: 'WRK {{input}}' },
+              ],
+              edges: [
+                { id: 'ne3', source: 'ntf_n', sourcePort: 'out', target: 'end_n', targetPort: 'in' },
+                { id: 'ne1', source: 'start_n', sourcePort: 'out', target: 'wrk_n', targetPort: 'in' },
+                { id: 'ne2', source: 'wrk_n', sourcePort: 'out', target: 'ntf_n', targetPort: 'in' },
+              ],
+            };
+            const dnp1 = (await apiJson(dnUrl, '/api/pipelines', { method: 'POST', body: JSON.stringify({ id: 'p34dn-wf', name: 'DNWF', purpose: 'custom', defaultAutoFinalFix: false, graph: dnGraph }) })).data.pipeline;
+            const dnFail = await waitForRunEnd(dnUrl, (await apiJson(dnUrl, '/api/runs', { method: 'POST', body: JSON.stringify({ pipelineId: 'p34dn-wf', expectedPipelineVersion: dnp1.version, input: 'go', workspaceDir: r34dnWs }) })).data.run.id);
+            assert.equal(dnFail.status, 'failed');
+            const dnNextG = structuredClone(dnp1.graph);
+            Object.assign(dnNextG.nodes.find((n) => n.id === 'ntf_n'), { agentId: 'p34dn-nB', promptTemplate: 'TOK_NB {{prev_output}}' });
+            await apiJson(dnUrl, '/api/pipelines/p34dn-wf', { method: 'PUT', body: JSON.stringify({ expectedRevision: dnp1.revision, graph: dnNextG }) });
+            dnHub.kill();
+            await new Promise((r) => dnHub.once('exit', () => r()));
+            dnHub = spawn(process.execPath, [bundlePath, '--port', '0', '--data-dir', r34dnData, '--no-open'], { cwd: rootDir, windowsHide: true });
+            dnUrl = await waitForUrl(dnHub);
+            const dnCont = await waitForRunEnd(dnUrl, (await apiJson(dnUrl, `/api/runs/${dnFail.id}/retry`, { method: 'POST', body: JSON.stringify({ mode: 'continue_stage' }) })).data.run.id);
+            assert.equal(dnCont.status, 'completed');
+            const dnFresh = await waitForRunEnd(dnUrl, (await apiJson(dnUrl, '/api/runs', { method: 'POST', body: JSON.stringify({ pipelineId: 'p34dn-wf', input: 'go2', workspaceDir: r34dnWs }) })).data.run.id);
+            assert.equal(dnFresh.status, 'completed');
+            assert.deepEqual(
+              fs.readFileSync(r34dnLog, 'utf8').trim().split(/\r?\n/),
+              ['WORK', 'NA:true:true', 'NA:true:true', 'WORK', 'NB:true:true'],
+              'Shuffled work->notify cross-restart continue must keep frozen NA without rerunning work'
+            );
+          } finally {
+            dnHub.kill();
+            await new Promise((r) => dnHub.once('exit', () => r()));
+          }
+        } finally {
+          try { fs.rmSync(r34dnData, { recursive: true, force: true }); } catch {}
+          try { fs.rmSync(r34dnWs, { recursive: true, force: true }); } catch {}
+        }
+
         // 34E: Raw enum/type validation & unified dual-input conflict without echoing sensitive prompt body
         const secretPrompt = 'SENSITIVE_PROMPT_TEXT_DO_NOT_ECHO_34E';
         const badBindG = structuredClone(g34Init); badBindG.nodes[1].bindingMode = 'fixd';
@@ -5943,6 +6010,113 @@ process.stdin.on('end',()=>{
         try { fs.rmSync(ws34, { recursive: true, force: true }); } catch {}
       }
     }
+
+    // -----------------------------------------------------------------------
+    // Scenario 35: P2.1-B2 End-to-End human_gate smoke (approve, reject, invalidation)
+    // -----------------------------------------------------------------------
+    {
+      const ws35 = makeTempDir('combazation-p35-ws-');
+      try {
+        const log35 = path.join(ws35, 'calls.log');
+        const waitForWaitingInput = async (url, runId, timeoutMs = 20000) => {
+          const deadline = Date.now() + timeoutMs;
+          while (Date.now() < deadline) {
+            const r = (await apiJson(url, `/api/runs/${runId}`)).data.run;
+            if (r && r.status === 'waiting_input') return r;
+            if (r && ['completed', 'failed', 'review_failed', 'aborted'].includes(r.status)) {
+              throw new Error(`Expected waiting_input for ${runId}, got ${r.status}: ${r.error || ''}`);
+            }
+            await new Promise((res) => setTimeout(res, 150));
+          }
+          throw new Error(`Timed out waiting for waiting_input on ${runId}`);
+        };
+        await setMockCliAgent(baseUrl, 'p35-dev', 'P35Dev', '开发者', `const fs=require('fs'); const p=require('path'); let s=''; process.stdin.on('data',c=>s+=c); process.stdin.on('end',()=>{ fs.appendFileSync(${JSON.stringify(log35)}, 'DEV:'+(s.includes('FIX_THIS')?'REJ':'INIT')+'\\n'); fs.writeFileSync(p.join(process.cwd(),'artifact.txt'), s.includes('FIX_THIS')?'v2':'v1'); console.log('DEV_OUT_'+(s.includes('FIX_THIS')?'V2':'V1')); });`);
+        await setMockCliAgent(baseUrl, 'p35-aud', 'P35Aud', '审计官', `require('fs').appendFileSync(${JSON.stringify(log35)}, 'AUD\\n'); console.log('[VERDICT: APPROVE] AUD_OK');`);
+        await setMockCliAgent(baseUrl, 'p35-ntf', 'P35Ntf', '通知', `const fs=require('fs'); let s=''; process.stdin.on('data',c=>s+=c); process.stdin.on('end',()=>{ fs.appendFileSync(${JSON.stringify(log35)}, 'NTF:'+s.includes('DEV_OUT_V2')+':'+s.includes('SHIP_NOTE')+'\\n'); console.log('NTF_OK'); });`);
+
+        const p35 = await apiJson(baseUrl, '/api/pipelines', {
+          method: 'POST',
+          body: JSON.stringify({
+            id: 'p35-hg-smoke',
+            name: 'P35 HG Smoke',
+            purpose: 'custom',
+            defaultMaxRounds: 3,
+            defaultAutoFinalFix: false,
+            requiresDeliverableFiles: false,
+            steps: [
+              { id: 'dev', name: '开发', stepType: 'work', agentId: 'p35-dev', bindingMode: 'fixed', promptTemplate: 'DEV {{input}} {{prev_output}}' },
+              { id: 'aud', name: '审计', stepType: 'audit', agentId: 'p35-aud', bindingMode: 'fixed', promptTemplate: 'AUD {{prev_output}}' },
+              { id: 'gate', name: '人工确认', stepType: 'human_gate', promptTemplate: '', loopTargetStepId: 'dev', maxRounds: 3 },
+              { id: 'ntf', name: '交付通知', stepType: 'notify', agentId: 'p35-ntf', bindingMode: 'fixed', promptTemplate: 'NTF {{prev_output}} | {{last_audit}}' },
+            ],
+          }),
+        });
+        assert.equal(p35.status, 201);
+
+        // 1) Start -> enters human_gate -> reject once -> re-enters with new gateId -> approve with note -> notify runs
+        const r35Start = await apiJson(baseUrl, '/api/runs', {
+          method: 'POST',
+          body: JSON.stringify({ pipelineId: 'p35-hg-smoke', input: 'build feature', workspaceDir: ws35 }),
+        });
+        assert.equal(r35Start.status, 201);
+        const r35Wait1 = await waitForWaitingInput(baseUrl, r35Start.data.run.id);
+        assert.equal(r35Wait1.waitingSource, 'human_gate');
+        const gate1Id = r35Wait1.humanGate.gateId;
+        const rejRes = await apiJson(baseUrl, `/api/runs/${r35Wait1.id}/gates/${gate1Id}/decide`, {
+          method: 'POST',
+          body: JSON.stringify({ action: 'reject', note: 'FIX_THIS' }),
+        });
+        assert.equal(rejRes.status, 202);
+        const r35Wait2 = await waitForWaitingInput(baseUrl, r35Wait1.id);
+        const gate2Id = r35Wait2.humanGate.gateId;
+        assert.notEqual(gate2Id, gate1Id);
+        assert.equal(r35Wait2.round, 2);
+        // Stale gate1 replay must 409 stale_gate_id
+        const stale35 = await apiJson(baseUrl, `/api/runs/${r35Wait1.id}/gates/${gate1Id}/decide`, {
+          method: 'POST',
+          body: JSON.stringify({ action: 'reject', note: 'FIX_THIS' }),
+        });
+        assert.equal(stale35.status, 409);
+        assert.equal(stale35.data.code, 'stale_gate_id');
+        // Approve gate2 with note
+        const appRes = await apiJson(baseUrl, `/api/runs/${r35Wait1.id}/gates/${gate2Id}/decide`, {
+          method: 'POST',
+          body: JSON.stringify({ action: 'approve', note: 'SHIP_NOTE' }),
+        });
+        assert.equal(appRes.status, 202);
+        const r35Done = await waitForRunEnd(baseUrl, r35Wait1.id);
+        assert.equal(r35Done.status, 'completed');
+        assert.deepEqual(
+          fs.readFileSync(log35, 'utf8').trim().split(/\r?\n/),
+          ['DEV:INIT', 'AUD', 'DEV:REJ', 'AUD', 'NTF:true:true']
+        );
+
+        // 2) Mutate workspace while waiting at human_gate -> approve invalidated -> replay returns 409 gate_invalidated
+        const r35bStart = await apiJson(baseUrl, '/api/runs', {
+          method: 'POST',
+          body: JSON.stringify({ pipelineId: 'p35-hg-smoke', input: 'build feature 2', workspaceDir: ws35 }),
+        });
+        const r35bWait = await waitForWaitingInput(baseUrl, r35bStart.data.run.id);
+        fs.writeFileSync(path.join(ws35, 'artifact.txt'), 'TAMPERED_AFTER_GATE', 'utf8');
+        await apiJson(baseUrl, `/api/runs/${r35bWait.id}/gates/${r35bWait.humanGate.gateId}/decide`, {
+          method: 'POST',
+          body: JSON.stringify({ action: 'approve', note: 'OK' }),
+        });
+        const r35bEnd = await waitForRunEnd(baseUrl, r35bWait.id);
+        assert.equal(r35bEnd.status, 'review_failed');
+        assert.equal(r35bEnd.humanGate.status, 'invalidated');
+        const replayInv = await apiJson(baseUrl, `/api/runs/${r35bWait.id}/gates/${r35bWait.humanGate.gateId}/decide`, {
+          method: 'POST',
+          body: JSON.stringify({ action: 'approve', note: 'OK' }),
+        });
+        assert.equal(replayInv.status, 409);
+        assert.equal(replayInv.data.code, 'gate_invalidated');
+
+        console.log('[test] PASS Scenario 35: P2.1-B2 human_gate Approve/Reject/Stale/Invalidation Smoke');
+      } finally {
+        try { fs.rmSync(ws35, { recursive: true, force: true }); } catch {}
+      }
+    }
   } finally {
     hubProc.kill();
   }
@@ -5996,7 +6170,7 @@ process.stdin.on('end',()=>{
     }
   }
 
-  console.log('\nALL 34 REGRESSION SCENARIOS + P2.1-B1 HARDENING + P2.1-A ROLE DECOUPLING + P2.0.4 GUARD/SCOPE + P2.0.3 LOOP-BACK + P2.0.2 RETRY + P2.0.1 EDGE/GATE + P1.6.2 STABILITY + V2 BINARY SMOKE TESTS PASSED!');
+  console.log('\nALL 35 REGRESSION SCENARIOS + P2.1-B2 HUMAN GATE + P2.1-B1 HARDENING + P2.1-A ROLE DECOUPLING + P2.0.4 GUARD/SCOPE + P2.0.3 LOOP-BACK + P2.0.2 RETRY + P2.0.1 EDGE/GATE + P1.6.2 STABILITY + V2 BINARY SMOKE TESTS PASSED!');
 }
 
 runTests().catch((err) => {

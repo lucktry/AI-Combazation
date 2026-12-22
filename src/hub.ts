@@ -868,8 +868,8 @@ export class Hub extends EventEmitter {
       this.emit('workspace:locks', this.getWorkspaceLocks());
       return;
     }
-    // P2.1-B2: An old/superseded worker carrying a stale ownerToken MUST NEVER release a newer holder's lock!
-    if (ownerToken !== undefined && lock.activeOwnerToken !== ownerToken) {
+    // P2.1-B2: Only the EXACT current ownerToken (or undefined iff lock has no token) may release the lock!
+    if (lock.activeOwnerToken !== ownerToken) {
       return;
     }
     this.runWorkspaceKeys.delete(runId);

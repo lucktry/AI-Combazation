@@ -2080,20 +2080,30 @@ async function executePipeline(
   let lastAudit =
     run.continuationState?.lastAudit?.content ?? params.initialLastAudit ?? '';
 
-  // Restore previous outputs if resuming an extra round on a run with messages
+  // Restore previous outputs from legacy messages only when continuationState did not already record them
+  // (critical so human_gate approve annotations / reject notes in continuationState.prevOutput are never clobbered!)
+  const hasContPrevOutput = run.continuationState?.prevOutput !== undefined;
+  const hasContLastAudit = run.continuationState?.lastAudit !== undefined;
+  const contStepOutputKeys = new Set(Object.keys(run.continuationState?.stepOutputs || {}));
   for (const m of run.messages) {
     if (typeof m.content !== 'string') continue;
     if (m.content.startsWith('[格式未识别，自动重试审计')) continue;
     if (m.role === 'assistant' || m.role === 'audit') {
       if (m.metadata?.kind === 'gate_block') {
-        if (!run.continuationState?.lastAudit) {
+        if (!hasContLastAudit) {
           lastAudit = m.content;
         }
         continue;
       }
-      stepOutputs[m.stepId] = m.content;
-      prevOutput = m.content;
-      if (m.role === 'audit') lastAudit = m.content;
+      if (!contStepOutputKeys.has(m.stepId)) {
+        stepOutputs[m.stepId] = m.content;
+      }
+      if (!hasContPrevOutput) {
+        prevOutput = m.content;
+      }
+      if (m.role === 'audit' && !hasContLastAudit) {
+        lastAudit = m.content;
+      }
     }
   }
 
@@ -4152,6 +4162,9 @@ export function retryRun(
     if (options.overrideAgentId?.trim()) {
       const newAgentId = options.overrideAgentId.trim();
       const targetStep = resolvedSteps[initialStepIndex];
+      if (targetStep.stepType === 'human_gate') {
+        throw new ValidationError(`人工审批节点「${targetStep.name}」不支持绑定或更换 AI 成员`, 400);
+      }
       const replacement = hub.store.getAgent(newAgentId);
       if (!replacement) {
         throw new ValidationError(`未找到更换的目标成员「${newAgentId}」`, 400);
@@ -4230,6 +4243,7 @@ export function retryRun(
       pipelineSnapshot: snap,
     };
     for (const s of resolvedSteps) {
+      if (s.stepType === 'human_gate') continue;
       resolveFrozenStepAgent(hub, tempRunForCheck, s, caps);
     }
 
