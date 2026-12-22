@@ -1375,9 +1375,16 @@
           )
         : [];
     const customRoViolations = customStepBindings.filter(
-      (b) => b.strictReadOnly && (!b.agentId || b.missing || !getAgentReadOnlyInfo(b.agentId).canEnforce)
+      (b, idx) =>
+        selectedCustomPipeline?.steps?.[idx]?.stepType !== 'human_gate' &&
+        b.strictReadOnly &&
+        (!b.agentId || b.missing || !getAgentReadOnlyInfo(b.agentId).canEnforce)
     );
-    const customMissingBindings = customStepBindings.filter((b) => !b.agentId || b.missing);
+    const customMissingBindings = customStepBindings.filter(
+      (b, idx) =>
+        selectedCustomPipeline?.steps?.[idx]?.stepType !== 'human_gate' &&
+        (!b.agentId || b.missing)
+    );
     const reviewBlocked =
       (d.collabMode === 'code_review' && (!effReviewerId || Boolean(reviewerRo && !reviewerRo.canEnforce))) ||
       customRoViolations.length > 0 ||

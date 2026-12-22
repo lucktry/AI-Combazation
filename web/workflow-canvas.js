@@ -178,15 +178,28 @@
       validateTimer = setTimeout(async () => {
         if (!ctx) return;
         try {
-          const res = await api('/api/pipelines/compile-graph', {
+          const res = await api('/api/pipelines/validate', {
             method: 'POST',
             body: JSON.stringify({
+              id: ctx.id,
+              name: (ctx.name || '').trim() || '未命名草稿',
+              purpose: ctx.purpose || 'custom',
               graph: ctx.graph,
               defaultMaxRounds: Number(ctx.defaultMaxRounds) || 3,
-              validateAgents: false,
+              defaultAutoFinalFix: Boolean(ctx.defaultAutoFinalFix),
+              defaultMaxFinalFixRounds: Number(ctx.defaultMaxFinalFixRounds) || 0,
             }),
           });
-          ctx.validation = { valid: true, errors: [], count: res.steps?.length || 0 };
+          const execCount = (ctx.graph.nodes || []).filter((n) => n.kind !== 'start' && n.kind !== 'end').length;
+          if (res.valid) {
+            ctx.validation = { valid: true, errors: [], count: execCount };
+          } else {
+            ctx.validation = {
+              valid: false,
+              errors: Array.isArray(res.errors) && res.errors.length ? res.errors : ['图校验未通过'],
+              count: 0,
+            };
+          }
         } catch (err) {
           ctx.validation = { valid: false, errors: [err.message || '图校验未通过'], count: 0 };
         }
@@ -460,7 +473,7 @@
                 ? `
               <div class="field-group">
                 <label class="field-label">选择角色</label>
-                <select class="select select-sm" onchange="window.workflowCanvas.updateNode('${esc(node.id)}', 'roleSlot', this.value)">
+                <select class="select select-sm" data-field="roleSlot" onchange="window.workflowCanvas.updateNode('${esc(node.id)}', 'roleSlot', this.value, true)">
                   ${roles.map((r) => `<option value="${esc(r.id)}" ${(node.roleSlot || (isAudit ? 'auditor' : 'developer')) === r.id ? 'selected' : ''}>${esc(r.label)}</option>`).join('')}
                 </select>
               </div>
@@ -468,7 +481,9 @@
                 : `
               <div class="field-group">
                 <label class="field-label">选择 AI 成员</label>
-                <select class="select select-sm" onchange="window.workflowCanvas.updateNode('${esc(node.id)}', 'agentId', this.value)">
+                <select class="select select-sm" data-field="agentId" onchange="window.workflowCanvas.updateNode('${esc(node.id)}', 'agentId', this.value, true)">
+                  <option value="" ${!node.agentId ? 'selected' : ''}>-- 请选择 AI 成员 --</option>
+                  ${node.agentId && !agents.some((a) => a.id === node.agentId) ? `<option value="${esc(node.agentId)}" selected>⚠️ 缺失成员 (${esc(node.agentId)})</option>` : ''}
                   ${agents.map((a) => `<option value="${esc(a.id)}" ${node.agentId === a.id ? 'selected' : ''}>${esc(a.name)}</option>`).join('')}
                 </select>
               </div>
@@ -489,27 +504,41 @@
                   </div>`
                 : ''
             }
-            <textarea class="textarea" rows="3" placeholder="${isGate ? '提醒自己重点检查哪些内容...' : '直接写大白话，不需要懂任何代码语法...'}" oninput="window.workflowCanvas.updateNode('${esc(node.id)}', 'promptTemplate', this.value)">${esc(node.promptTemplate || '')}</textarea>
+            <textarea class="textarea" data-field="promptTemplate" rows="3" placeholder="${isGate ? '提醒自己重点检查哪些内容...' : '直接写大白话，不需要懂任何代码语法...'}" oninput="window.workflowCanvas.updateNode('${esc(node.id)}', 'promptTemplate', this.value)">${esc(node.promptTemplate || '')}</textarea>
+            ${
+              !isGate
+                ? `<div class="wfc-chip-row" style="margin-top:4px;">
+                    ${['{{input}}', '{{prev_output}}', '{{last_audit}}', '{{changed_files}}', '{{test_results}}']
+                      .map(
+                        (ph) =>
+                          `<button type="button" class="wfc-task-chip mono" style="font-size:11px;" onclick="window.workflowCanvas.insertPlaceholder('${esc(node.id)}', '${esc(ph)}')">${esc(ph)}</button>`
+                      )
+                      .join('')}
+                    <button type="button" class="wfc-task-chip" id="wfcPreviewPromptBtn" onclick="window.workflowCanvas.previewPrompt('${esc(node.id)}')">实时预览</button>
+                  </div>
+                  <div id="wfcPromptPreviewBox" class="card-subtle mono hidden" style="margin-top:6px;font-size:11.5px;white-space:pre-wrap;max-height:130px;overflow:auto;"></div>`
+                : ''
+            }
           </div>
           ${
             isAudit || isGate
               ? `
             <div class="field-group">
               <label class="field-label">不通过时退回给谁</label>
-              <select class="select select-sm" onchange="window.workflowCanvas.setRejectTarget('${esc(node.id)}', this.value)">
+              <select class="select select-sm" data-field="rejectTarget" onchange="window.workflowCanvas.setRejectTarget('${esc(node.id)}', this.value)">
                 <option value="">不自动退回</option>
                 ${targetOpts}
               </select>
             </div>
             <div class="field-group">
               <label class="field-label">最多来回改几次（总轮次 1–10）</label>
-              <input type="number" class="input input-sm" min="1" max="10" value="${node.maxRounds || ctx.defaultMaxRounds || 3}" onchange="window.workflowCanvas.updateBudget(this.value)" />
+              <input type="number" class="input input-sm" data-field="maxRounds" min="1" max="10" value="${node.maxRounds || ctx.defaultMaxRounds || 3}" onchange="window.workflowCanvas.updateBudget(this.value)" />
             </div>
           `
               : ''
           }
           <details class="wfc-advanced">
-            <summary>高级设置（模型 / 超时 / 只读）</summary>
+            <summary>高级设置（模型 / 推理 / 系统提示词 / 测试 / 超时 / 只读）</summary>
             <div style="display:flex;flex-direction:column;gap:8px;margin-top:8px;">
               <div class="field-group">
                 <label class="field-label">节点 ID（稳定标识）</label>
@@ -520,14 +549,40 @@
                   ? `
                 <div class="field-group">
                   <label class="field-label">模型覆盖（可选）</label>
-                  <input class="input input-sm mono" value="${esc(node.modelOverride || '')}" placeholder="留空沿用成员默认" oninput="window.workflowCanvas.updateNode('${esc(node.id)}', 'modelOverride', this.value || undefined)" />
+                  <input class="input input-sm mono" data-field="modelOverride" value="${esc(node.modelOverride || '')}" placeholder="留空沿用成员默认" oninput="window.workflowCanvas.updateNode('${esc(node.id)}', 'modelOverride', this.value || undefined)" />
+                </div>
+                <div class="field-group">
+                  <label class="field-label">推理等级覆盖（可选）</label>
+                  <select class="select select-sm" data-field="reasoningEffortOverride" onchange="window.workflowCanvas.updateNode('${esc(node.id)}', 'reasoningEffortOverride', this.value || undefined)">
+                    <option value="" ${!node.reasoningEffortOverride ? 'selected' : ''}>留空沿用成员默认</option>
+                    <option value="low" ${node.reasoningEffortOverride === 'low' ? 'selected' : ''}>low</option>
+                    <option value="medium" ${node.reasoningEffortOverride === 'medium' ? 'selected' : ''}>medium</option>
+                    <option value="high" ${node.reasoningEffortOverride === 'high' ? 'selected' : ''}>high</option>
+                    <option value="xhigh" ${node.reasoningEffortOverride === 'xhigh' ? 'selected' : ''}>xhigh</option>
+                  </select>
+                </div>
+                <div class="field-group">
+                  <label class="field-label">节点级系统提示词覆盖（可选）</label>
+                  <textarea class="textarea" data-field="systemPromptOverride" rows="2" placeholder="留空沿用成员默认系统提示词" oninput="window.workflowCanvas.updateNode('${esc(node.id)}', 'systemPromptOverride', this.value || undefined)">${esc(node.systemPromptOverride || '')}</textarea>
+                </div>
+                <div class="field-group">
+                  <label class="field-label">测试命令 testCommand（可选）</label>
+                  <input class="input input-sm mono" data-field="testCommand" value="${esc(node.testCommand || '')}" placeholder="例如：npm test" oninput="window.workflowCanvas.updateNode('${esc(node.id)}', 'testCommand', this.value || undefined)" />
                 </div>
                 <div class="field-group">
                   <label class="field-label">单步超时（秒）</label>
-                  <input type="number" class="input input-sm" min="10" max="3600" value="${node.timeoutSec ?? ''}" placeholder="留空沿用默认" oninput="window.workflowCanvas.updateNode('${esc(node.id)}', 'timeoutSec', this.value ? Number(this.value) : undefined)" />
+                  <input type="number" class="input input-sm" data-field="timeoutSec" min="10" max="3600" value="${node.timeoutSec ?? ''}" placeholder="留空沿用默认" oninput="window.workflowCanvas.updateNode('${esc(node.id)}', 'timeoutSec', this.value ? Number(this.value) : undefined)" />
+                </div>
+                <div class="field-group">
+                  <label class="field-label">失败处理策略</label>
+                  <select class="select select-sm" data-field="onFailure" onchange="window.workflowCanvas.updateNode('${esc(node.id)}', 'onFailure', this.value || undefined)">
+                    <option value="fail" ${!node.onFailure || node.onFailure === 'fail' ? 'selected' : ''}>立即停止并报错 (fail)</option>
+                    <option value="review_failed" ${node.onFailure === 'review_failed' ? 'selected' : ''}>转入人工验收 (review_failed)</option>
+                    ${!isAudit ? `<option value="continue" ${node.onFailure === 'continue' ? 'selected' : ''}>记录失败并继续 (continue)</option>` : ''}
+                  </select>
                 </div>
                 <label style="display:flex;align-items:center;gap:6px;font-size:12px;">
-                  <input type="checkbox" ${node.strictReadOnly ? 'checked' : ''} onchange="window.workflowCanvas.updateNode('${esc(node.id)}', 'strictReadOnly', this.checked || undefined)" />
+                  <input type="checkbox" data-field="strictReadOnly" ${node.strictReadOnly ? 'checked' : ''} onchange="window.workflowCanvas.updateNode('${esc(node.id)}', 'strictReadOnly', this.checked || undefined)" />
                   <span>强制只读保护</span>
                 </label>
               `
@@ -593,7 +648,8 @@
           <div class="wfc-topbar">
             <div style="display:flex;align-items:center;gap:10px;min-width:0;flex:1;">
               <button type="button" class="btn btn-ghost btn-sm" onclick="window.workflowCanvas.close()">← 返回</button>
-              <input class="input input-sm" style="width:230px;font-weight:600;" value="${esc(ctx.name)}" oninput="window.workflowCanvas.setMeta('name', this.value)" />
+              <input id="wfcNameInput" class="input input-sm" style="width:230px;font-weight:600;" value="${esc(ctx.name)}" oninput="window.workflowCanvas.setMeta('name', this.value)" />
+              <span id="wfcVersionBadge" class="badge badge-muted mono">v${ctx.version || 1}</span>
               <span id="wfcValidateBadge" class="badge badge-muted">检查中...</span>
             </div>
             <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
@@ -608,7 +664,8 @@
               <button type="button" class="btn btn-secondary btn-xs" onclick="window.workflowCanvas.undo()">撤销</button>
               <button type="button" class="btn btn-secondary btn-xs" onclick="window.workflowCanvas.redo()">重做</button>
               <button type="button" id="wfcSaveBtn" class="btn btn-secondary btn-sm" onclick="window.workflowCanvas.save(false)">保存工作流</button>
-              <button type="button" class="btn btn-primary btn-sm" onclick="window.workflowCanvas.save(true)">保存并运行</button>
+              ${ctx.isEdit ? `<button type="button" id="wfcSaveAsBtn" class="btn btn-secondary btn-sm" onclick="window.workflowCanvas.saveAsNew()">另存为模板</button>` : ''}
+              <button type="button" id="wfcSaveAndUseBtn" class="btn btn-primary btn-sm" onclick="window.workflowCanvas.save(true)">保存并在工作台使用</button>
             </div>
           </div>
           <div id="wfcValidationBox" class="wfc-validation-err hidden"></div>
@@ -647,6 +704,7 @@
                 <button type="button" class="btn btn-secondary btn-xs" onclick="window.workflowCanvas.zoomBy(-0.1)">−</button>
                 <span class="subtle" style="font-size:12px;">${Math.round(zoom * 100)}%</span>
                 <button type="button" class="btn btn-secondary btn-xs" onclick="window.workflowCanvas.zoomBy(0.1)">+</button>
+                <button type="button" class="btn btn-secondary btn-xs" onclick="window.workflowCanvas.fitView()" title="适应画布">适应</button>
               </div>
             </div>
             <div class="wfc-right" id="wfcInspector">${renderInspector()}</div>
@@ -690,6 +748,7 @@
         ctx = {
           isEdit: true,
           id: pipeline.id,
+          version: pipeline.version || 1,
           name: pipeline.name || '自定义工作流',
           description: pipeline.description || '',
           purpose: pipeline.purpose || 'custom',
@@ -710,6 +769,7 @@
         ctx = {
           isEdit: false,
           id: `canvas-wf-${Date.now().toString(36)}`,
+          version: 1,
           name: seed.name,
           description: '通过可视化画布创建（连线复用共享文件交接协议）',
           purpose: seed.purpose,
@@ -848,6 +908,49 @@
       pushHistory();
       renderOverlay();
       scheduleValidate();
+    }
+
+    function insertPlaceholder(nodeId, ph) {
+      const n = getNode(nodeId);
+      if (!n) return;
+      n.promptTemplate = `${n.promptTemplate || ''}${n.promptTemplate && !String(n.promptTemplate).endsWith('\n') ? '\n' : ''}${ph}`;
+      pushHistory();
+      renderOverlay();
+      scheduleValidate();
+    }
+
+    async function previewPrompt(nodeId) {
+      const n = getNode(nodeId);
+      if (!n || !ctx) return;
+      const box = document.getElementById('wfcPromptPreviewBox');
+      if (!box) return;
+      try {
+        const validStepIds = (ctx.graph.nodes || [])
+          .filter((x) => x.kind !== 'start' && x.kind !== 'end')
+          .map((x) => x.id);
+        const res = await api('/api/pipelines/preview-prompt', {
+          method: 'POST',
+          body: JSON.stringify({
+            promptTemplate: n.promptTemplate || '',
+            sampleVars: {
+              input: '示例任务需求：完成模块化功能并补充单元测试',
+              prev_output: '示例上一步产出摘要',
+              last_audit: '[VERDICT: REJECT] 请补充错误处理',
+              changed_files: 'src/demo.ts',
+              test_results: 'exit=0',
+            },
+            validStepIds,
+          }),
+        });
+        const warn = Array.isArray(res.unknownVariables) && res.unknownVariables.length
+          ? `⚠️ 未识别占位符：${res.unknownVariables.join(', ')}\n---\n`
+          : '';
+        box.textContent = `${warn}${res.rendered || '（空提示词）'}`;
+        box.classList.remove('hidden');
+      } catch (err) {
+        box.textContent = `预览失败：${err.message || err}`;
+        box.classList.remove('hidden');
+      }
     }
 
     function addMemberNode(agentId) {
@@ -999,8 +1102,33 @@
     function zoomBy(delta) {
       if (!ctx) return;
       ctx.graph.viewport = ctx.graph.viewport || { x: 0, y: 0, zoom: 1 };
-      ctx.graph.viewport.zoom = Math.min(1.8, Math.max(0.5, Number((ctx.graph.viewport.zoom + delta).toFixed(2))));
+      ctx.graph.viewport.zoom = Math.min(2.0, Math.max(0.5, Number((ctx.graph.viewport.zoom + delta).toFixed(2))));
       renderOverlay();
+    }
+
+    function fitView() {
+      if (!ctx) return;
+      const wrap = document.getElementById('wfcStageWrap');
+      ctx.graph.viewport = ctx.graph.viewport || { x: 0, y: 0, zoom: 1 };
+      if (wrap && ctx.graph.nodes?.length) {
+        let maxX = 400;
+        let maxY = 260;
+        for (const n of ctx.graph.nodes) {
+          maxX = Math.max(maxX, (Number(n.position?.x) || 0) + 230);
+          maxY = Math.max(maxY, (Number(n.position?.y) || 0) + 140);
+        }
+        const scaleX = (wrap.clientWidth - 40) / maxX;
+        const scaleY = (wrap.clientHeight - 40) / maxY;
+        ctx.graph.viewport.zoom = Math.min(1.0, Math.max(0.5, Number(Math.min(scaleX, scaleY).toFixed(2))));
+      } else {
+        ctx.graph.viewport.zoom = 1;
+      }
+      renderOverlay();
+      const nextWrap = document.getElementById('wfcStageWrap');
+      if (nextWrap) {
+        nextWrap.scrollLeft = 0;
+        nextWrap.scrollTop = 0;
+      }
     }
 
     function undo() {
@@ -1246,6 +1374,18 @@
       }
     }
 
+    async function saveAsNew() {
+      if (!ctx) return;
+      ctx.isEdit = false;
+      ctx.id = `canvas-wf-${Date.now().toString(36)}`;
+      ctx.expectedRevision = null;
+      ctx.version = 1;
+      if (!String(ctx.name || '').includes('副本')) {
+        ctx.name = `${ctx.name || '画布工作流'}（副本）`;
+      }
+      await save(false);
+    }
+
     return {
       open,
       close,
@@ -1253,6 +1393,8 @@
       addNode,
       addMemberNode,
       applyQuickTask,
+      insertPlaceholder,
+      previewPrompt,
       deleteNode,
       deleteEdge,
       selectNode,
@@ -1265,6 +1407,7 @@
       autoConnect,
       autoLayout,
       zoomBy,
+      fitView,
       undo,
       redo,
       onMemberDragStart,
@@ -1280,6 +1423,7 @@
       onStageMouseMove,
       onStageMouseUp,
       save,
+      saveAsNew,
     };
   }
 

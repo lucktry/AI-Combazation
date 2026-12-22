@@ -2709,6 +2709,9 @@ async function executePipeline(
         });
         hub.markAgentVerified(effectiveAgent.id, '任务调用成功');
       } catch (dispatchErr) {
+        if (hub.isShuttingDown()) {
+          throw dispatchErr;
+        }
         const errMessage =
           dispatchErr instanceof Error ? dispatchErr.message : String(dispatchErr);
         nodeExec.status = abortController.signal.aborted ? 'aborted' : 'failed';
@@ -3283,6 +3286,9 @@ async function executePipeline(
     syncAndSaveRun(hub, run);
     return structuredClone(run);
   } catch (err) {
+    if (hub.isShuttingDown()) {
+      return structuredClone(run);
+    }
     const message = err instanceof Error ? err.message : String(err);
     const latest = hub.store.getRun(run.id);
     if (latest?.status === 'aborted' || abortController.signal.aborted) {
@@ -3570,6 +3576,9 @@ async function runFinalizationLoop(params: {
       });
       hub.markAgentVerified(auditorAgent.id, '收尾修复调用完成');
     } catch (err) {
+      if (hub.isShuttingDown()) {
+        throw err;
+      }
       fixNodeExec.status = abortController.signal.aborted ? 'aborted' : 'failed';
       fixNodeExec.finishedAt = new Date().toISOString();
       fixNodeExec.durationMs = Date.now() - fixStart;
@@ -3749,6 +3758,9 @@ async function runFinalizationLoop(params: {
       });
       hub.markAgentVerified(effectiveReviewer.id, '独立最终复审调用完成');
     } catch (err) {
+      if (hub.isShuttingDown()) {
+        throw err;
+      }
       finalAuditNodeExec.status = abortController.signal.aborted ? 'aborted' : 'failed';
       finalAuditNodeExec.finishedAt = new Date().toISOString();
       finalAuditNodeExec.durationMs = Date.now() - auditStart;
@@ -4152,6 +4164,9 @@ export function takeoverRun(
       return finOutcome.run;
     })()
       .catch((err) => {
+        if (hub.isShuttingDown()) {
+          return structuredClone(run);
+        }
         const message = err instanceof Error ? err.message : String(err);
         const latest = hub.store.getRun(run.id);
         if (latest?.status === 'aborted' || abortController.signal.aborted) {

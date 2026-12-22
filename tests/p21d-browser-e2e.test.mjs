@@ -1,0 +1,1251 @@
+/**
+ * P2.1-D End-to-End Headless Browser + Offline Standalone EXE + Graceful Shutdown Suite
+ *
+ * Covers P2_ROADMAP.md (lines 62–95) & Codex P2.1-D acceptance criteria:
+ *  1. Standalone EXE offline static assets (0 external network requests, 0 console/page errors, 0 unexpected 4xx/5xx)
+ *  2. From-zero visual canvas creation in headless browser:
+ *       统筹拆解(role=coordinator) → 开发(dev, fixed) → 审计(audit, reject→dev maxRounds=2) → 人工确认(human_gate) → 交付(notify)
+ *     verifying toolbar (version badge, zoom 50%-200%, fit, auto-layout, undo/redo, save, save-as, use-in-workbench),
+ *     advanced node settings (modelOverride, reasoningEffortOverride, systemPromptOverride, placeholder insert & preview),
+ *     edge handoff mechanism inspection, page reload persistence, workbench launch, actual executed member/role/model/
+ *     reasoning/systemPrompt/prompt/feedback/round trace, Hub restart during human_gate wait, browser approval, and completion.
+ *  3. Static graph validation interception: disconnected node, unbounded loop, missing/deleted member (0 console errors via HTTP 200 validate; strict HTTP 400 on save).
+ *  4. Legacy steps-only template reverse-compilation into canvas & save round-trip.
+ *  5. 4-layer role precedence (global → project → template → task/step) & cross-vendor coordinator/architect swap & dual-role.
+ *  6. Legacy 4 built-in modes preserved cleanly in Workbench UI.
+ *  7. Graceful Hub shutdown (hub.shutdown() / SIGTERM semantics) vs crash vs explicit abortRun():
+ *     - unclaimed file_relay preserved & resumed cleanly
+ *     - claimed working file_relay preserved -> failed (interrupted_unknown_outcome), never auto-resent
+ *     - pending human_gate preserved & approvable after restart
+ *     - explicit abortRun() still marks aborted & blocks late calls with 409
+ *
+ * Uses isolated temp --data-dir, ephemeral --port 0, mock CLI/API agents, zero foreground windows, zero paid calls.
+ * Never touches ~/.ai-combazation, 18765, 18800, or --mcp-stdio.
+ */
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { execFileSync, spawn } from 'node:child_process';
+import { createRequire } from 'node:module';
+import { fileURLToPath } from 'node:url';
+
+const require = createRequire(import.meta.url);
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const rootDir = path.resolve(__dirname, '..');
+const defaultExe =
+  process.platform === 'win32'
+    ? path.join(rootDir, 'dist', 'ai-combazation-v2.exe')
+    : path.join(rootDir, 'dist', 'ai-combazation-v2');
+const exePath = process.argv[2] ? path.resolve(process.argv[2]) : defaultExe;
+const useBundleFallback = !fs.existsSync(exePath);
+
+let passed = 0;
+let failed = 0;
+
+async function test(name, fn) {
+  const t0 = Date.now();
+  try {
+    await fn();
+    passed += 1;
+    console.log(`PASS [${Date.now() - t0}ms] ${name}`);
+  } catch (err) {
+    failed += 1;
+    console.error(`FAIL [${Date.now() - t0}ms] ${name}: ${err && err.stack ? err.stack : err}`);
+  }
+}
+
+function makeTempDir(prefix) {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+function rmDirSafe(dir) {
+  try {
+    fs.rmSync(dir, { recursive: true, force: true });
+  } catch {
+    // Ignore Windows cleanup locks
+  }
+}
+
+async function apiJson(baseUrl, urlPath, init = {}) {
+  const res = await fetch(`${baseUrl}${urlPath}`, {
+    ...init,
+    headers: { 'Content-Type': 'application/json', ...(init.headers || {}) },
+  });
+  const text = await res.text();
+  let data = null;
+  try {
+    data = JSON.parse(text);
+  } catch {
+    data = { raw: text };
+  }
+  return { status: res.status, data };
+}
+
+function waitForUrl(proc, timeoutMs = 15000) {
+  return new Promise((resolve, reject) => {
+    let out = '';
+    const timer = setTimeout(() => reject(new Error(`Timed out waiting for Hub URL:\n${out}`)), timeoutMs);
+    const onData = (chunk) => {
+      out += chunk.toString('utf8');
+      const m = out.match(/http:\/\/127\.0\.0\.1:\d+/);
+      if (m) {
+        clearTimeout(timer);
+        resolve(m[0]);
+      }
+    };
+    proc.stdout.on('data', onData);
+    proc.stderr.on('data', onData);
+    proc.once('exit', (code) => {
+      clearTimeout(timer);
+      reject(new Error(`Hub exited early (code=${code}):\n${out}`));
+    });
+  });
+}
+
+function spawnHub(dataDir) {
+  if (!useBundleFallback) {
+    return spawn(exePath, ['--port', '0', '--data-dir', dataDir, '--no-open'], {
+      cwd: rootDir,
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+  }
+  return spawn(
+    process.execPath,
+    [path.join(rootDir, 'dist', 'bundle.cjs'), '--port', '0', '--data-dir', dataDir, '--no-open'],
+    { cwd: rootDir, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] }
+  );
+}
+
+async function stopHub(proc, signal) {
+  if (!proc || proc.exitCode !== null) return;
+  try {
+    if (signal) proc.kill(signal);
+    else proc.kill();
+  } catch {
+    return;
+  }
+  await new Promise((resolve) => {
+    const t = setTimeout(resolve, 4500);
+    proc.once('exit', () => {
+      clearTimeout(t);
+      resolve();
+    });
+  });
+}
+
+async function waitUntil(fn, label, timeoutMs = 15000, intervalMs = 120) {
+  const deadline = Date.now() + timeoutMs;
+  let lastErr = null;
+  while (Date.now() < deadline) {
+    try {
+      const val = await fn();
+      if (val) return val;
+    } catch (err) {
+      lastErr = err;
+    }
+    await new Promise((r) => setTimeout(r, intervalMs));
+  }
+  throw new Error(`Timed out waiting for ${label}${lastErr ? `: ${lastErr.message}` : ''}`);
+}
+
+function findHeadlessBrowser() {
+  const envBin = process.env.CHROME_BIN || process.env.EDGE_BIN;
+  if (envBin && fs.existsSync(envBin)) return envBin;
+  const candidates =
+    process.platform === 'win32'
+      ? [
+          'C:/Program Files/Google/Chrome/Application/chrome.exe',
+          'C:/Program Files (x86)/Google/Chrome/Application/chrome.exe',
+          'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe',
+          'C:/Program Files/Microsoft/Edge/Application/msedge.exe',
+        ]
+      : ['/usr/bin/chromium', '/usr/bin/chromium-browser', '/usr/bin/google-chrome', '/usr/bin/microsoft-edge'];
+  return candidates.find((p) => fs.existsSync(p)) || null;
+}
+
+class HeadlessBrowser {
+  constructor(binPath) {
+    this.binPath = binPath;
+    this.profileDir = makeTempDir('comb-p21d-chrome-');
+    this.proc = null;
+    this.ws = null;
+    this.seq = 0;
+    this.pending = new Map();
+    this.consoleErrors = [];
+    this.pageErrors = [];
+    this.externalRequests = [];
+    this.httpErrors = [];
+    this.loadedAssets = new Map();
+    this.allowedOrigin = '';
+  }
+
+  async launch(allowedOrigin) {
+    this.allowedOrigin = allowedOrigin;
+    this.proc = spawn(
+      this.binPath,
+      [
+        '--headless=new',
+        '--disable-gpu',
+        '--no-sandbox',
+        '--disable-extensions',
+        '--disable-background-networking',
+        '--disable-component-update',
+        '--no-first-run',
+        '--no-default-browser-check',
+        '--window-size=1440,900',
+        '--remote-debugging-port=0',
+        `--user-data-dir=${this.profileDir}`,
+        'about:blank',
+      ],
+      { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] }
+    );
+
+    const browserWsUrl = await new Promise((resolve, reject) => {
+      let errOut = '';
+      const timer = setTimeout(() => reject(new Error(`Browser debug URL timeout:\n${errOut}`)), 15000);
+      const onData = (chunk) => {
+        errOut += chunk.toString('utf8');
+        const m = errOut.match(/DevTools listening on (ws:\/\/[^\s]+)/);
+        if (m) {
+          clearTimeout(timer);
+          resolve(m[1]);
+        }
+      };
+      this.proc.stderr.on('data', onData);
+      this.proc.stdout.on('data', onData);
+      this.proc.once('exit', (code) => {
+        clearTimeout(timer);
+        reject(new Error(`Browser exited early (code=${code}):\n${errOut}`));
+      });
+    });
+
+    const debugPort = new URL(browserWsUrl).port;
+    const targets = await waitUntil(async () => {
+      const r = await fetch(`http://127.0.0.1:${debugPort}/json/list`);
+      const list = await r.json();
+      const page = list.find((t) => t.type === 'page' && t.webSocketDebuggerUrl);
+      return page || null;
+    }, 'CDP page target');
+
+    this.ws = new WebSocket(targets.webSocketDebuggerUrl);
+    await new Promise((resolve, reject) => {
+      this.ws.addEventListener('open', resolve, { once: true });
+      this.ws.addEventListener('error', (e) => reject(new Error(`CDP WS error: ${e.message || e}`)), { once: true });
+    });
+
+    this.ws.addEventListener('message', (ev) => {
+      const msg = JSON.parse(String(ev.data));
+      if (msg.id && this.pending.has(msg.id)) {
+        const { resolve, reject } = this.pending.get(msg.id);
+        this.pending.delete(msg.id);
+        if (msg.error) reject(new Error(`CDP error ${msg.error.code}: ${msg.error.message}`));
+        else resolve(msg.result);
+        return;
+      }
+      if (msg.method === 'Runtime.consoleAPICalled' && msg.params?.type === 'error') {
+        const text = (msg.params.args || []).map((a) => a.value ?? a.description ?? '').join(' ');
+        this.consoleErrors.push(text);
+      } else if (msg.method === 'Runtime.exceptionThrown') {
+        const desc = msg.params?.exceptionDetails?.exception?.description || msg.params?.exceptionDetails?.text || 'exception';
+        this.pageErrors.push(desc);
+      } else if (msg.method === 'Log.entryAdded' && msg.params?.entry?.level === 'error') {
+        this.consoleErrors.push(`[Log] ${msg.params.entry.text} (${msg.params.entry.url || ''})`);
+      } else if (msg.method === 'Network.requestWillBeSent') {
+        const u = String(msg.params?.request?.url || '');
+        if (
+          u &&
+          !u.startsWith('data:') &&
+          !u.startsWith('about:') &&
+          !u.startsWith('blob:') &&
+          !u.startsWith('http://127.0.0.1:') &&
+          !u.startsWith('ws://127.0.0.1:')
+        ) {
+          this.externalRequests.push(u);
+        }
+      } else if (msg.method === 'Network.responseReceived') {
+        const r = msg.params?.response;
+        if (r && typeof r.url === 'string') {
+          this.loadedAssets.set(r.url, r.status);
+          if (r.status >= 400) {
+            this.httpErrors.push(`${r.status} ${r.url}`);
+          }
+        }
+      }
+    });
+
+    await this.send('Page.enable');
+    await this.send('Runtime.enable');
+    await this.send('Network.enable');
+    await this.send('Log.enable');
+  }
+
+  send(method, params = {}) {
+    const id = ++this.seq;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error(`CDP timeout on ${method}`));
+      }, 15000);
+      this.pending.set(id, {
+        resolve: (v) => {
+          clearTimeout(timer);
+          resolve(v);
+        },
+        reject: (e) => {
+          clearTimeout(timer);
+          reject(e);
+        },
+      });
+      this.ws.send(JSON.stringify({ id, method, params }));
+    });
+  }
+
+  async goto(url) {
+    await this.send('Page.navigate', { url });
+    await waitUntil(
+      () => this.eval(`document.readyState === 'complete' && typeof window.appUI === 'object' && typeof window.createWorkflowCanvasController === 'function'`),
+      'app scripts ready',
+      15000,
+      120
+    );
+  }
+
+  async reload() {
+    await this.send('Page.reload', { ignoreCache: true });
+    await new Promise((r) => setTimeout(r, 300));
+    await waitUntil(
+      () => this.eval(`document.readyState === 'complete' && typeof window.appUI === 'object' && typeof window.createWorkflowCanvasController === 'function'`),
+      'app scripts ready after reload',
+      15000,
+      120
+    );
+  }
+
+  async eval(expr) {
+    const res = await this.send('Runtime.evaluate', {
+      expression: `(async () => { return (${expr}); })()`,
+      awaitPromise: true,
+      returnByValue: true,
+    });
+    if (res.exceptionDetails) {
+      throw new Error(res.exceptionDetails.exception?.description || res.exceptionDetails.text || 'JS eval failed');
+    }
+    return res.result?.value;
+  }
+
+  async waitForSelector(selector, timeoutMs = 10000) {
+    return waitUntil(
+      () => this.eval(`Boolean(document.querySelector(${JSON.stringify(selector)}))`),
+      `selector ${selector}`,
+      timeoutMs,
+      100
+    );
+  }
+
+  async waitForText(text, timeoutMs = 10000) {
+    return waitUntil(
+      () => this.eval(`document.body.innerText.includes(${JSON.stringify(text)})`),
+      `text "${text}"`,
+      timeoutMs,
+      120
+    );
+  }
+
+  async close() {
+    try {
+      this.ws?.close();
+    } catch {}
+    if (this.proc && this.proc.exitCode === null) {
+      try {
+        this.proc.kill();
+      } catch {}
+      await new Promise((r) => {
+        const t = setTimeout(r, 3000);
+        this.proc.once('exit', () => {
+          clearTimeout(t);
+          r();
+        });
+      });
+    }
+    rmDirSafe(this.profileDir);
+  }
+}
+
+function createMockOpenAiServer(traceLog) {
+  let auditCalls = 0;
+  const server = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      const raw = Buffer.concat(chunks).toString('utf8');
+      if (req.url?.includes('/models')) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ data: [{ id: 'mock-coord-m1' }, { id: 'mock-aud-m3' }, { id: 'mock-vendor-m' }] }));
+        return;
+      }
+      let body = {};
+      try {
+        body = JSON.parse(raw);
+      } catch {}
+      const msgs = Array.isArray(body.messages) ? body.messages : [];
+      const sysMsg = msgs.find((m) => m.role === 'system')?.content || '';
+      const userMsg = msgs.find((m) => m.role === 'user')?.content || '';
+      const auth = String(req.headers.authorization || '');
+      traceLog.push({
+        kind: 'api',
+        auth,
+        model: body.model || '',
+        reasoningEffort: body.reasoning_effort || '',
+        systemPrompt: sysMsg,
+        prompt: userMsg,
+      });
+
+      let reply = `API_REPLY model=${body.model} sys=${sysMsg.slice(0, 40)}`;
+      if (userMsg.includes('汇总交付') || userMsg.includes('最终汇报')) {
+        reply = `FINAL_DELIVERY_SUMMARY: 已收到上游结论 -> ${userMsg.slice(0, 260)}`;
+      } else if (sysMsg.includes('SYS_COORD_STRICT') || userMsg.includes('请拆解需求')) {
+        reply = 'COORD_PLAN_READY: 步骤1实现核心逻辑，步骤2完善错误处理。';
+      } else if (sysMsg.includes('SYS_AUD_STRICT') || userMsg.includes('[VERDICT:')) {
+        auditCalls += 1;
+        if (auditCalls === 1) {
+          reply = '[VERDICT: REJECT]\nFIX_TOKEN_R1: 首轮缺少边界错误处理，请退回开发补齐。';
+        } else {
+          reply = '[VERDICT: APPROVE]\n第二轮复验通过，代码与错误处理完整。';
+        }
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          id: 'chatcmpl-mock',
+          choices: [{ message: { role: 'assistant', content: reply } }],
+          usage: { prompt_tokens: 10, completion_tokens: 12, total_tokens: 22 },
+        })
+      );
+    });
+  });
+  return {
+    server,
+    resetAudit: () => {
+      auditCalls = 0;
+    },
+    listen: () =>
+      new Promise((resolve) => {
+        server.listen(0, '127.0.0.1', () => {
+          const addr = server.address();
+          resolve(`http://127.0.0.1:${addr.port}/v1`);
+        });
+      }),
+    close: () => new Promise((resolve) => server.close(() => resolve())),
+  };
+}
+
+function writeMockDshScript(dir, traceFile) {
+  const scriptPath = path.join(dir, 'mock-dsh.cjs');
+  fs.writeFileSync(
+    scriptPath,
+    `
+const fs = require('fs');
+const path = require('path');
+const args = process.argv.slice(2);
+let patchFile = '';
+for (let i = 0; i < args.length; i++) {
+  if (args[i] === '--patch') patchFile = args[i + 1] || '';
+}
+let model = '';
+let reasoningEffort = '';
+if (patchFile && fs.existsSync(patchFile)) {
+  const txt = fs.readFileSync(patchFile, 'utf8');
+  const mm = txt.match(/model:\\s*"([^"]+)"/);
+  const rm = txt.match(/reasoningEffort:\\s*"([^"]+)"/);
+  if (mm) model = mm[1];
+  if (rm) reasoningEffort = rm[1];
+}
+let stdin = '';
+process.stdin.setEncoding('utf8');
+process.stdin.on('data', (c) => (stdin += c));
+process.stdin.on('end', () => {
+  const hasFeedback = stdin.includes('FIX_TOKEN_R1');
+  const revTag = hasFeedback ? 'DEV_R2_WITH_FIX_TOKEN_R1' : 'DEV_R1_INITIAL';
+  fs.writeFileSync(path.join(process.cwd(), 'deliverable.txt'), revTag + '\\n', 'utf8');
+  fs.appendFileSync(
+    ${JSON.stringify(traceFile)},
+    JSON.stringify({ kind: 'cli_dsh', model, reasoningEffort, prompt: stdin, cwd: process.cwd(), revTag }) + '\\n',
+    'utf8'
+  );
+  const outText = revTag + ' model=' + model + ' effort=' + reasoningEffort;
+  process.stdout.write(JSON.stringify({ type: 'text', text: outText }) + '\\n');
+});
+`,
+    'utf8'
+  );
+  return scriptPath;
+}
+
+async function main() {
+  const browserBin = findHeadlessBrowser();
+  if (!browserBin) {
+    throw new Error('No headless Chrome/Edge binary found (set CHROME_BIN or install Chrome/Edge)');
+  }
+  console.log(`[P2.1-D] Target binary: ${useBundleFallback ? 'dist/bundle.cjs (fallback)' : exePath}`);
+  console.log(`[P2.1-D] Headless browser: ${browserBin}`);
+
+  // --------------------------------------------------------------------------
+  // Test 1: Headless browser full P2.1-D flow on standalone EXE
+  //   - Offline asset check (0 external requests, 0 console/page/HTTP errors)
+  //   - Blank canvas from-zero 5-node workflow build (coord -> dev -> audit[reject<=2] -> human_gate -> notify)
+  //   - Toolbar checks (version badge, zoom 50%-200%, fit, autoLayout, undo/redo, save, save-as, use-in-workbench)
+  //   - Advanced inspector checks (model, reasoningEffort, systemPrompt, placeholder insert & preview, edge mechanism)
+  //   - Page reload persistence + workbench run + full trace verification
+  //   - Hub restart during human_gate wait + UI approve + final delivery completion
+  //   - Static graph error interception (disconnected, unbounded loop, missing member)
+  //   - Legacy steps-only template reverse-compile round-trip in canvas
+  //   - Legacy 4 built-in modes preserved in Workbench
+  // --------------------------------------------------------------------------
+  await test('Headless browser standalone EXE offline from-zero canvas -> save -> reload -> run -> reject/rework -> restart at human_gate -> approve -> complete', async () => {
+    const dataDir = makeTempDir('comb-p21d-data-');
+    const wsDir = makeTempDir('comb-p21d-ws-');
+    const mockDir = makeTempDir('comb-p21d-mock-');
+    const cliTraceFile = path.join(mockDir, 'cli-trace.jsonl');
+    const apiTrace = [];
+    const mockApi = createMockOpenAiServer(apiTrace);
+    const mockApiBase = await mockApi.listen();
+    const mockDshScript = writeMockDshScript(mockDir, cliTraceFile);
+
+    let hubProc = spawnHub(dataDir);
+    const browser = new HeadlessBrowser(browserBin);
+    try {
+      let baseUrl = await waitForUrl(hubProc);
+
+      // Seed isolated mock members (non-Gemini cross-vendor API + mock CLI)
+      const seedAgents = [
+        {
+          id: 'mock-coord',
+          name: '模拟统筹师(VendorA)',
+          role: '统筹师',
+          adapter: 'api',
+          systemPrompt: 'DEFAULT_COORD_SYS',
+          config: { apiFormat: 'openai', apiBaseUrl: mockApiBase, apiKey: 'test-token-coord', model: 'coord-default', reasoningEffort: 'low' },
+        },
+        {
+          id: 'mock-dev',
+          name: '模拟开发(CLI)',
+          role: '开发工程师',
+          adapter: 'cli',
+          systemPrompt: 'DEFAULT_DEV_SYS',
+          config: { cliPreset: 'dsh', nodePath: process.execPath, dshBinPath: mockDshScript, cliModel: 'dev-default', dshReasoningEffort: 'low', cliTimeoutSec: 60 },
+        },
+        {
+          id: 'mock-aud',
+          name: '模拟审计(VendorB)',
+          role: '代码审计员',
+          adapter: 'api',
+          systemPrompt: 'DEFAULT_AUD_SYS',
+          config: { apiFormat: 'openai', apiBaseUrl: mockApiBase, apiKey: 'test-token-aud', model: 'aud-default', reasoningEffort: 'low' },
+        },
+      ];
+      for (const ag of seedAgents) {
+        const r = await apiJson(baseUrl, '/api/agents', { method: 'POST', body: JSON.stringify(ag) });
+        assert.ok(r.status === 200 || r.status === 201, `seed agent ${ag.id}: ${JSON.stringify(r.data)}`);
+      }
+
+      // Bind global default coordinator role to mock-coord (non-Gemini!)
+      const setRes = await apiJson(baseUrl, '/api/settings', {
+        method: 'PUT',
+        body: JSON.stringify({
+          defaultRoles: {
+            coordinator: 'mock-coord',
+            architect: 'mock-aud',
+            developer: 'mock-dev',
+            auditor: 'mock-aud',
+            reviewer: 'mock-aud',
+          },
+        }),
+      });
+      assert.equal(setRes.status, 200, `update defaultRoles: ${JSON.stringify(setRes.data)}`);
+
+      // Verify honest credential storage wording (no false "加密")
+      const stateRes = await apiJson(baseUrl, '/api/state');
+      const coordStatus = (stateRes.data.statuses || []).find((s) => s.agentId === 'mock-coord');
+      assert.ok(
+        coordStatus &&
+          !String(coordStatus.authSummary || '').includes('已加密') &&
+          !String(coordStatus.authSummary || '').includes('后端加密'),
+        `authSummary must not falsely claim encrypted: ${coordStatus?.authSummary}`
+      );
+
+      // Launch headless browser and load standalone EXE UI offline
+      await browser.launch(baseUrl);
+      await browser.goto(baseUrl);
+
+      // Verify embedded assets loaded 200 & 0 external requests
+      assert.equal(browser.externalRequests.length, 0, `External requests detected: ${browser.externalRequests.join(', ')}`);
+      const assetUrls = Array.from(browser.loadedAssets.keys());
+      assert.ok(assetUrls.some((u) => new URL(u).pathname === '/app.js' && browser.loadedAssets.get(u) === 200), `app.js must load 200 (got ${assetUrls.join(', ')})`);
+      assert.ok(assetUrls.some((u) => new URL(u).pathname === '/workflow-canvas.js' && browser.loadedAssets.get(u) === 200), 'workflow-canvas.js must load 200');
+      assert.ok(assetUrls.some((u) => new URL(u).pathname === '/styles.css' && browser.loadedAssets.get(u) === 200), 'styles.css must load 200');
+
+      // Check legacy 4 built-in modes exist on Home workbench
+      const modeCheck = await browser.eval(`(() => {
+        const text = document.body.innerText;
+        return {
+          hasDevAudit: text.includes('自动开发') || text.includes('开发'),
+          hasRoundtable: text.includes('圆桌'),
+          hasReview: text.includes('审查'),
+          hasSingle: text.includes('单 AI'),
+        };
+      })()`);
+      assert.ok(modeCheck.hasDevAudit && modeCheck.hasRoundtable && modeCheck.hasReview && modeCheck.hasSingle, `Legacy 4 modes missing: ${JSON.stringify(modeCheck)}`);
+
+      // Navigate to Workflows view and click "空白画布自己拼" (blank canvas)
+      await browser.eval(`window.location.hash = '#/workflows'`);
+      await browser.waitForSelector('#createCanvasWorkflowBtn');
+      await browser.eval(`Array.from(document.querySelectorAll('.wf-quickstart-card')).find(b => b.innerText.includes('空白画布')).click()`);
+      await browser.waitForSelector('#wfcOverlayRoot');
+      // Wait for live /api/pipelines/validate (must be HTTP 200 — ZERO 400 console errors!)
+      await new Promise((r) => setTimeout(r, 450));
+      assert.equal(browser.httpErrors.length, 0, `Blank canvas must NOT trigger HTTP 400 errors: ${browser.httpErrors.join('; ')}`);
+
+      // Build 5-node workflow from scratch in canvas UI:
+      // 1) 统筹拆解 (work, role=coordinator, modelOverride=mock-coord-m1, reasoning=high, sysPrompt=SYS_COORD_STRICT)
+      // 2) 开发实现 (work, fixed=mock-dev, modelOverride=mock-dev-m2, reasoning=medium, sysPrompt=SYS_DEV_STRICT)
+      // 3) 复验审计 (audit, fixed=mock-aud, modelOverride=mock-aud-m3, reasoning=xhigh, sysPrompt=SYS_AUD_STRICT, reject->开发实现, maxRounds=2)
+      // 4) 人工确认 (human_gate, reject->开发实现, maxRounds=2)
+      // 5) 最终交付 (notify, fixed=mock-coord)
+      await browser.eval(`(() => {
+        const setVal = (sel, val, evName = 'input') => {
+          const el = document.querySelector(sel);
+          if (!el) throw new Error('Missing element ' + sel);
+          el.value = val;
+          el.dispatchEvent(new Event(evName, { bubbles: true }));
+        };
+        setVal('#wfcNameInput', 'P2.1-D 全链路画布流程');
+
+        // 1. Add work node: 统筹拆解 (role=coordinator)
+        window.workflowCanvas.addNode('work');
+        let nodes = Array.from(document.querySelectorAll('.wfc-node')).map(el => el.dataset.nodeId);
+        const coordId = nodes.find(id => id.startsWith('work'));
+        setVal('#wfcInspector input[placeholder*="写代码"]', '统筹拆解');
+        setVal('#wfcInspector select[onchange*="bindingMode"]', 'role', 'change');
+        setVal('#wfcInspector select[data-field="roleSlot"]', 'coordinator', 'change');
+        setVal('#wfcInspector textarea[data-field="promptTemplate"]', '请拆解需求：');
+        window.workflowCanvas.insertPlaceholder(coordId, '{{input}}');
+        setVal('#wfcInspector input[data-field="modelOverride"]', 'mock-coord-m1');
+        setVal('#wfcInspector select[data-field="reasoningEffortOverride"]', 'high', 'change');
+        setVal('#wfcInspector textarea[data-field="systemPromptOverride"]', 'SYS_COORD_STRICT');
+
+        // 2. Add work node: 开发实现 (fixed=mock-dev)
+        window.workflowCanvas.addNode('work');
+        nodes = Array.from(document.querySelectorAll('.wfc-node')).map(el => el.dataset.nodeId);
+        const devId = nodes.filter(id => id.startsWith('work'))[1];
+        setVal('#wfcInspector input[placeholder*="写代码"]', '开发实现');
+        setVal('#wfcInspector select[onchange*="bindingMode"]', 'fixed', 'change');
+        setVal('#wfcInspector select[data-field="agentId"]', 'mock-dev', 'change');
+        setVal('#wfcInspector textarea[data-field="promptTemplate"]', '按方案实现：\\n{{prev_output}}\\n{{#if last_audit}}\\n审计反馈：{{last_audit}}\\n{{/if}}');
+        setVal('#wfcInspector input[data-field="modelOverride"]', 'mock-dev-m2');
+        setVal('#wfcInspector select[data-field="reasoningEffortOverride"]', 'medium', 'change');
+        setVal('#wfcInspector textarea[data-field="systemPromptOverride"]', 'SYS_DEV_STRICT');
+
+        // 3. Add audit node: 复验审计 (fixed=mock-aud, reject -> devId, maxRounds=2)
+        window.workflowCanvas.addNode('audit');
+        setVal('#wfcInspector input[placeholder*="写代码"]', '复验审计');
+        setVal('#wfcInspector select[onchange*="bindingMode"]', 'fixed', 'change');
+        setVal('#wfcInspector select[data-field="agentId"]', 'mock-aud', 'change');
+        setVal('#wfcInspector select[data-field="rejectTarget"]', devId, 'change');
+        setVal('#wfcInspector input[data-field="maxRounds"]', '2', 'change');
+        setVal('#wfcInspector input[data-field="modelOverride"]', 'mock-aud-m3');
+        setVal('#wfcInspector select[data-field="reasoningEffortOverride"]', 'xhigh', 'change');
+        setVal('#wfcInspector textarea[data-field="systemPromptOverride"]', 'SYS_AUD_STRICT');
+
+        // 4. Add human_gate: 人工确认 (reject -> devId, maxRounds=2)
+        window.workflowCanvas.addNode('human_gate');
+        setVal('#wfcInspector input[placeholder*="写代码"]', '人工确认');
+        setVal('#wfcInspector textarea[data-field="promptTemplate"]', '确认两轮开发与审计成果');
+        setVal('#wfcInspector select[data-field="rejectTarget"]', devId, 'change');
+
+        // 5. Add notify node: 最终交付 (fixed=mock-coord)
+        window.workflowCanvas.addNode('notify');
+        setVal('#wfcInspector input[placeholder*="写代码"]', '最终交付');
+        setVal('#wfcInspector select[onchange*="bindingMode"]', 'fixed', 'change');
+        setVal('#wfcInspector select[data-field="agentId"]', 'mock-coord', 'change');
+        setVal('#wfcInspector textarea[data-field="promptTemplate"]', '汇总交付：\\n{{prev_output}}');
+      })()`);
+
+      // Test prompt live preview, zoom (up to 200%), fitView, autoLayout, undo/redo, and edge click mechanism
+      await browser.eval(`window.workflowCanvas.previewPrompt(Array.from(document.querySelectorAll('.wfc-node')).find(n => n.dataset.nodeId.startsWith('notify')).dataset.nodeId)`);
+      await waitUntil(() => browser.eval(`document.getElementById('wfcPromptPreviewBox')?.innerText?.includes('示例上一步产出摘要')`), 'prompt preview rendered');
+
+      await browser.eval(`(() => {
+        window.workflowCanvas.zoomBy(1.0); // 200%
+        if (!document.querySelector('.wfc-float-bar').innerText.includes('200%')) throw new Error('Zoom 200% failed');
+        window.workflowCanvas.fitView();
+        window.workflowCanvas.autoLayout();
+        window.workflowCanvas.undo();
+        window.workflowCanvas.redo();
+        const firstEdge = document.querySelector('.wfc-edge');
+        if (!firstEdge) throw new Error('No SVG edge rendered');
+        window.workflowCanvas.selectEdge(firstEdge.dataset.edgeId);
+      })()`);
+      const edgeText = await browser.eval(`document.getElementById('wfcInspector')?.innerText || ''`);
+      assert.ok(edgeText.includes('共享文件协作协议'), 'Clicking edge must display shared-file handoff mechanism');
+
+      // Wait for validation badge -> 校验通过（5 步）
+      await waitUntil(
+        () => browser.eval(`document.getElementById('wfcValidateBadge')?.innerText?.includes('校验通过（5 步）')`),
+        'canvas validation pass 5 steps'
+      );
+
+      // Verify UI live validation catches disconnected node without HTTP 400 console errors, then undo restores valid
+      await browser.eval(`(() => {
+        const edge = document.querySelector('.wfc-edge.forward');
+        if (!edge) throw new Error('Missing forward edge');
+        window.workflowCanvas.deleteEdge(edge.dataset.edgeId);
+      })()`);
+      await waitUntil(
+        () => browser.eval(`document.getElementById('wfcValidateBadge')?.innerText?.includes('待修正') && !document.getElementById('wfcValidationBox')?.classList.contains('hidden')`),
+        'canvas live validation flags disconnected node'
+      );
+      assert.equal(browser.httpErrors.length, 0, `Live disconnected-node validation must not emit HTTP 400: ${browser.httpErrors.join('; ')}`);
+      await browser.eval(`window.workflowCanvas.undo()`);
+      await waitUntil(
+        () => browser.eval(`document.getElementById('wfcValidateBadge')?.innerText?.includes('校验通过（5 步）')`),
+        'undo restores valid 5-step canvas'
+      );
+
+      // Save workflow from canvas toolbar
+      await browser.eval(`document.getElementById('wfcSaveBtn').click()`);
+      await waitUntil(() => browser.eval(`!document.getElementById('wfcOverlayRoot')`), 'canvas overlay closed after save');
+
+      // Reload page to verify disk persistence
+      await browser.reload();
+      await browser.eval(`window.location.hash = '#/workflows'`);
+      await browser.waitForText('P2.1-D 全链路画布流程');
+
+      // Re-open saved workflow in canvas to verify v1 badge & round-trip of advanced fields + "在工作台使用"
+      const savedPlId = await browser.eval(`(() => {
+        const pl = window.__testGetPipelines ? null : null;
+        return fetch('/api/pipelines').then(r => r.json()).then(d => d.pipelines.find(p => p.name === 'P2.1-D 全链路画布流程')?.id);
+      })()`);
+      assert.ok(savedPlId, 'Saved workflow must exist via /api/pipelines after reload');
+
+      await browser.eval(`window.appUI.openCanvasEditor(${JSON.stringify(savedPlId)})`);
+      await browser.waitForSelector('#wfcVersionBadge');
+      const vBadge = await browser.eval(`document.getElementById('wfcVersionBadge')?.innerText`);
+      assert.equal(vBadge, 'v1', 'Version badge must show v1');
+      assert.ok(await browser.eval(`Boolean(document.getElementById('wfcSaveAsBtn'))`), 'Save-as button must appear when editing');
+
+      // Verify advanced fields survived reload on node 1 (coord)
+      await browser.eval(`window.workflowCanvas.selectNode(Array.from(document.querySelectorAll('.wfc-node')).find(n => n.dataset.nodeId.startsWith('work')).dataset.nodeId)`);
+      const coordRoundTrip = await browser.eval(`({
+        model: document.querySelector('#wfcInspector input[data-field="modelOverride"]')?.value,
+        effort: document.querySelector('#wfcInspector select[data-field="reasoningEffortOverride"]')?.value,
+        sys: document.querySelector('#wfcInspector textarea[data-field="systemPromptOverride"]')?.value,
+        role: document.querySelector('#wfcInspector select[data-field="roleSlot"]')?.value,
+      })`);
+      assert.deepEqual(coordRoundTrip, {
+        model: 'mock-coord-m1',
+        effort: 'high',
+        sys: 'SYS_COORD_STRICT',
+        role: 'coordinator',
+      });
+
+      // Click "保存并在工作台使用"
+      await browser.eval(`document.getElementById('wfcSaveAndUseBtn').click()`);
+      await waitUntil(() => browser.eval(`!document.getElementById('wfcOverlayRoot')`), 'overlay closed on save-and-use');
+      await waitUntil(() => browser.eval(`document.body.innerText.includes('P2.1-D 全链路画布流程')`), 'workbench shows selected workflow');
+
+      // Start the run from the real Workbench UI (#homePrompt + workspace path + #startTaskBtn)
+      await browser.eval(`(() => {
+        const ta = document.getElementById('homePrompt');
+        if (!ta) throw new Error('Missing #homePrompt');
+        ta.value = '实现 P2.1-D 五步闭环验证任务';
+        ta.dispatchEvent(new Event('input', { bubbles: true }));
+        window.appUI.toggleDirectPathInput();
+      })()`);
+      await browser.waitForSelector('#directWorkspaceInput');
+      await browser.eval(`(async () => {
+        const inp = document.getElementById('directWorkspaceInput');
+        inp.value = ${JSON.stringify(wsDir)};
+        inp.dispatchEvent(new Event('input', { bubbles: true }));
+        await window.appUI.applyDirectWorkspacePath();
+      })()`);
+      await waitUntil(
+        () => browser.eval(`Boolean(document.getElementById('startTaskBtn') && !document.getElementById('startTaskBtn').disabled)`),
+        'startTaskBtn enabled'
+      );
+      await browser.eval(`document.getElementById('startTaskBtn').click()`);
+      const startedRunId = await waitUntil(async () => {
+        const hash = await browser.eval(`window.location.hash`);
+        const m = String(hash || '').match(/^#\/run\/([^/?]+)/);
+        return m ? decodeURIComponent(m[1]) : null;
+      }, 'workbench navigated to #/run/<runId>');
+
+      // Wait until run reaches human_gate (waiting_input) after 1 reject + rework round 2 + approve
+      const gateRun = await waitUntil(async () => {
+        const r = await apiJson(baseUrl, `/api/runs/${encodeURIComponent(startedRunId)}`);
+        const run = r.data.run;
+        return run && run.status === 'waiting_input' && run.waitingSource === 'human_gate' ? run : null;
+      }, 'run reaches human_gate waiting_input', 20000);
+
+      assert.equal(gateRun.round, 2, `Expected round 2 after 1 reject+rework, got ${gateRun.round}`);
+      assert.ok(fs.existsSync(path.join(wsDir, 'deliverable.txt')), 'deliverable.txt must be written by mock-dev');
+      assert.ok(fs.readFileSync(path.join(wsDir, 'deliverable.txt'), 'utf8').includes('DEV_R2_WITH_FIX_TOKEN_R1'), 'round 2 dev must have received FIX_TOKEN_R1');
+
+      // Verify full executed trace (member, role, model, reasoningEffort, systemPrompt, prompt, feedback)
+      const cliTrace = fs
+        .readFileSync(cliTraceFile, 'utf8')
+        .trim()
+        .split('\n')
+        .map((l) => JSON.parse(l));
+      assert.equal(cliTrace.length, 2, `Expected 2 dev executions (R1 + R2), got ${cliTrace.length}`);
+      assert.equal(cliTrace[0].model, 'mock-dev-m2');
+      assert.equal(cliTrace[0].reasoningEffort, 'medium');
+      assert.ok(cliTrace[0].prompt.includes('SYS_DEV_STRICT'));
+      assert.ok(cliTrace[0].prompt.includes('COORD_PLAN_READY'));
+      assert.ok(cliTrace[1].prompt.includes('FIX_TOKEN_R1'));
+
+      const coordCall = apiTrace.find((t) => t.systemPrompt.includes('SYS_COORD_STRICT'));
+      assert.ok(coordCall, 'coordinator step must have executed with SYS_COORD_STRICT');
+      assert.equal(coordCall.model, 'mock-coord-m1');
+      assert.equal(coordCall.reasoningEffort, 'high');
+
+      const audCalls = apiTrace.filter((t) => t.systemPrompt.includes('SYS_AUD_STRICT'));
+      assert.equal(audCalls.length, 2, `Expected 2 audit executions, got ${audCalls.length}`);
+      assert.equal(audCalls[0].model, 'mock-aud-m3');
+      assert.equal(audCalls[0].reasoningEffort, 'xhigh');
+
+      // Restart Hub while paused at human_gate -> reload browser -> approve from UI!
+      await stopHub(hubProc);
+      hubProc = spawnHub(dataDir);
+      baseUrl = await waitForUrl(hubProc);
+      await browser.goto(`${baseUrl}/#/run/${encodeURIComponent(startedRunId)}`);
+      await browser.waitForText('人工确认');
+
+      // Approve gate in browser with human note
+      await browser.eval(`(async () => {
+        const noteEl = document.querySelector('#humanGateNoteInput, textarea[id*="GateNote"], textarea[placeholder*="批注"]');
+        if (noteEl) {
+          noteEl.value = 'HUMAN_OK_NOTE';
+          noteEl.dispatchEvent(new Event('input', { bubbles: true }));
+        }
+        const approveBtn = Array.from(document.querySelectorAll('button')).find(b => b.innerText.includes('批准') && !b.disabled);
+        if (!approveBtn) throw new Error('Approve button not found on human_gate card');
+        approveBtn.click();
+      })()`);
+
+      // Wait for notify step to complete the run
+      const doneRun = await waitUntil(async () => {
+        const r = await apiJson(baseUrl, `/api/runs/${encodeURIComponent(startedRunId)}`);
+        const run = r.data.run;
+        return run && run.status === 'completed' ? run : null;
+      }, 'run completed after human_gate approve', 15000);
+
+      assert.equal(doneRun.round, 2);
+      assert.ok(String(doneRun.finalOutput || '').includes('FINAL_DELIVERY_SUMMARY'), 'notify finalOutput must be recorded');
+      const notifyCall = apiTrace[apiTrace.length - 1];
+      assert.ok(notifyCall.prompt.includes('HUMAN_OK_NOTE'), 'notify step must receive human approval note');
+
+      // Static error interception checks: disconnected node, unbounded loop, missing member
+      const badDisconnected = await apiJson(baseUrl, '/api/pipelines', {
+        method: 'POST',
+        body: JSON.stringify({
+          name: '断线图',
+          purpose: 'custom',
+          graph: {
+            schemaVersion: 1,
+            nodes: [
+              { id: '__start__', kind: 'start', name: '开始', position: { x: 0, y: 0 } },
+              { id: 'w1', kind: 'work', name: '孤立步', position: { x: 200, y: 0 }, agentId: 'mock-dev', bindingMode: 'fixed', promptTemplate: '{{input}}' },
+              { id: '__end__', kind: 'end', name: '结束', position: { x: 400, y: 0 } },
+            ],
+            edges: [{ id: 'e0', source: '__start__', sourcePort: 'out', target: '__end__', targetPort: 'in' }],
+          },
+        }),
+      });
+      assert.equal(badDisconnected.status, 400, 'Disconnected node must be rejected 400');
+
+      const badUnboundedLoop = await apiJson(baseUrl, '/api/pipelines', {
+        method: 'POST',
+        body: JSON.stringify({
+          name: '无上限回路图',
+          purpose: 'custom',
+          graph: {
+            schemaVersion: 1,
+            nodes: [
+              { id: '__start__', kind: 'start', name: '开始', position: { x: 0, y: 0 } },
+              { id: 'w1', kind: 'work', name: 'A', position: { x: 200, y: 0 }, agentId: 'mock-dev', bindingMode: 'fixed', promptTemplate: '{{input}}' },
+              { id: 'w2', kind: 'work', name: 'B', position: { x: 400, y: 0 }, agentId: 'mock-coord', bindingMode: 'fixed', promptTemplate: '{{prev_output}}' },
+              { id: '__end__', kind: 'end', name: '结束', position: { x: 600, y: 0 } },
+            ],
+            edges: [
+              { id: 'e0', source: '__start__', sourcePort: 'out', target: 'w1', targetPort: 'in' },
+              { id: 'e1', source: 'w1', sourcePort: 'out', target: 'w2', targetPort: 'in' },
+              { id: 'e2', source: 'w2', sourcePort: 'out', target: 'w1', targetPort: 'in' },
+            ],
+          },
+        }),
+      });
+      assert.equal(badUnboundedLoop.status, 400, 'Unbounded cycle must be rejected 400');
+
+      const badMissingAgent = await apiJson(baseUrl, '/api/pipelines', {
+        method: 'POST',
+        body: JSON.stringify({
+          name: '缺成员图',
+          purpose: 'custom',
+          graph: {
+            schemaVersion: 1,
+            nodes: [
+              { id: '__start__', kind: 'start', name: '开始', position: { x: 0, y: 0 } },
+              { id: 'w1', kind: 'work', name: '缺失步', position: { x: 200, y: 0 }, agentId: 'non-existent-agent', bindingMode: 'fixed', promptTemplate: '{{input}}' },
+              { id: '__end__', kind: 'end', name: '结束', position: { x: 400, y: 0 } },
+            ],
+            edges: [
+              { id: 'e0', source: '__start__', sourcePort: 'out', target: 'w1', targetPort: 'in' },
+              { id: 'e1', source: 'w1', sourcePort: 'out', target: '__end__', targetPort: 'in' },
+            ],
+          },
+        }),
+      });
+      assert.equal(badMissingAgent.status, 400, 'Missing member must be rejected 400');
+
+      // Legacy steps-only template reverse-compilation into canvas & save round-trip
+      const legacyCreate = await apiJson(baseUrl, '/api/pipelines', {
+        method: 'POST',
+        body: JSON.stringify({
+          name: '历史线性模板',
+          purpose: 'custom',
+          defaultMaxRounds: 2,
+          steps: [
+            { id: 'plan', name: '方案', stepType: 'work', agentId: 'mock-coord', promptTemplate: '方案: {{input}}' },
+            { id: 'impl', name: '开发', stepType: 'work', agentId: 'mock-dev', promptTemplate: '开发: {{prev_output}}' },
+          ],
+        }),
+      });
+      assert.ok(legacyCreate.status === 200 || legacyCreate.status === 201);
+      const legacyId = legacyCreate.data.pipeline.id;
+
+      await browser.goto(`${baseUrl}/#/workflows`);
+      await browser.waitForText('历史线性模板');
+      await browser.eval(`window.appUI.openCanvasEditor(${JSON.stringify(legacyId)})`);
+      await browser.waitForSelector('#wfcOverlayRoot');
+      await waitUntil(
+        () => browser.eval(`document.getElementById('wfcValidateBadge')?.innerText?.includes('校验通过（2 步）')`),
+        'legacy template decompiled into 2-step canvas'
+      );
+      await browser.eval(`document.getElementById('wfcSaveBtn').click()`);
+      await waitUntil(() => browser.eval(`!document.getElementById('wfcOverlayRoot')`), 'legacy canvas saved');
+
+      // Final check: ZERO browser console errors, ZERO page errors, ZERO external requests, ZERO unexpected HTTP errors
+      assert.equal(browser.consoleErrors.length, 0, `Browser console errors: ${browser.consoleErrors.join('; ')}`);
+      assert.equal(browser.pageErrors.length, 0, `Browser page errors: ${browser.pageErrors.join('; ')}`);
+      assert.equal(browser.externalRequests.length, 0, `External requests: ${browser.externalRequests.join('; ')}`);
+      assert.equal(browser.httpErrors.length, 0, `Unexpected browser HTTP >=400 errors: ${browser.httpErrors.join('; ')}`);
+    } finally {
+      await browser.close();
+      await stopHub(hubProc);
+      await mockApi.close();
+      rmDirSafe(dataDir);
+      rmDirSafe(wsDir);
+      rmDirSafe(mockDir);
+    }
+  });
+
+  // --------------------------------------------------------------------------
+  // Test 2: 4-layer role override precedence + cross-vendor coordinator/architect swap & dual-role
+  // --------------------------------------------------------------------------
+  await test('4-layer role override precedence (global -> project -> template -> task/step) and cross-vendor swap/dual-role', async () => {
+    const dataDir = makeTempDir('comb-p21d-roles-');
+    const wsDir = makeTempDir('comb-p21d-rws-');
+    const apiTrace = [];
+    const mockApi = createMockOpenAiServer(apiTrace);
+    const mockApiBase = await mockApi.listen();
+    const hubProc = spawnHub(dataDir);
+    try {
+      const baseUrl = await waitForUrl(hubProc);
+      const makeVendor = (id, name) =>
+        apiJson(baseUrl, '/api/agents', {
+          method: 'POST',
+          body: JSON.stringify({
+            id,
+            name,
+            role: '通用专家',
+            adapter: 'api',
+            config: { apiFormat: 'openai', apiBaseUrl: mockApiBase, apiKey: `tok-${id}`, model: `m-${id}` },
+          }),
+        });
+      for (const [id, name] of [
+        ['vendor-a', '厂商A'],
+        ['vendor-b', '厂商B'],
+        ['vendor-c', '厂商C'],
+        ['vendor-d', '厂商D'],
+      ]) {
+        const r = await makeVendor(id, name);
+        assert.ok(r.status === 200 || r.status === 201);
+      }
+
+      // Layer 1: Global default -> vendor-a (coord), vendor-b (arch)
+      await apiJson(baseUrl, '/api/settings', {
+        method: 'PUT',
+        body: JSON.stringify({ defaultRoles: { coordinator: 'vendor-a', architect: 'vendor-b' } }),
+      });
+
+      // Layer 2: Project default -> vendor-b (coord), vendor-c (arch)
+      const proj = await apiJson(baseUrl, '/api/projects', {
+        method: 'POST',
+        body: JSON.stringify({ name: '角色测试项目', path: wsDir, defaultRoles: { coordinator: 'vendor-b', architect: 'vendor-c' } }),
+      });
+      assert.ok(proj.status === 200 || proj.status === 201);
+      const projectId = proj.data.project.id;
+
+      // Role-bound pipeline (coordinator -> architect)
+      const pl = await apiJson(baseUrl, '/api/pipelines', {
+        method: 'POST',
+        body: JSON.stringify({
+          name: '角色四级覆盖测试',
+          purpose: 'custom',
+          steps: [
+            { id: 'coord', name: '统筹', stepType: 'work', agentId: '', bindingMode: 'role', roleSlot: 'coordinator', promptTemplate: '统筹: {{input}}' },
+            { id: 'arch', name: '架构', stepType: 'work', agentId: '', bindingMode: 'role', roleSlot: 'architect', promptTemplate: '架构: {{prev_output}}' },
+          ],
+        }),
+      });
+      assert.ok(pl.status === 200 || pl.status === 201, `create role pipeline: ${JSON.stringify(pl.data)}`);
+      const plId = pl.data.pipeline.id;
+
+      // Check 1: Global only (no project) -> vendor-a, vendor-b
+      let prev = await apiJson(baseUrl, '/api/pipelines/resolve-bindings', {
+        method: 'POST',
+        body: JSON.stringify({ pipelineId: plId }),
+      });
+      assert.equal(prev.data.bindings.find((b) => b.stepId === 'coord').agentId, 'vendor-a');
+      assert.equal(prev.data.bindings.find((b) => b.stepId === 'arch').agentId, 'vendor-b');
+
+      // Check 2: Project overrides global -> vendor-b, vendor-c
+      prev = await apiJson(baseUrl, '/api/pipelines/resolve-bindings', {
+        method: 'POST',
+        body: JSON.stringify({ pipelineId: plId, projectId }),
+      });
+      assert.equal(prev.data.bindings.find((b) => b.stepId === 'coord').agentId, 'vendor-b');
+      assert.equal(prev.data.bindings.find((b) => b.stepId === 'arch').agentId, 'vendor-c');
+
+      // Check 3: Template defaultRoles overrides project -> vendor-c, vendor-a
+      await apiJson(baseUrl, `/api/pipelines/${encodeURIComponent(plId)}`, {
+        method: 'PUT',
+        body: JSON.stringify({
+          ...pl.data.pipeline,
+          defaultRoles: { coordinator: 'vendor-c', architect: 'vendor-a' },
+        }),
+      });
+      prev = await apiJson(baseUrl, '/api/pipelines/resolve-bindings', {
+        method: 'POST',
+        body: JSON.stringify({ pipelineId: plId, projectId }),
+      });
+      assert.equal(prev.data.bindings.find((b) => b.stepId === 'coord').agentId, 'vendor-c');
+      assert.equal(prev.data.bindings.find((b) => b.stepId === 'arch').agentId, 'vendor-a');
+
+      // Check 4: Task roleAssignments + stepOverrides override template (incl. single member dual-role!)
+      const runRes = await apiJson(baseUrl, '/api/runs', {
+        method: 'POST',
+        body: JSON.stringify({
+          pipelineId: plId,
+          projectId,
+          input: '验证单成员兼任统筹与架构',
+          roleAssignments: { coordinator: 'vendor-d', architect: 'vendor-d' },
+        }),
+      });
+      assert.ok(runRes.status === 200 || runRes.status === 201);
+      const done = await waitUntil(async () => {
+        const r = await apiJson(baseUrl, `/api/runs/${encodeURIComponent(runRes.data.run.id)}`);
+        return r.data.run?.status === 'completed' ? r.data.run : null;
+      }, 'dual-role run completed');
+      assert.deepEqual(
+        done.nodeExecutions.map((e) => [e.stepId, e.agentId]),
+        [
+          ['coord', 'vendor-d'],
+          ['arch', 'vendor-d'],
+        ]
+      );
+    } finally {
+      await stopHub(hubProc);
+      await mockApi.close();
+      rmDirSafe(dataDir);
+      rmDirSafe(wsDir);
+    }
+  });
+
+  // --------------------------------------------------------------------------
+  // Test 3: Graceful Hub shutdown (hub.shutdown() / SIGTERM) vs explicit abortRun()
+  //   Verifies Linux SIGTERM fix directly on both Windows and Linux:
+  //   (a) Unclaimed file_relay + hub.shutdown() -> stays waiting_input (NOT aborted!), next boot resumes & advances once
+  //   (b) Claimed working file_relay + hub.shutdown() -> stays working (NOT aborted!), next boot marks failed (interrupted_unknown_outcome)
+  //   (c) Pending human_gate + hub.shutdown() -> stays pending (NOT aborted!), next boot approves cleanly
+  //   (d) Explicit hub.abortRun() -> marks aborted & blocks late claim/submit with 409
+  // --------------------------------------------------------------------------
+  await test('Graceful shutdown (hub.shutdown / SIGTERM semantics) preserves unclaimed/claimed/human_gate vs explicit abortRun()', async () => {
+    const tmpCompileDir = makeTempDir('comb-p21d-shut-mod-');
+    const dataDir = makeTempDir('comb-p21d-shut-data-');
+    const wsDir = makeTempDir('comb-p21d-shut-ws-');
+    const outCjs = path.join(tmpCompileDir, 'runtime.cjs');
+    try {
+      // Bundle Store + Hub + orchestrator + handoff-relay in isolation so we can invoke exact hub.shutdown()
+      const entryTs = path.join(tmpCompileDir, 'entry.ts');
+      fs.writeFileSync(
+        entryTs,
+        `
+export { Store } from ${JSON.stringify(path.join(rootDir, 'src', 'store.ts'))};
+export { Hub } from ${JSON.stringify(path.join(rootDir, 'src', 'hub.ts'))};
+export { startPipelineRun, recoverHumanGateRunsOnStartup, decideHumanGate } from ${JSON.stringify(path.join(rootDir, 'src', 'orchestrator.ts'))};
+export { claimRelayHandoff, submitRelayHandoff } from ${JSON.stringify(path.join(rootDir, 'src', 'handoff-relay.ts'))};
+`,
+        'utf8'
+      );
+      const esbuild = require('esbuild');
+      esbuild.buildSync({
+        entryPoints: [entryTs],
+        bundle: true,
+        platform: 'node',
+        format: 'cjs',
+        outfile: outCjs,
+      });
+
+      const rt = require(outCjs);
+      const bootHub = () => {
+        const store = new rt.Store(dataDir);
+        const hub = new rt.Hub(store);
+        rt.recoverHumanGateRunsOnStartup(hub);
+        return { store, hub };
+      };
+
+      // Boot #1: seed agents & pipelines
+      let { store, hub } = bootHub();
+      store.upsertAgent({ id: 'fr-dev', name: 'FR开发', role: '开发', adapter: 'file_relay', enabled: true, config: { cliTimeoutSec: 60 } });
+      store.upsertAgent({ id: 'fr-aud', name: 'FR审计', role: '审计', adapter: 'file_relay', enabled: true, config: { cliTimeoutSec: 60 } });
+      const plRelay = {
+        id: 'pl-fr-shut',
+        name: 'FR关闭语义测试',
+        purpose: 'custom',
+        defaultMaxRounds: 2,
+        steps: [
+          { id: 'dev', name: '开发', stepType: 'work', agentId: 'fr-dev', bindingMode: 'fixed', promptTemplate: '{{input}}' },
+          { id: 'audit', name: '审计', stepType: 'audit', agentId: 'fr-aud', bindingMode: 'fixed', maxRounds: 2, loopTargetStepId: 'dev', promptTemplate: '{{prev_output}}' },
+        ],
+      };
+      store.upsertPipeline(plRelay);
+
+      const plGate = {
+        id: 'pl-gate-shut',
+        name: 'Gate关闭语义测试',
+        purpose: 'custom',
+        defaultMaxRounds: 2,
+        steps: [
+          { id: 'gate', name: '人工确认', stepType: 'human_gate', agentId: '', promptTemplate: '确认继续' },
+        ],
+      };
+      store.upsertPipeline(plGate);
+
+      // Start 4 runs: (1) unclaimed file_relay, (2) claimed file_relay, (3) pending human_gate, (4) explicit abort file_relay
+      const ws2 = makeTempDir('comb-ws2-');
+      const ws3 = makeTempDir('comb-ws3-');
+      const ws4 = makeTempDir('comb-ws4-');
+      fs.writeFileSync(path.join(ws3, 'README.md'), 'gate baseline\n', 'utf8');
+      const { run: runUnclaimed } = await rt.startPipelineRun(hub, { pipelineId: 'pl-fr-shut', input: 'unclaimed', workspaceDir: wsDir });
+      const { run: runClaimed } = await rt.startPipelineRun(hub, { pipelineId: 'pl-fr-shut', input: 'claimed', workspaceDir: ws2 });
+      const { run: runGate } = await rt.startPipelineRun(hub, { pipelineId: 'pl-gate-shut', input: 'gate', workspaceDir: ws3 });
+      const { run: runAborted } = await rt.startPipelineRun(hub, { pipelineId: 'pl-fr-shut', input: 'abort', workspaceDir: ws4 });
+
+      await waitUntil(() => {
+        const a = store.getRun(runUnclaimed.id);
+        const b = store.getRun(runClaimed.id);
+        const c = store.getRun(runGate.id);
+        const d = store.getRun(runAborted.id);
+        const ok =
+          a?.waitingSource === 'file_relay' && a.handoffs?.length &&
+          b?.waitingSource === 'file_relay' && b.handoffs?.length &&
+          c?.waitingSource === 'human_gate' && c.humanGate?.status === 'pending' &&
+          d?.waitingSource === 'file_relay' && d.handoffs?.length;
+        if (!ok && [a, b, c, d].some((x) => x && ['failed', 'aborted', 'review_failed'].includes(x.status))) {
+          throw new Error(
+            'Unexpected terminal run: ' +
+              JSON.stringify([a, b, c, d].map((x) => ({ id: x?.id, status: x?.status, ws: x?.waitingSource, err: x?.error })))
+          );
+        }
+        return ok;
+      }, 'all 4 runs reach waiting state');
+
+      // Claim runClaimed before graceful shutdown
+      const claimedHo = store.getRun(runClaimed.id).handoffs[0];
+      rt.claimRelayHandoff(hub, runClaimed.id, claimedHo.handoffId, { agentId: 'fr-dev', expectedRev: claimedHo.rev });
+
+      // Explicitly abort runAborted BEFORE shutdown
+      hub.abortRun(runAborted.id);
+      await new Promise((r) => setTimeout(r, 150));
+      assert.equal(store.getRun(runAborted.id).status, 'aborted', 'Explicit abortRun must mark aborted');
+      const abortedHo = store.getRun(runAborted.id).handoffs[0];
+      assert.throws(
+        () => rt.claimRelayHandoff(hub, runAborted.id, abortedHo.handoffId, { agentId: 'fr-dev', expectedRev: abortedHo.rev }),
+        (err) => err && err.statusCode === 409,
+        'Claim on explicitly aborted run must fail 409'
+      );
+
+      // Now trigger EXACT graceful shutdown (same path as Linux SIGTERM -> hub.shutdown())
+      hub.shutdown();
+      await new Promise((r) => setTimeout(r, 250));
+
+      // Verify on-disk states immediately after graceful shutdown (MUST NOT be aborted!)
+      const diskStore = new rt.Store(dataDir);
+      assert.equal(diskStore.getRun(runUnclaimed.id).status, 'waiting_input', 'Unclaimed file_relay must stay waiting_input on graceful shutdown');
+      assert.equal(diskStore.getRun(runUnclaimed.id).handoffs[0].status, 'waiting_client', 'Unclaimed handoff must stay waiting_client on graceful shutdown');
+      assert.equal(diskStore.getRun(runClaimed.id).status, 'waiting_input', 'Claimed file_relay must stay waiting_input until startup recovery');
+      assert.equal(diskStore.getRun(runClaimed.id).handoffs[0].status, 'working', 'Claimed handoff must stay working on graceful shutdown');
+      assert.equal(diskStore.getRun(runGate.id).status, 'waiting_input', 'Pending human_gate must stay waiting_input on graceful shutdown');
+      assert.equal(diskStore.getRun(runGate.id).humanGate.status, 'pending', 'Pending human_gate must stay pending on graceful shutdown');
+
+      // Boot #2: startup recovery runs
+      ({ store, hub } = bootHub());
+      await new Promise((r) => setTimeout(r, 400));
+
+      // (b) Claimed run must now be failed (interrupted_unknown_outcome), NEVER aborted and NEVER auto-resent
+      const recClaimed = store.getRun(runClaimed.id);
+      assert.equal(recClaimed.status, 'failed', `Claimed run after graceful shutdown restart must be failed, got ${recClaimed.status}`);
+      assert.ok(String(recClaimed.error || '').includes('interrupted_unknown_outcome'));
+
+      // (a) Unclaimed run must still accept claim + submit and advance to audit ONCE
+      const uncHo = store.getRun(runUnclaimed.id).handoffs[0];
+      const clRes = rt.claimRelayHandoff(hub, runUnclaimed.id, uncHo.handoffId, { agentId: 'fr-dev', expectedRev: uncHo.rev });
+      rt.submitRelayHandoff(hub, runUnclaimed.id, uncHo.handoffId, {
+        agentId: 'fr-dev',
+        expectedRev: clRes.handoff.rev,
+        content: 'SUBMIT_AFTER_GRACEFUL_SHUTDOWN',
+        status: 'submitted',
+      });
+      await waitUntil(() => {
+        const r = store.getRun(runUnclaimed.id);
+        return (r?.handoffs || []).some((h) => h.toAgentId === 'fr-aud');
+      }, 'unclaimed run advances to audit after graceful shutdown restart');
+
+      // (c) Pending human_gate must still approve cleanly
+      const gRun = store.getRun(runGate.id);
+      const dec = await rt.decideHumanGate(hub, runGate.id, gRun.humanGate.gateId, { action: 'approve', note: 'OK_AFTER_SIGTERM', decidedBy: 'qa' });
+      const decStatus = dec?.result?.httpStatus ?? dec?.httpStatus;
+      assert.ok(decStatus === 200 || decStatus === 202, `decideHumanGate failed: ${JSON.stringify(dec)}`);
+      if (dec?.backgroundWork) await dec.backgroundWork;
+      await waitUntil(() => store.getRun(runGate.id)?.status === 'completed', 'human_gate run completed after graceful shutdown');
+
+      hub.shutdown();
+    } finally {
+      rmDirSafe(tmpCompileDir);
+      rmDirSafe(dataDir);
+      rmDirSafe(wsDir);
+    }
+  });
+
+  console.log(`\nP2.1-D suite finished: ${passed} passed, ${failed} failed`);
+  if (failed > 0) process.exit(1);
+}
+
+main().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});

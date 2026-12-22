@@ -277,10 +277,17 @@ async function main(): Promise<void> {
     openBrowserUrl(server.url);
   }
 
+  let shuttingDown = false;
   const shutdown = async () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
     console.log('\n[hub] Shutting down...');
     hub.shutdown();
-    await server.close();
+    try {
+      await server.close();
+    } catch {
+      // Ignore close race
+    }
     process.exit(0);
   };
 

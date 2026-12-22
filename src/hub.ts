@@ -82,6 +82,7 @@ export class Hub extends EventEmitter {
   private runWorkspaceKeys: Map<string, string> = new Map();
   private activeGateWorkers: Map<string, ActiveGateWorker> = new Map();
   private gateWorkerEpochSeq = 0;
+  private shuttingDown = false;
   private latestClipboardCandidate: {
     taskId: string;
     agentId: string;
@@ -142,13 +143,27 @@ export class Hub extends EventEmitter {
     return full;
   }
 
+  isShuttingDown(): boolean {
+    return this.shuttingDown;
+  }
+
   shutdown(): void {
+    this.shuttingDown = true;
     this.clipboardWatcher.stop();
+    for (const [runId] of this.activeGateWorkers) {
+      this.cancelGateWorker(runId);
+    }
     for (const [taskId] of this.pendingTasks) {
       this.cancelPendingTask(taskId, 'Hub shutting down');
     }
-    for (const [runId] of this.runControls) {
-      this.abortRun(runId);
+    // Graceful shutdown (SIGINT/SIGTERM) must NOT call abortRun() or mark runs/handoffs/gates 'aborted'.
+    // Stop in-memory waiters and signal child processes so startup recovery cleanly handles
+    // unclaimed resume, claimed/dispatched unknown-outcome, and pending human_gate preservation.
+    for (const [, ctrl] of this.runControls) {
+      ctrl.paused = false;
+      const waiters = ctrl.resumeWaiters.splice(0, ctrl.resumeWaiters.length);
+      for (const fn of waiters) fn();
+      ctrl.abortController.abort(new Error('Hub shutting down'));
     }
     for (const client of this.bridgeClients.values()) {
       try {
@@ -531,7 +546,7 @@ export class Hub extends EventEmitter {
           const configured = Boolean(agent.config.apiKey?.trim() || agent.config.apiBaseUrl?.trim());
           actualModel = agent.config.model || '未指定模型';
           reasoningEffort = agent.config.reasoningEffort || undefined;
-          authSummary = agent.config.apiKey?.trim() ? '已配置 API Key（后端加密脱敏管理）' : '无 API Key（自定义网关 / 本地）';
+          authSummary = agent.config.apiKey?.trim() ? '已配置 API Key（本机配置文件保存，前端脱敏显示；尚未加密）' : '无 API Key（自定义网关 / 本地）';
           permissionLabel = '远程 API 文本推理';
           if (!configured) {
             state = 'not_installed';
@@ -1015,6 +1030,15 @@ export class Hub extends EventEmitter {
         run.humanGateHistory = Array.isArray(run.humanGateHistory) ? run.humanGateHistory : [];
         if (!run.humanGateHistory.some((h) => h.gateId === prev.gateId)) {
           run.humanGateHistory.push(structuredClone(run.humanGate));
+        }
+        run.waitingSource = undefined;
+      }
+      if (run.waitingSource === 'file_relay') {
+        for (const h of run.handoffs || []) {
+          if (['waiting_client', 'ready', 'returned', 'working'].includes(h.status)) {
+            h.status = 'aborted';
+            h.updatedAt = new Date().toISOString();
+          }
         }
         run.waitingSource = undefined;
       }

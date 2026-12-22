@@ -182,6 +182,11 @@ export async function runFileRelayAdapter(
     })
     .catch((err) => {
       settled = true;
+      // Graceful Hub shutdown must preserve exact persisted handoff/waiting state on disk
+      // so startup recovery can resume unclaimed handoffs or honestly fail claimed ones.
+      if (hub.isShuttingDown()) {
+        throw err;
+      }
       const latest = hub.store.getRun(ctx.runId);
       if (latest) {
         const up = structuredClone(latest);
