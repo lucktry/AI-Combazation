@@ -73,6 +73,10 @@ import {
   validateRawPipelineInput,
 } from './pipeline-engine';
 import {
+  createNativeFolderPicker,
+  verifyLocalInteractiveRequest,
+} from './native-folder-picker';
+import {
   arePipelineStepsSemanticallyEqual,
   compileWorkflowGraphToSteps,
   decompileStepsToWorkflowGraph,
@@ -641,6 +645,7 @@ export async function startServer(
   options: { host: string; port: number }
 ): Promise<ServerInstance> {
   const uiClients = new Set<WebSocket>();
+  const nativeFolderPicker = createNativeFolderPicker();
   const uiWss = new WebSocketServer({ noServer: true });
   const bridgeWss = new WebSocketServer({ noServer: true });
 
@@ -796,19 +801,26 @@ export async function startServer(
   });
 
   const httpServer = http.createServer(async (req, res) => {
-    res.setHeader('Access-Control-Allow-Origin', '*');
-    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+    const reqUrl = new URL(req.url || '/', `http://${req.headers.host || '127.0.0.1'}`);
+    const pathname = reqUrl.pathname;
+    const method = req.method || 'GET';
 
-    if (req.method === 'OPTIONS') {
+    if (pathname !== '/api/system/pick-folder') {
+      res.setHeader('Access-Control-Allow-Origin', '*');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+    }
+
+    if (method === 'OPTIONS') {
+      if (pathname === '/api/system/pick-folder') {
+        res.writeHead(403);
+        res.end();
+        return;
+      }
       res.writeHead(204);
       res.end();
       return;
     }
-
-    const reqUrl = new URL(req.url || '/', `http://${req.headers.host || '127.0.0.1'}`);
-    const pathname = reqUrl.pathname;
-    const method = req.method || 'GET';
 
     try {
       // Static Dashboard & Bridge assets
@@ -3022,6 +3034,33 @@ export async function startServer(
         });
       }
 
+      if (method === 'POST' && pathname === '/api/system/pick-folder') {
+        const guard = verifyLocalInteractiveRequest(req);
+        if (!guard.allowed) {
+          return sendJson(res, guard.statusCode, {
+            error: guard.error || '禁止触发原生目录选择窗口',
+            code: guard.code || 'forbidden',
+          });
+        }
+        const xrw = String(req.headers['x-requested-with'] || '').trim();
+        const ctype = String(req.headers['content-type'] || '').toLowerCase();
+        if (xrw !== 'ai-combazation-ui' || !ctype.includes('application/json')) {
+          return sendJson(res, 403, {
+            error: '缺少本机界面交互请求头，已拒绝触发原生目录窗口',
+            code: 'invalid_interactive_header',
+          });
+        }
+        const body = await readJsonBody<{ initialDir?: string; purpose?: string }>(req);
+        const result = await nativeFolderPicker.pickFolder({
+          initialDir: typeof body.initialDir === 'string' ? body.initialDir : '',
+          purpose: body.purpose === 'bind' ? 'bind' : 'select',
+        });
+        if (result.status === 'busy') {
+          return sendJson(res, 409, result);
+        }
+        return sendJson(res, 200, result);
+      }
+
       if (method === 'GET' && pathname === '/api/system/browse-dirs') {
         const rawDir = reqUrl.searchParams.get('path')?.trim() || os.homedir();
         const dir = path.resolve(rawDir);
@@ -3126,6 +3165,7 @@ export async function startServer(
     port: actualPort,
     url,
     close: async () => {
+      nativeFolderPicker.dispose();
       hub.off('run:updated', onRunUpdated);
       hub.off('run:log', onRunLog);
       hub.off('message:created', onMessageCreated);

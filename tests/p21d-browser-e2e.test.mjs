@@ -105,18 +105,20 @@ function waitForUrl(proc, timeoutMs = 15000) {
   });
 }
 
-function spawnHub(dataDir) {
+function spawnHub(dataDir, extraEnv = null) {
+  const env = extraEnv ? { ...process.env, ...extraEnv } : process.env;
   if (!useBundleFallback) {
     return spawn(exePath, ['--port', '0', '--data-dir', dataDir, '--no-open'], {
       cwd: rootDir,
       windowsHide: true,
       stdio: ['ignore', 'pipe', 'pipe'],
+      env,
     });
   }
   return spawn(
     process.execPath,
     [path.join(rootDir, 'dist', 'bundle.cjs'), '--port', '0', '--data-dir', dataDir, '--no-open'],
-    { cwd: rootDir, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] }
+    { cwd: rootDir, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], env }
   );
 }
 
@@ -331,20 +333,39 @@ class HeadlessBrowser {
   }
 
   async mouseDown(x, y, button = 'left') {
-    await this.send('Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button, buttons: 1, clickCount: 1 });
+    const buttons = button === 'right' ? 2 : button === 'middle' ? 4 : 1;
+    await this.send('Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button, buttons, clickCount: 1 });
   }
 
   async mouseUp(x, y, button = 'left') {
     await this.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button, buttons: 0, clickCount: 1 });
   }
 
+  async rightClick(x, y) {
+    await this.mouseMove(x, y, 0);
+    await this.mouseDown(x, y, 'right');
+    await this.mouseUp(x, y, 'right');
+  }
+
   async wheel(x, y, deltaY) {
     await this.send('Input.dispatchMouseEvent', { type: 'mouseWheel', x, y, deltaX: 0, deltaY });
   }
 
+  async keyDown(key, code, windowsVirtualKeyCode, modifiers = 0) {
+    await this.send('Input.dispatchKeyEvent', { type: 'keyDown', key, code, windowsVirtualKeyCode, modifiers });
+  }
+
+  async keyUp(key, code, windowsVirtualKeyCode, modifiers = 0) {
+    await this.send('Input.dispatchKeyEvent', { type: 'keyUp', key, code, windowsVirtualKeyCode, modifiers });
+  }
+
+  async pressKey(key, code, windowsVirtualKeyCode, modifiers = 0) {
+    await this.keyDown(key, code, windowsVirtualKeyCode, modifiers);
+    await this.keyUp(key, code, windowsVirtualKeyCode, modifiers);
+  }
+
   async pressEscape() {
-    await this.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
-    await this.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
+    await this.pressKey('Escape', 'Escape', 27);
   }
 
   async screenshot(outPath) {
@@ -1806,13 +1827,27 @@ export { claimRelayHandoff, submitRelayHandoff } from ${JSON.stringify(path.join
       const zoomText = await browser.eval(`document.querySelector('.wfc-float-bar').innerText`);
       assert.ok(zoomText.includes('110%'), `Wheel zoom should change to 110%, got ${zoomText}`);
 
-      // Pan blank canvas
-      const panStartX = wrap.x + 120;
-      const panStartY = wrap.y + 80;
-      await browser.mouseMove(panStartX, panStartY);
-      await browser.mouseDown(panStartX, panStartY);
-      await browser.mouseMove(panStartX - 60, panStartY - 40, 1);
-      await browser.mouseUp(panStartX - 60, panStartY - 40);
+      // Pan blank canvas with restored ordinary left-drag (per #35) AND verify middle-button drag pan!
+      const panStartX = Math.round(wrap.x + wrap.w - 140);
+      const panStartY = Math.round(wrap.y + 80);
+      await browser.eval(`(() => { const w = document.getElementById('wfcStageWrap'); w.scrollLeft = 0; w.scrollTop = 0; })()`);
+      await browser.mouseMove(panStartX, panStartY, 0);
+      await browser.mouseDown(panStartX, panStartY, 'left');
+      await browser.mouseMove(panStartX - 70, panStartY - 40, 1);
+      const panMarqueeCheck = await browser.eval(`Boolean(document.getElementById('wfcMarqueeBox'))`);
+      await browser.mouseUp(panStartX - 70, panStartY - 40, 'left');
+      const scrollAfterLeftPan = await browser.eval(`(() => { const w = document.getElementById('wfcStageWrap'); return { l: w.scrollLeft, t: w.scrollTop }; })()`);
+      assert.equal(panMarqueeCheck, false, 'Ordinary left-drag pan must NOT draw marquee box');
+      assert.ok(scrollAfterLeftPan.l >= 50 && scrollAfterLeftPan.t >= 20, `Ordinary left-drag pan must scroll stageWrap, got ${JSON.stringify(scrollAfterLeftPan)}`);
+
+      // Middle-button pan back toward origin
+      await browser.mouseMove(panStartX - 70, panStartY - 40, 0);
+      await browser.mouseDown(panStartX - 70, panStartY - 40, 'middle');
+      await browser.mouseMove(panStartX - 20, panStartY - 10, 4);
+      await browser.mouseUp(panStartX - 20, panStartY - 10, 'middle');
+      const scrollAfterMidPan = await browser.eval(`(() => { const w = document.getElementById('wfcStageWrap'); return { l: w.scrollLeft, t: w.scrollTop }; })()`);
+      assert.ok(scrollAfterMidPan.l < scrollAfterLeftPan.l, `Middle-button drag must pan stageWrap back: before=${scrollAfterLeftPan.l}, after=${scrollAfterMidPan.l}`);
+      await browser.eval(`(() => { const w = document.getElementById('wfcStageWrap'); w.scrollLeft = 0; w.scrollTop = 0; })()`);
 
       // Drag existing node to align horizontally with __start__ (y=180) and verify helper line appears
       const startRect = await getRect(`.wfc-node[data-node-id="__start__"]`);
@@ -2000,55 +2035,56 @@ export { claimRelayHandoff, submitRelayHandoff } from ${JSON.stringify(path.join
       await browser.waitForSelector('#wfcOverlayRoot');
       await new Promise((r) => setTimeout(r, 350));
 
-      // 2) Priority 3: 16+ members left sidebar scrollTop preservation on click bottom step card + search + group collapse + clear restores scrollTop
+      // 2) Priority 3: 16+ members lower scroll container (#wfcLeftScroll) preserves scrollTop while 2x2 quick cards stay fixed at top!
       const scrollCheck = await browser.eval(`(() => {
-        const left = document.querySelector('.wfc-left');
+        const scrollEl = document.getElementById('wfcLeftScroll');
+        const bottomRole = document.querySelector('.wfc-role-btn[data-role-slot="reviewer"]');
+        bottomRole.scrollIntoView({ block: 'end' });
+        const before = scrollEl.scrollTop;
         const notify = document.querySelector('[data-step-kind="notify"]');
-        notify.scrollIntoView({ block: 'end' });
-        const before = left.scrollTop;
         notify.click();
-        const after = left.scrollTop;
-        return { before, after, nodes: document.querySelectorAll('#wfcStage .wfc-node').length };
+        const after = scrollEl.scrollTop;
+        const quickCount = document.querySelectorAll('#wfcQuickStepsPin .wfc-quick-card').length;
+        return { before, after, quickCount, nodes: document.querySelectorAll('#wfcStage .wfc-node').length };
       })()`);
-      assert.ok(scrollCheck.before > 400, `Expected 16+ member sidebar scrollTop > 400, got ${scrollCheck.before}`);
-      assert.ok(Math.abs(scrollCheck.after - scrollCheck.before) <= 2, `Left sidebar scrollTop jumped after clicking notify: before=${scrollCheck.before}, after=${scrollCheck.after}`);
+      assert.ok(scrollCheck.before > 400, `Expected 16+ member #wfcLeftScroll scrollTop > 400, got ${scrollCheck.before}`);
+      assert.ok(Math.abs(scrollCheck.after - scrollCheck.before) <= 2, `Lower sidebar scrollTop jumped after clicking notify: before=${scrollCheck.before}, after=${scrollCheck.after}`);
+      assert.equal(scrollCheck.quickCount, 4, 'Fixed 2x2 quick step cards must remain pinned at top');
       assert.equal(scrollCheck.nodes, 3, 'Clicking notify must add 1 node (total 3)');
       await browser.screenshot(path.join(shotsDir, '01-sidebar-scroll-preserved.png'));
 
-      // Group collapse preserves scrollTop and hides collapsed items
+      // Group collapse preserves #wfcLeftScroll.scrollTop, search never hides the 4 fixed quick cards, and clearing search restores exact scrollTop!
       const collapseCheck = await browser.eval(`(() => {
-        const left = document.querySelector('.wfc-left');
-        left.scrollTop = 360;
-        const pre = left.scrollTop;
+        const scrollEl = document.getElementById('wfcLeftScroll');
+        scrollEl.scrollTop = 360;
+        const pre = scrollEl.scrollTop;
         window.workflowCanvas.toggleSidebarGroup('members');
         const collapsedCount = document.querySelectorAll('.wfc-member-btn').length;
         const rolesVisible = document.querySelectorAll('.wfc-role-btn').length;
-        // Filter while members group is collapsed still matches Grok!
+        // Filter while members group is collapsed still matches Grok AND keeps all 4 fixed quick cards visible!
         const inp = document.getElementById('wfcSidebarSearch');
         inp.value = 'Grok';
         inp.dispatchEvent(new Event('input', { bubbles: true }));
         const grokMatched = document.querySelectorAll('.wfc-member-btn').length;
+        const quickDuringSearch = document.querySelectorAll('#wfcQuickStepsPin .wfc-quick-card').length;
         // Clear filter restores collapsed state & scrollTop
         document.getElementById('wfcSidebarSearchClear').click();
         const afterClearCollapsed = document.querySelectorAll('.wfc-member-btn').length;
-        // Re-expand members and test search by role & step name -> clear restores exact scrollTop!
+        // Re-expand members and test search by role name -> clear restores exact scrollTop!
         window.workflowCanvas.toggleSidebarGroup('members');
-        left.scrollTop = 420;
-        inp.value = '汇总';
-        inp.dispatchEvent(new Event('input', { bubbles: true }));
-        const stepMatches = document.querySelectorAll('.wfc-palette-btn').length;
+        scrollEl.scrollTop = 420;
         inp.value = '开发工程师';
         inp.dispatchEvent(new Event('input', { bubbles: true }));
         const roleMatches = document.querySelectorAll('.wfc-role-btn').length;
         document.getElementById('wfcSidebarSearchClear').click();
-        const restoredScroll = left.scrollTop;
-        return { pre, collapsedCount, rolesVisible, grokMatched, afterClearCollapsed, stepMatches, roleMatches, restoredScroll };
+        const restoredScroll = scrollEl.scrollTop;
+        return { pre, collapsedCount, rolesVisible, grokMatched, quickDuringSearch, afterClearCollapsed, roleMatches, restoredScroll };
       })()`);
       assert.equal(collapseCheck.collapsedCount, 0, 'Collapsing members group must hide member cards');
       assert.ok(collapseCheck.rolesVisible >= 5, 'Roles group must stay visible when members collapsed');
       assert.equal(collapseCheck.grokMatched, 1, 'Search must still surface matching member from collapsed group');
+      assert.equal(collapseCheck.quickDuringSearch, 4, 'Search must NEVER hide the 4 fixed quick step cards');
       assert.equal(collapseCheck.afterClearCollapsed, 0, 'Clearing search must preserve collapsed group state');
-      assert.equal(collapseCheck.stepMatches, 1, 'Search by step name (汇总) must match notify');
       assert.ok(collapseCheck.roleMatches >= 1, 'Search by role name (开发工程师) must match developer role');
       assert.ok(Math.abs(collapseCheck.restoredScroll - 420) <= 4, `Clearing search must restore prior scrollTop=420, got ${collapseCheck.restoredScroll}`);
 
@@ -2249,6 +2285,1259 @@ export { claimRelayHandoff, submitRelayHandoff } from ${JSON.stringify(path.join
       await browser.close();
       await stopHub(hubProc);
       rmDirSafe(dataDir);
+      if (process.env.KEEP_P21D_SHOTS === '0') {
+        rmDirSafe(shotsDir);
+      }
+    }
+  });
+
+  // --------------------------------------------------------------------------
+  // Test 6: Fixed 2x2 Quick-Step Cards (1366x768 & 1024x640), Real-Pointer Edge
+  //         Split-Insert on Forward & Approve Edges (under Zoom + Pan), Local Shift
+  //         Anti-Overlap, Reject-Edge Block, Escape Cancel, 1-Undo / 1-Redo, Audit
+  //         "不通过时退回开发" Toggle (Nearest Upstream / Multi-Candidate / No-Upstream),
+  //         Save + Reload + Real Simulated Run (开发 -> 复验拒绝 -> 开发重交 -> 复验通过 -> 汇总交付)
+  // --------------------------------------------------------------------------
+  await test('Fixed 2x2 quick cards, real-pointer edge split-insert (forward/approve/zoom/pan/reject-block/undo/redo), audit reject toggle, & full simulated run', async () => {
+    const dataDir = makeTempDir('comb-p21d-edgeins-data-');
+    const wsDir = makeTempDir('comb-p21d-edgeins-ws-');
+    const mockDir = makeTempDir('comb-p21d-edgeins-mock-');
+    const shotsDir = makeTempDir('comb-p21d-edgeins-shots-');
+    const cliTraceFile = path.join(mockDir, 'cli-trace.jsonl');
+    const apiTrace = [];
+    const mockApi = createMockOpenAiServer(apiTrace);
+    const mockApiBase = await mockApi.listen();
+    const mockDshScript = writeMockDshScript(mockDir, cliTraceFile);
+    const hubProc = spawnHub(dataDir);
+    const browser = new HeadlessBrowser(browserBin);
+    try {
+      const baseUrl = await waitForUrl(hubProc);
+      for (const ag of [
+        {
+          id: 'ins-dev',
+          name: '模拟开发(CLI)',
+          role: '开发工程师',
+          adapter: 'cli',
+          config: { cliPreset: 'dsh', nodePath: process.execPath, dshBinPath: mockDshScript, cliModel: 'dev-m', cliTimeoutSec: 60 },
+        },
+        {
+          id: 'ins-aud',
+          name: '模拟复验(API)',
+          role: '代码审计员',
+          adapter: 'api',
+          config: { apiFormat: 'openai', apiBaseUrl: mockApiBase, apiKey: 'tok-aud', model: 'aud-m' },
+        },
+        {
+          id: 'ins-coord',
+          name: '模拟汇总(API)',
+          role: '统筹师',
+          adapter: 'api',
+          config: { apiFormat: 'openai', apiBaseUrl: mockApiBase, apiKey: 'tok-coord', model: 'coord-m' },
+        },
+      ]) {
+        const r = await apiJson(baseUrl, '/api/agents', { method: 'POST', body: JSON.stringify(ag) });
+        assert.ok(r.status === 200 || r.status === 201);
+      }
+      await apiJson(baseUrl, '/api/settings', {
+        method: 'PUT',
+        body: JSON.stringify({
+          defaultRoles: {
+            developer: 'ins-dev',
+            auditor: 'ins-aud',
+            coordinator: 'ins-coord',
+            architect: 'ins-coord',
+            reviewer: 'ins-aud',
+          },
+        }),
+      });
+
+      await browser.launch(baseUrl);
+      await browser.setViewport(1366, 768);
+      await browser.goto(`${baseUrl}/#/workflows`);
+      await browser.waitForSelector('#createCanvasWorkflowBtn');
+      await browser.eval(`Array.from(document.querySelectorAll('.wf-quickstart-card')).find(b => b.innerText.includes('空白画布')).click()`);
+      await browser.waitForSelector('#wfcOverlayRoot');
+      await new Promise((r) => setTimeout(r, 350));
+
+      // 1) Verify fixed 2x2 quick cards order, labels, non-duplication, and unclipped geometry at 1366x768 AND smaller 1024x640
+      const checkQuickCards = async (vpLabel) => {
+        const info = await browser.eval(`(() => {
+          const left = document.querySelector('.wfc-left').getBoundingClientRect();
+          const cards = Array.from(document.querySelectorAll('#wfcQuickStepsPin .wfc-quick-card')).map((el) => {
+            const r = el.getBoundingClientRect();
+            return {
+              kind: el.dataset.stepKind,
+              title: el.querySelector('strong')?.innerText?.trim() || '',
+              l: Math.round(r.left),
+              t: Math.round(r.top),
+              r: Math.round(r.right),
+              b: Math.round(r.bottom),
+              w: Math.round(r.width),
+              h: Math.round(r.height),
+              unclipped: r.width > 60 && r.height > 32 && r.left >= left.left && r.right <= left.right + 1 && r.top >= left.top && r.bottom <= left.bottom,
+            };
+          });
+          const dupInGroups = document.querySelectorAll('#wfcLeftGroups [data-step-kind]').length;
+          const scrollBox = document.getElementById('wfcLeftScroll')?.getBoundingClientRect();
+          return { cards, dupInGroups, scrollH: scrollBox ? Math.round(scrollBox.height) : 0 };
+        })()`);
+        assert.equal(info.dupInGroups, 0, `${vpLabel}: step cards must NOT be duplicated in lower groups`);
+        assert.deepEqual(
+          info.cards.map((c) => [c.kind, c.title]),
+          [
+            ['work', '开发'],
+            ['audit', '复验'],
+            ['human_gate', '人工确认'],
+            ['notify', '汇总交付'],
+          ],
+          `${vpLabel}: fixed 2x2 cards must match exact order & Chinese labels`
+        );
+        assert.ok(info.cards.every((c) => c.unclipped), `${vpLabel}: all 4 quick cards must be unclipped: ${JSON.stringify(info.cards)}`);
+        // Verify 2x2 layout (row 0 = cards 0,1; row 1 = cards 2,3; col 0 = cards 0,2; col 1 = cards 1,3)
+        assert.ok(Math.abs(info.cards[0].t - info.cards[1].t) <= 2 && info.cards[2].t > info.cards[0].t + 30 && Math.abs(info.cards[2].t - info.cards[3].t) <= 2, `${vpLabel}: must be 2 rows`);
+        assert.ok(Math.abs(info.cards[0].l - info.cards[2].l) <= 2 && info.cards[1].l > info.cards[0].l + 60 && Math.abs(info.cards[1].l - info.cards[3].l) <= 2, `${vpLabel}: must be 2 cols`);
+        assert.ok(info.scrollH > 220, `${vpLabel}: lower scroll area must retain ample height for members & roles, got ${info.scrollH}`);
+      };
+      await checkQuickCards('1366x768');
+
+      // Test smaller window 1024x640 -> 4 quick cards stay unclipped AND below can still drag member & 开发工程师!
+      await browser.setViewport(1024, 640);
+      await new Promise((r) => setTimeout(r, 150));
+      await checkQuickCards('1024x640');
+      await browser.screenshot(path.join(shotsDir, '00-compact-1024x640.png'));
+      // Verify search in lower box never hides the 4 quick cards
+      await browser.eval(`(() => { const inp = document.getElementById('wfcSidebarSearch'); inp.value = '开发工程师'; inp.dispatchEvent(new Event('input', { bubbles: true })); })()`);
+      assert.equal(await browser.eval(`document.querySelectorAll('#wfcQuickStepsPin .wfc-quick-card').length`), 4, 'Search must not hide 4 fixed quick cards');
+      assert.ok((await browser.eval(`document.querySelectorAll('#wfcLeftGroups .wfc-role-btn[data-role-slot="developer"]').length`)) === 1, '开发工程师 must be reachable below');
+      await browser.eval(`window.workflowCanvas.clearSidebarSearch()`);
+      await browser.setViewport(1366, 768);
+      await new Promise((r) => setTimeout(r, 150));
+
+      // Helper for real pointer drag from any card selector to exact viewport (tx, ty)
+      const getRect = (sel) =>
+        browser.eval(`(() => { const el = document.querySelector(${JSON.stringify(sel)}); if (!el) return null; const r = el.getBoundingClientRect(); return { x: r.x, y: r.y, w: r.width, h: r.height, cx: r.x + r.width/2, cy: r.y + r.height/2 }; })()`);
+
+      async function dragCardToPoint(sel, tx, ty, opts = {}) {
+        const m = await getRect(sel);
+        assert.ok(m, `Missing card ${sel}`);
+        await browser.mouseMove(m.cx, m.cy, 0);
+        await browser.mouseDown(m.cx, m.cy);
+        const steps = 16;
+        for (let i = 1; i <= steps; i++) {
+          await browser.mouseMove(Math.round(m.cx + ((tx - m.cx) * i) / steps), Math.round(m.cy + ((ty - m.cy) * i) / steps), 1);
+        }
+        await browser.mouseMove(tx + 1, ty + 1, 1);
+        await new Promise((r) => setTimeout(r, 120));
+        const mid = await browser.eval(`({
+          targetEdges: document.querySelectorAll('#wfcStage .wfc-edge.edge-insert-target').length,
+          invalidEdges: document.querySelectorAll('#wfcStage .wfc-edge.edge-insert-invalid').length,
+          previewText: document.getElementById('wfcEdgeInsertPreview')?.innerText?.trim() || '',
+          previewInvalid: Boolean(document.getElementById('wfcEdgeInsertPreview')?.classList?.contains('invalid')),
+          hasGhost: Boolean(document.getElementById('wfcDragGhost')),
+        })`);
+        if (opts.shot) await browser.screenshot(path.join(shotsDir, opts.shot));
+        if (opts.escape) await browser.pressEscape();
+        await browser.mouseUp(tx, ty);
+        await new Promise((r) => setTimeout(r, 220));
+        return mid;
+      }
+
+      const getEdgeMidViewport = (predicateJs) =>
+        browser.eval(`(() => {
+          const stage = document.getElementById('wfcStage');
+          const sr = stage.getBoundingClientRect();
+          const zoom = sr.width / parseFloat(stage.style.width || '1600');
+          const edges = Array.from(document.querySelectorAll('#wfcStage .wfc-edge')).map(el => ({
+            id: el.dataset.edgeId,
+            port: el.dataset.sourcePort,
+            isReject: el.classList.contains('reject'),
+          }));
+          const found = edges.find(${predicateJs});
+          if (!found) return null;
+          const geom = window.workflowCanvas.getEdgeGeometry({ id: found.id, source: found.source, target: found.target, sourcePort: found.port });
+          return found;
+        })()`);
+
+      // Build initial 2-step chain: 开始 -> 开发(ins-dev) -> 汇总交付(ins-coord) -> 结束
+      await browser.eval(`(() => {
+        const inp = document.getElementById('wfcNameInput');
+        inp.value = '连线插入闭环实跑流程';
+        inp.dispatchEvent(new Event('input', { bubbles: true }));
+        inp.dispatchEvent(new FocusEvent('blur'));
+        // Click 开发 & 汇总交付 from the pinned 2x2 grid
+        document.querySelector('#wfcQuickStepsPin [data-step-kind="work"]').click();
+        const devNode = Array.from(document.querySelectorAll('#wfcStage .wfc-node.work'))[0];
+        window.workflowCanvas.updateNode(devNode.dataset.nodeId, 'bindingMode', 'fixed', true);
+        window.workflowCanvas.updateNode(devNode.dataset.nodeId, 'agentId', 'ins-dev', true);
+        window.workflowCanvas.updateNode(devNode.dataset.nodeId, 'promptTemplate', '请完成开发：\\n{{input}}\\n{{#if last_audit}}\\n返工意见：{{last_audit}}\\n{{/if}}');
+        document.querySelector('#wfcQuickStepsPin [data-step-kind="notify"]').click();
+        const notifyNode = Array.from(document.querySelectorAll('#wfcStage .wfc-node.notify'))[0];
+        window.workflowCanvas.updateNode(notifyNode.dataset.nodeId, 'bindingMode', 'fixed', true);
+        window.workflowCanvas.updateNode(notifyNode.dataset.nodeId, 'agentId', 'ins-coord', true);
+        window.workflowCanvas.updateNode(notifyNode.dataset.nodeId, 'promptTemplate', '请汇总交付：\\n{{prev_output}}');
+        window.workflowCanvas.toggleInspector(false);
+      })()`);
+      await waitUntil(() => browser.eval(`document.getElementById('wfcValidateBadge')?.innerText?.includes('校验通过（2 步）')`), '2-step base chain valid');
+
+      // Helper to read exact viewport center of any edge matching sourceKind -> targetKind (or reject)
+      const findEdgeViewportPoint = async (mode) =>
+        browser.eval(`(() => {
+          const stage = document.getElementById('wfcStage');
+          const sr = stage.getBoundingClientRect();
+          const zoom = sr.width / parseFloat(stage.style.width || '1600');
+          const mode = ${JSON.stringify(mode)};
+          const svgEdges = Array.from(document.querySelectorAll('#wfcStage .wfc-edge'));
+          for (const g of svgEdges) {
+            const line = g.querySelector('.wfc-edge-line');
+            const len = line.getTotalLength();
+            const pt = line.getPointAtLength(len * 0.5);
+            const vx = Math.round(sr.left + pt.x * zoom);
+            const vy = Math.round(sr.top + pt.y * zoom);
+            const isRej = g.classList.contains('reject');
+            const port = g.dataset.sourcePort || '';
+            if (mode === 'reject' && isRej) return { id: g.dataset.edgeId, vx, vy, port };
+            if (mode === 'approve' && !isRej && port === 'approve') return { id: g.dataset.edgeId, vx, vy, port };
+            if (mode === 'dev_to_notify' && !isRej) {
+              // Middle forward edge in 3-edge chain (index 1: dev -> notify)
+              if (svgEdges.filter(x => !x.classList.contains('reject'))[1] === g) {
+                return { id: g.dataset.edgeId, vx, vy, port };
+              }
+            }
+          }
+          return null;
+        })()`);
+
+      // 2) Test ZOOM (120%) + PAN (scrollLeft=120, scrollTop=30) + Real-Pointer Edge Split-Insert of 「复验」 onto 开发 -> 汇总交付!
+      await browser.eval(`(() => {
+        window.workflowCanvas.zoomBy(0.2);
+        const wrap = document.getElementById('wfcStageWrap');
+        wrap.scrollLeft = 120;
+        wrap.scrollTop = 30;
+      })()`);
+      const preInsertSnap = await browser.eval(`({
+        nodes: Array.from(document.querySelectorAll('#wfcStage .wfc-node')).map(n => ({ id: n.dataset.nodeId, l: n.style.left, t: n.style.top })),
+        edges: document.querySelectorAll('#wfcStage .wfc-edge').length,
+      })`);
+      const fwdEdgePt = await findEdgeViewportPoint('dev_to_notify');
+      assert.ok(fwdEdgePt, 'Must locate forward edge 开发 -> 汇总交付 under zoom+pan');
+
+      // First test Escape cancel over that forward edge -> 0 nodes added, 0 residual DOM!
+      const escMid = await dragCardToPoint('#wfcQuickStepsPin [data-step-kind="audit"]', fwdEdgePt.vx, fwdEdgePt.vy, { escape: true });
+      assert.equal(escMid.targetEdges, 1, 'Hovering forward edge must highlight exactly 1 target edge');
+      assert.ok(escMid.previewText.includes('开发') && escMid.previewText.includes('汇总交付'), `Preview must show between which 2 steps: ${escMid.previewText}`);
+      assert.equal(await browser.eval(`document.querySelectorAll('#wfcStage .wfc-node').length`), preInsertSnap.nodes.length, 'Escape over edge must not insert node');
+      assert.equal(await browser.eval(`Boolean(document.getElementById('wfcEdgeInsertPreview') || document.getElementById('wfcDragGhost'))`), false, 'Zero residual preview after Escape');
+
+      // Now perform actual real-pointer drop of 「复验」 onto 开发 -> 汇总交付 under zoom 120% + pan!
+      const insMid = await dragCardToPoint('#wfcQuickStepsPin [data-step-kind="audit"]', fwdEdgePt.vx, fwdEdgePt.vy, {
+        shot: '01-edge-insert-hover-preview.png',
+      });
+      assert.equal(insMid.targetEdges, 1);
+      assert.equal(insMid.invalidEdges, 0);
+      assert.ok(insMid.previewText.includes('开发') && insMid.previewText.includes('汇总交付'));
+      await browser.screenshot(path.join(shotsDir, '02-edge-inserted-audit.png'));
+
+      const postInsert = await browser.eval(`(() => {
+        const nodes = Array.from(document.querySelectorAll('#wfcStage .wfc-node')).map(n => {
+          const r = n.getBoundingClientRect();
+          return { id: n.dataset.nodeId, kind: n.className, l: parseInt(n.style.left, 10), t: parseInt(n.style.top, 10), r };
+        });
+        // Check zero bounding-box overlap between any two nodes!
+        let overlap = false;
+        for (let i = 0; i < nodes.length; i++) {
+          for (let j = i + 1; j < nodes.length; j++) {
+            const a = nodes[i].r, b = nodes[j].r;
+            if (a.left < b.right - 2 && a.right > b.left + 2 && a.top < b.bottom - 2 && a.bottom > b.top + 2) overlap = true;
+          }
+        }
+        return {
+          nodeCount: nodes.length,
+          edgeCount: document.querySelectorAll('#wfcStage .wfc-edge').length,
+          approveEdges: document.querySelectorAll('#wfcStage .wfc-edge[data-source-port="approve"]').length,
+          overlap,
+          hasRejectToggle: Boolean(document.getElementById('wfcAuditRejectToggle')),
+          rejectChecked: Boolean(document.getElementById('wfcAuditRejectToggle')?.checked),
+        };
+      })()`);
+      assert.equal(postInsert.nodeCount, preInsertSnap.nodes.length + 1, 'Split-insert must add exactly 1 node');
+      assert.equal(postInsert.edgeCount, preInsertSnap.edges + 1, 'Split-insert must split ONLY target edge into 2 (+1 net edge)');
+      assert.equal(postInsert.approveEdges, 1, 'Inserted audit node outgoing edge must use approve port');
+      assert.equal(postInsert.overlap, false, 'Local spacing shift must prevent any node overlap');
+      assert.equal(postInsert.hasRejectToggle, true, 'Audit inspector must show 「不通过时退回开发」 checkbox');
+
+      // 3) Single Undo restores 100% EXACT original graph & positions; Single Redo restores split-insert!
+      await browser.eval(`window.workflowCanvas.undo()`);
+      const afterUndo = await browser.eval(`({
+        nodes: Array.from(document.querySelectorAll('#wfcStage .wfc-node')).map(n => ({ id: n.dataset.nodeId, l: n.style.left, t: n.style.top })),
+        edges: document.querySelectorAll('#wfcStage .wfc-edge').length,
+      })`);
+      assert.deepEqual(afterUndo, preInsertSnap, 'Single Undo must restore exact original graph and pre-shift positions');
+      await browser.eval(`window.workflowCanvas.redo()`);
+      assert.equal(await browser.eval(`document.querySelectorAll('#wfcStage .wfc-node').length`), preInsertSnap.nodes.length + 1, 'Single Redo must restore split-inserted node');
+      assert.equal(await browser.eval(`document.querySelectorAll('#wfcStage .wfc-edge').length`), preInsertSnap.edges + 1, 'Single Redo must restore split edges');
+
+      // 4) Split-insert 「人工确认」 onto the APPROVE edge (复验 --[approve]--> 汇总交付), verify sourcePort="approve" preserved, then undo!
+      await browser.eval(`(() => { window.workflowCanvas.toggleInspector(false); window.workflowCanvas.fitView(); })()`);
+      const approveEdgePt = await findEdgeViewportPoint('approve');
+      assert.ok(approveEdgePt, 'Must locate approve edge from 复验 -> 汇总交付');
+      const appMid = await dragCardToPoint('#wfcQuickStepsPin [data-step-kind="human_gate"]', approveEdgePt.vx, approveEdgePt.vy);
+      assert.equal(appMid.targetEdges, 1, 'Approve edge must be highlighted as valid insert target');
+      assert.equal(await browser.eval(`document.querySelectorAll('#wfcStage .wfc-edge[data-source-port="approve"]').length`), 2, 'Splitting approve edge with human_gate must preserve source approve port AND create approve out port (2 approve edges)');
+      await browser.eval(`window.workflowCanvas.undo()`);
+      assert.equal(await browser.eval(`document.querySelectorAll('#wfcStage .wfc-node.human_gate').length`), 0);
+
+      // 5) Audit 「不通过时退回开发」 toggle: bind ins-aud, check toggle -> defaults to nearest upstream 开发, set maxRounds=2, then test REJECT DASHED EDGE block!
+      await browser.eval(`(() => {
+        const audEl = document.querySelector('#wfcStage .wfc-node.audit');
+        window.workflowCanvas.selectNode(audEl.dataset.nodeId);
+        window.workflowCanvas.updateNode(audEl.dataset.nodeId, 'bindingMode', 'fixed', true);
+        window.workflowCanvas.updateNode(audEl.dataset.nodeId, 'agentId', 'ins-aud', true);
+        const cb = document.getElementById('wfcAuditRejectToggle');
+        cb.checked = true;
+        cb.dispatchEvent(new Event('change', { bubbles: true }));
+        const maxInp = document.querySelector('#wfcInspector input[data-field="maxRounds"]');
+        maxInp.value = '2';
+        maxInp.dispatchEvent(new Event('change', { bubbles: true }));
+      })()`);
+      assert.equal(await browser.eval(`document.querySelectorAll('#wfcStage .wfc-edge.reject').length`), 1, 'Checking 不通过时退回开发 must create reject edge to nearest upstream dev');
+
+      // Multi-candidate upstream check & switch-does-not-break-other-reject-edge check:
+      // Insert a 2nd work node upstream of 开发 -> audit inspector must offer BOTH candidates and keep nearest 开发 as default!
+      await browser.eval(`(() => {
+        const firstEdge = Array.from(document.querySelectorAll('#wfcStage .wfc-edge.forward'))[0];
+        window.workflowCanvas.insertNodeOnEdge(firstEdge.dataset.edgeId, { kind: 'step', stepKind: 'work' });
+        const audEl = document.querySelector('#wfcStage .wfc-node.audit');
+        window.workflowCanvas.selectNode(audEl.dataset.nodeId);
+      })()`);
+      const multiCand = await browser.eval(`(() => {
+        const sel = document.querySelector('#wfcInspector select[data-field="rejectTarget"]');
+        const opts = sel ? Array.from(sel.options).map(o => ({ v: o.value, t: o.textContent.trim() })).filter(x => x.v) : [];
+        return { count: opts.length, currentVal: sel?.value || '' };
+      })()`);
+      assert.equal(multiCand.count, 2, `Audit node with 2 upstream work nodes must list 2 candidates, got ${JSON.stringify(multiCand)}`);
+      await browser.eval(`window.workflowCanvas.undo()`); // remove extra upstream work node (back to clean 3-step graph)
+
+      // Verify toggling reject OFF and back ON does not break any other reject edge, and check no-upstream audit explanation
+      await browser.eval(`(() => {
+        // Drop an isolated audit node on blank canvas to verify no-upstream explanation
+        window.workflowCanvas.addNode('audit', { position: { x: 100, y: 420 }, openInspector: true });
+      })()`);
+      const noUpInfo = await browser.eval(`({
+        disabled: Boolean(document.getElementById('wfcAuditRejectToggle')?.disabled),
+        noteText: document.getElementById('wfcAuditNoUpstreamNote')?.innerText || '',
+      })`);
+      assert.equal(noUpInfo.disabled, true, 'Audit node with no upstream dev must disable reject checkbox');
+      assert.ok(noUpInfo.noteText.includes('上游暂无开发环节'), `No-upstream audit must explain reason: ${noUpInfo.noteText}`);
+      await browser.eval(`window.workflowCanvas.undo()`); // remove isolated audit node
+
+      // Codex #32 pre-check supplement regression: blank canvas -> click 人工确认 -> click 复验 ->
+      // 「不通过时退回开发」MUST be disabled & NEVER auto-connect to human_gate/notify/audit, while explicit manual reject edge stays preserved!
+      await browser.eval(`(() => {
+        window.workflowCanvas.applyPreset('blank');
+        document.querySelector('#wfcQuickStepsPin [data-step-kind="human_gate"]').click();
+        document.querySelector('#wfcQuickStepsPin [data-step-kind="audit"]').click();
+      })()`);
+      const nonWorkUpInfo = await browser.eval(`(() => {
+        const audEl = document.querySelector('#wfcStage .wfc-node.audit');
+        window.workflowCanvas.selectNode(audEl.dataset.nodeId);
+        const cb = document.getElementById('wfcAuditRejectToggle');
+        const note = document.getElementById('wfcAuditNoUpstreamNote')?.innerText || '';
+        const rejBefore = document.querySelectorAll('#wfcStage .wfc-edge.reject').length;
+        // Defensive toggle call must NOT create reject edge to human_gate!
+        window.workflowCanvas.toggleAuditReject(audEl.dataset.nodeId, true);
+        const rejAfter = document.querySelectorAll('#wfcStage .wfc-edge.reject').length;
+        return { disabled: Boolean(cb?.disabled), checked: Boolean(cb?.checked), note, rejBefore, rejAfter, audId: audEl.dataset.nodeId };
+      })()`);
+      assert.equal(nonWorkUpInfo.disabled, true, 'Audit preceded ONLY by human_gate must disable quick reject toggle');
+      assert.equal(nonWorkUpInfo.checked, false, 'Audit preceded ONLY by human_gate must stay unchecked');
+      assert.equal(nonWorkUpInfo.rejBefore, 0, 'Clicking 复验 after 人工确认 must create 0 reject edges');
+      assert.equal(nonWorkUpInfo.rejAfter, 0, 'Quick toggle must NEVER auto-connect reject edge to human_gate');
+      assert.ok(nonWorkUpInfo.note.includes('非开发') || nonWorkUpInfo.note.includes('开发'), `Must explain non-dev upstream: ${nonWorkUpInfo.note}`);
+
+      // Verify explicit manual reject edge from 复验 -> 人工确认 (dragged via port) is preserved without breaking!
+      const rejPortRect = await getRect(`.wfc-node[data-node-id="${nonWorkUpInfo.audId}"] .wfc-port-rej`);
+      const gateInRect = await getRect(`#wfcStage .wfc-node.human_gate .wfc-port-in`);
+      assert.ok(rejPortRect && gateInRect, 'Must locate audit reject port and gate in port');
+      await browser.mouseMove(rejPortRect.cx, rejPortRect.cy, 0);
+      await browser.mouseDown(rejPortRect.cx, rejPortRect.cy, 'left');
+      await browser.mouseMove(gateInRect.cx, gateInRect.cy, 1);
+      await browser.mouseUp(gateInRect.cx, gateInRect.cy, 'left');
+      await new Promise((r) => setTimeout(r, 150));
+      const manualRejPreserved = await browser.eval(`(() => {
+        window.workflowCanvas.selectNode(${JSON.stringify(nonWorkUpInfo.audId)});
+        const cb = document.getElementById('wfcAuditRejectToggle');
+        const sel = document.querySelector('#wfcInspector select[data-field="rejectTarget"]');
+        return {
+          rejCount: document.querySelectorAll('#wfcStage .wfc-edge.reject').length,
+          checked: Boolean(cb?.checked),
+          selValue: sel?.value || '',
+          selText: sel?.options?.[sel.selectedIndex]?.textContent || '',
+        };
+      })()`);
+      assert.equal(manualRejPreserved.rejCount, 1, 'Explicit manual reject edge must be created and preserved');
+      assert.equal(manualRejPreserved.checked, true, 'Existing explicit manual reject edge stays reflected in inspector');
+      assert.ok(manualRejPreserved.selValue.startsWith('gate'), `Manual reject target must remain intact: ${JSON.stringify(manualRejPreserved)}`);
+
+      // Undo back 4 steps (manual port edge, audit click, gate click, applyPreset('blank')) -> restores 3-step graph!
+      await browser.eval(`(() => {
+        window.workflowCanvas.undo();
+        window.workflowCanvas.undo();
+        window.workflowCanvas.undo();
+        window.workflowCanvas.undo();
+      })()`);
+      assert.equal(await browser.eval(`document.querySelectorAll('#wfcStage .wfc-node').length`), 5, 'Undo must cleanly restore 3-step (+start/end=5) workflow');
+
+      // Drag 「人工确认」 onto the REJECT dashed edge -> must highlight invalid, show notice, and NOT add orphan node!
+      await browser.eval(`window.workflowCanvas.toggleInspector(false)`);
+      const rejEdgePt = await findEdgeViewportPoint('reject');
+      assert.ok(rejEdgePt, 'Must locate dashed reject edge');
+      const preRejNodes = await browser.eval(`document.querySelectorAll('#wfcStage .wfc-node').length`);
+      const preRejEdges = await browser.eval(`document.querySelectorAll('#wfcStage .wfc-edge').length`);
+      const rejMid = await dragCardToPoint('#wfcQuickStepsPin [data-step-kind="human_gate"]', rejEdgePt.vx, rejEdgePt.vy, {
+        shot: '03-reject-edge-blocked.png',
+      });
+      assert.equal(rejMid.invalidEdges, 1, 'Hovering reject dashed edge must mark edge-insert-invalid');
+      assert.equal(rejMid.previewInvalid, true, 'Hovering reject dashed edge must show invalid preview pill');
+      assert.ok(rejMid.previewText.includes('退回虚线不可拆分插入'), `Reject preview text: ${rejMid.previewText}`);
+      assert.equal(await browser.eval(`document.querySelectorAll('#wfcStage .wfc-node').length`), preRejNodes, 'Releasing on reject edge must NOT create orphan node');
+      assert.equal(await browser.eval(`document.querySelectorAll('#wfcStage .wfc-edge').length`), preRejEdges, 'Releasing on reject edge must NOT modify edges');
+      assert.equal(await browser.eval(`Boolean(document.getElementById('wfcEdgeInsertPreview') || document.getElementById('wfcDragGhost'))`), false);
+
+      // 6) Save, Reload page, and actually RUN simulated workflow: 开发 -> 复验拒绝带意见 -> 开发重交 -> 复验通过 -> 汇总交付!
+      await waitUntil(() => browser.eval(`document.getElementById('wfcValidateBadge')?.innerText?.includes('校验通过（3 步）')`), '3-step inserted workflow valid');
+      await browser.eval(`document.getElementById('wfcSaveBtn').click()`);
+      await waitUntil(() => browser.eval(`!document.getElementById('wfcOverlayRoot')`), 'saved inserted workflow cleanly');
+
+      await browser.reload();
+      await browser.eval(`window.location.hash = '#/workflows'`);
+      await browser.waitForText('连线插入闭环实跑流程');
+
+      const savedPl = (await apiJson(baseUrl, '/api/pipelines')).data.pipelines.find((p) => p.name === '连线插入闭环实跑流程');
+      assert.ok(savedPl, 'Reloaded pipeline must exist on server');
+      assert.equal(savedPl.steps.length, 3, 'Must compile to 3 ordered steps: 开发 -> 复验 -> 汇总交付');
+      assert.deepEqual(savedPl.steps.map((s) => s.stepType), ['work', 'audit', 'notify']);
+      assert.equal(savedPl.defaultMaxRounds, 2);
+
+      // Execute real run on standalone EXE with mock dev/aud/coord!
+      const runStart = await apiJson(baseUrl, '/api/runs', {
+        method: 'POST',
+        body: JSON.stringify({
+          pipelineId: savedPl.id,
+          input: '实现连线插入功能并验证复验打回重交闭环',
+          workspaceDir: wsDir,
+        }),
+      });
+      assert.ok(runStart.status === 200 || runStart.status === 201, `Start run failed: ${JSON.stringify(runStart.data)}`);
+      const runId = runStart.data.run.id;
+
+      const finalRun = await waitUntil(async () => {
+        const r = await apiJson(baseUrl, `/api/runs/${encodeURIComponent(runId)}`);
+        const st = r.data?.run?.status;
+        if (['failed', 'aborted', 'review_failed'].includes(st)) {
+          throw new Error(`Unexpected terminal run status: ${st} (${r.data?.run?.error || ''})`);
+        }
+        return st === 'completed' ? r.data.run : null;
+      }, 'simulated run completes after reject->rework->approve->notify', 30000);
+
+      const cliLines = fs
+        .readFileSync(cliTraceFile, 'utf8')
+        .trim()
+        .split('\n')
+        .filter(Boolean)
+        .map((l) => JSON.parse(l));
+      assert.equal(cliLines.length, 2, `Expected 2 dev executions (initial + rework), got ${cliLines.length}`);
+      assert.equal(cliLines[0].revTag, 'DEV_R1_INITIAL');
+      assert.equal(cliLines[1].revTag, 'DEV_R2_WITH_FIX_TOKEN_R1', 'Round 2 dev must receive audit rejection feedback FIX_TOKEN_R1');
+      assert.ok(apiTrace.some((t) => t.prompt.includes('汇总交付')), 'Final notify step must execute after audit approval');
+      assert.ok(String(finalRun.finalOutput || '').includes('FINAL_DELIVERY_SUMMARY'), `Final delivery output missing summary: ${finalRun.finalOutput}`);
+      assert.equal(finalRun.round, 2, `Expected 2 rounds total, got ${finalRun.round}`);
+
+      assert.equal(browser.consoleErrors.length, 0, `Console errors: ${browser.consoleErrors.join('; ')}`);
+      assert.equal(browser.pageErrors.length, 0, `Page errors: ${browser.pageErrors.join('; ')}`);
+      assert.equal(browser.externalRequests.length, 0, `External requests: ${browser.externalRequests.join('; ')}`);
+      assert.equal(browser.httpErrors.length, 0, `Unexpected HTTP errors: ${browser.httpErrors.join('; ')}`);
+      console.log(`[P2.1-D] Test 6 screenshots saved to: ${shotsDir}`);
+    } finally {
+      await browser.close();
+      await stopHub(hubProc);
+      await mockApi.close();
+      rmDirSafe(dataDir);
+      rmDirSafe(wsDir);
+      rmDirSafe(mockDir);
+      if (process.env.KEEP_P21D_SHOTS === '0') {
+        rmDirSafe(shotsDir);
+      }
+    }
+  });
+
+  // --------------------------------------------------------------------------
+  // Test 7: Right-Click Context Menu Delete, Locked-Gesture Marquee Multi-Select
+  //         (Exact Curve Hit-Testing at 50%/100%/130%+Pan, Single-Edge & Mixed
+  //         Batch Delete, Endpoint Protection, Zero Node Drift), Space+Left/Middle
+  //         Pan, and Scoped Ctrl+D Quick Delete + Atomic Undo/Redo + Save/Reload
+  // --------------------------------------------------------------------------
+  await test('Right-click delete menu, locked-gesture marquee multi-select (exact curve hit at 50%/100%/130%+pan), Space/Middle pan, and scoped Ctrl+D quick delete', async () => {
+    const dataDir = makeTempDir('comb-p21d-del-data-');
+    const shotsDir = makeTempDir('comb-p21d-del-shots-');
+    const hubProc = spawnHub(dataDir);
+    const browser = new HeadlessBrowser(browserBin);
+    try {
+      const baseUrl = await waitForUrl(hubProc);
+      for (const ag of [
+        { id: 'del-dev', name: 'Codex开发', role: '开发工程师', adapter: 'file_relay', config: { cliTimeoutSec: 60 } },
+        { id: 'del-aud', name: 'Gemini复验', role: '代码审计员', adapter: 'file_relay', config: { cliTimeoutSec: 60 } },
+      ]) {
+        const r = await apiJson(baseUrl, '/api/agents', { method: 'POST', body: JSON.stringify(ag) });
+        assert.ok(r.status === 200 || r.status === 201);
+      }
+      await apiJson(baseUrl, '/api/settings', {
+        method: 'PUT',
+        body: JSON.stringify({ defaultRoles: { developer: 'del-dev', auditor: 'del-aud', coordinator: 'del-dev' } }),
+      });
+
+      await browser.launch(baseUrl);
+      await browser.setViewport(1366, 768);
+      await browser.goto(`${baseUrl}/#/workflows`);
+      await browser.waitForSelector('#createCanvasWorkflowBtn');
+      // Open dev_audit_gate preset (5 nodes: __start__, dev, audit, gate, __end__; 6 edges incl. 2 reject curves)
+      await browser.eval(`Array.from(document.querySelectorAll('.wf-quickstart-card')).find(b => b.innerText.includes('我点头')).click()`);
+      await browser.waitForSelector('#wfcOverlayRoot');
+      await waitUntil(() => browser.eval(`document.getElementById('wfcValidateBadge')?.innerText?.includes('校验通过（3 步）')`), 'dev_audit_gate valid');
+
+      const getRect = (sel) =>
+        browser.eval(`(() => { const el = document.querySelector(${JSON.stringify(sel)}); if (!el) return null; const r = el.getBoundingClientRect(); return { x: r.x, y: r.y, w: r.width, h: r.height, cx: r.x + r.width/2, cy: r.y + r.height/2 }; })()`);
+
+      const snapshotGraph = () =>
+        browser.eval(`({
+          nodes: Array.from(document.querySelectorAll('#wfcStage .wfc-node')).map(n => ({ id: n.dataset.nodeId, l: parseInt(n.style.left, 10), t: parseInt(n.style.top, 10) })),
+          edges: Array.from(document.querySelectorAll('#wfcStage .wfc-edge')).map(e => ({ id: e.dataset.edgeId, port: e.dataset.sourcePort || '' })),
+          dirty: window.workflowCanvas.isDirty(),
+        })`);
+
+      const dragReal = async (x1, y1, x2, y2, button = 'left', opts = {}) => {
+        const buttons = button === 'middle' ? 4 : button === 'right' ? 2 : 1;
+        await browser.mouseMove(Math.round(x1), Math.round(y1), 0);
+        await browser.mouseDown(Math.round(x1), Math.round(y1), button);
+        const steps = opts.steps || 12;
+        for (let i = 1; i <= steps; i++) {
+          const px = Math.round(x1 + ((x2 - x1) * i) / steps);
+          const py = Math.round(y1 + ((y2 - y1) * i) / steps);
+          await browser.mouseMove(px, py, buttons);
+        }
+        await new Promise((r) => setTimeout(r, 80));
+        let mid = null;
+        if (opts.inspectMid) {
+          mid = await browser.eval(opts.inspectMid);
+        }
+        if (opts.shot) await browser.screenshot(path.join(shotsDir, opts.shot));
+        if (opts.escapeBeforeUp) await browser.pressEscape();
+        await browser.mouseUp(Math.round(x2), Math.round(y2), button);
+        await new Promise((r) => setTimeout(r, 140));
+        return mid;
+      };
+
+      const dragMarqueeWithSpace = async (x1, y1, x2, y2, opts = {}) => {
+        await browser.keyDown(' ', 'Space', 32);
+        await browser.mouseMove(Math.round(x1), Math.round(y1), 0);
+        await browser.mouseDown(Math.round(x1), Math.round(y1), 'left');
+        const steps = opts.steps || 12;
+        const releaseAt = opts.releaseSpaceMidDrag ? Math.floor(steps / 2) : -1;
+        let releasedMid = false;
+        for (let i = 1; i <= steps; i++) {
+          const px = Math.round(x1 + ((x2 - x1) * i) / steps);
+          const py = Math.round(y1 + ((y2 - y1) * i) / steps);
+          await browser.mouseMove(px, py, 1);
+          if (i === releaseAt && !releasedMid) {
+            await browser.keyUp(' ', 'Space', 32);
+            releasedMid = true;
+          }
+        }
+        await new Promise((r) => setTimeout(r, 80));
+        let mid = null;
+        if (opts.inspectMid) {
+          mid = await browser.eval(opts.inspectMid);
+        }
+        if (opts.shot) await browser.screenshot(path.join(shotsDir, opts.shot));
+        if (opts.escapeBeforeUp) await browser.pressEscape();
+        await browser.mouseUp(Math.round(x2), Math.round(y2), 'left');
+        if (!releasedMid) {
+          await browser.keyUp(' ', 'Space', 32);
+        }
+        await new Promise((r) => setTimeout(r, 140));
+        return mid;
+      };
+
+      const stageToClient = (sx, sy) =>
+        browser.eval(`(() => {
+          const stage = document.getElementById('wfcStage');
+          const sr = stage.getBoundingClientRect();
+          const zoom = sr.width / parseFloat(stage.style.width || '1600');
+          return { x: Math.round(sr.left + ${sx} * zoom), y: Math.round(sr.top + ${sy} * zoom) };
+        })()`);
+
+      const initialSnap = await snapshotGraph();
+      assert.equal(initialSnap.nodes.length, 5);
+      assert.equal(initialSnap.edges.length, 6);
+      assert.equal(initialSnap.dirty, false);
+
+      // Verify gesture hint matches #35 wording (ordinary left-drag pans, Space+drag marquees)
+      const hintText = await browser.eval(`document.getElementById('wfcGestureHint')?.innerText || ''`);
+      assert.ok(hintText.includes('拖动空白处平移') && hintText.includes('空格 + 拖动框选') && hintText.includes('Ctrl+D'), `Gesture hint missing #35 wording: ${hintText}`);
+
+      // --- 1) RIGHT-CLICK CONTEXT MENU DELETE & PROTECTION ---
+      // 1a) Right-click left sidebar cards & members must NEVER open delete menu or delete sidebar data
+      const sidebarMemCountBefore = await browser.eval(`document.querySelectorAll('.wfc-member-btn').length`);
+      const sidebarMemRect = await getRect('.wfc-member-btn[data-agent-id="del-dev"]');
+      const sidebarQuickRect = await getRect('#wfcQuickStepsPin [data-step-kind="work"]');
+      await browser.rightClick(sidebarMemRect.cx, sidebarMemRect.cy);
+      await new Promise((r) => setTimeout(r, 80));
+      assert.equal(await browser.eval(`Boolean(document.getElementById('wfcContextMenu'))`), false, 'Right-click on sidebar member must NOT open delete menu');
+      await browser.rightClick(sidebarQuickRect.cx, sidebarQuickRect.cy);
+      await new Promise((r) => setTimeout(r, 80));
+      assert.equal(await browser.eval(`Boolean(document.getElementById('wfcContextMenu'))`), false, 'Right-click on quick-step card must NOT open delete menu');
+      assert.equal(await browser.eval(`document.querySelectorAll('.wfc-member-btn').length`), sidebarMemCountBefore, 'Sidebar member data must be untouched');
+
+      // 1b) Right-click start & end nodes -> protected notice, ZERO delete button, Esc closes
+      for (const epId of ['__start__', '__end__']) {
+        const epRect = await getRect(`.wfc-node[data-node-id="${epId}"]`);
+        await browser.rightClick(epRect.cx, epRect.cy);
+        await new Promise((r) => setTimeout(r, 100));
+        const epMenu = await browser.eval(`({
+          exists: Boolean(document.getElementById('wfcContextMenu')),
+          hasDelBtn: Boolean(document.querySelector('#wfcContextMenu [data-ctx-action]')),
+          text: document.getElementById('wfcContextMenu')?.innerText || '',
+        })`);
+        assert.equal(epMenu.exists, true, `Right-click ${epId} should show protected menu`);
+        assert.equal(epMenu.hasDelBtn, false, `Protected ${epId} must NOT offer delete button`);
+        assert.ok(epMenu.text.includes('受保护'), `Protected ${epId} menu text: ${epMenu.text}`);
+        await browser.pressEscape();
+        await new Promise((r) => setTimeout(r, 80));
+        assert.equal(await browser.eval(`Boolean(document.getElementById('wfcContextMenu'))`), false, 'Esc must close context menu');
+      }
+
+      // 1c) Right-click gate node -> opens compact 「删除节点」 menu WITHOUT immediate delete; click blank dismisses; Esc dismisses; clicking menu item deletes node + incident edges cleanly; 1 Undo restores!
+      const gateRect = await getRect('.wfc-node[data-node-id="gate"]');
+      await browser.rightClick(gateRect.cx, gateRect.cy);
+      await new Promise((r) => setTimeout(r, 100));
+      const nodeMenu = await browser.eval(`({
+        text: document.getElementById('wfcContextMenu')?.innerText || '',
+        hasDel: Boolean(document.querySelector('#wfcContextMenu [data-ctx-action="delete-node"]')),
+        nodeCount: document.querySelectorAll('#wfcStage .wfc-node').length,
+      })`);
+      assert.equal(nodeMenu.hasDel, true, 'Node right-click must show 删除节点 button');
+      assert.ok(nodeMenu.text.includes('删除节点'));
+      assert.equal(nodeMenu.nodeCount, 5, 'Opening right-click menu must NOT immediately delete node');
+      await browser.screenshot(path.join(shotsDir, '01-context-menu-node.png'));
+
+      // Click blank area dismisses context menu without deleting anything
+      const blankPt = await stageToClient(500, 60);
+      await browser.mouseMove(blankPt.x, blankPt.y, 0);
+      await browser.mouseDown(blankPt.x, blankPt.y, 'left');
+      await browser.mouseUp(blankPt.x, blankPt.y, 'left');
+      await new Promise((r) => setTimeout(r, 100));
+      assert.equal(await browser.eval(`Boolean(document.getElementById('wfcContextMenu'))`), false, 'Blank click must close context menu');
+      assert.equal(await browser.eval(`document.querySelectorAll('#wfcStage .wfc-node').length`), 5, 'Blank click after context menu must not delete node');
+
+      // Right-click gate again -> click 删除节点 -> deletes gate + its 3 incident edges (6 -> 3 edges), preserves rest!
+      await browser.rightClick(gateRect.cx, gateRect.cy);
+      await new Promise((r) => setTimeout(r, 80));
+      await browser.eval(`document.querySelector('#wfcContextMenu [data-ctx-action="delete-node"]').click()`);
+      await new Promise((r) => setTimeout(r, 260));
+      const afterCtxNodeDel = await snapshotGraph();
+      assert.equal(afterCtxNodeDel.nodes.length, 4, 'Deleting gate must leave 4 nodes');
+      assert.equal(afterCtxNodeDel.nodes.some((n) => n.id === 'gate'), false);
+      assert.equal(afterCtxNodeDel.edges.length, 3, 'Deleting gate must remove its 3 incident edges and keep remaining 3');
+      assert.equal(afterCtxNodeDel.dirty, true);
+      await waitUntil(() => browser.eval(`document.getElementById('wfcValidateBadge')?.innerText?.includes('待修正')`), 'Disconnected graph promptly flagged after node delete');
+      await browser.eval(`window.workflowCanvas.undo()`);
+      assert.deepEqual((await snapshotGraph()).nodes, initialSnap.nodes, 'Single Undo must restore right-click deleted node');
+      assert.equal((await snapshotGraph()).edges.length, 6, 'Single Undo must restore all incident edges');
+
+      // 1d) Right-click forward edge -> 「删除连线」 -> deletes ONLY that edge & preserves both endpoints!
+      const edgeMid = await browser.eval(`(() => {
+        const g = document.querySelector('#wfcStage .wfc-edge[data-edge-id="e1"]');
+        const line = g.querySelector('.wfc-edge-line');
+        const pt = line.getPointAtLength(line.getTotalLength() * 0.5);
+        const stage = document.getElementById('wfcStage');
+        const sr = stage.getBoundingClientRect();
+        const zoom = sr.width / parseFloat(stage.style.width || '1600');
+        return { x: Math.round(sr.left + pt.x * zoom), y: Math.round(sr.top + pt.y * zoom) };
+      })()`);
+      await browser.rightClick(edgeMid.x, edgeMid.y);
+      await new Promise((r) => setTimeout(r, 100));
+      assert.equal(await browser.eval(`Boolean(document.querySelector('#wfcContextMenu [data-ctx-action="delete-edge"]'))`), true, 'Right-click edge must show 删除连线');
+      await browser.eval(`document.querySelector('#wfcContextMenu [data-ctx-action="delete-edge"]').click()`);
+      await new Promise((r) => setTimeout(r, 120));
+      assert.equal(await browser.eval(`document.querySelectorAll('#wfcStage .wfc-node').length`), 5, 'Deleting edge must preserve all 5 nodes');
+      assert.equal(await browser.eval(`document.querySelectorAll('#wfcStage .wfc-edge').length`), 5, 'Deleting single edge leaves 5 edges');
+      await browser.eval(`window.workflowCanvas.undo()`);
+      assert.equal(await browser.eval(`document.querySelectorAll('#wfcStage .wfc-edge').length`), 6);
+
+      // --- 2) STRICT GESTURE LOCKING ON MOUSEDOWN (#35: ORDINARY LEFT-DRAG PANS, SPACE+LEFT-DRAG MARQUEES) ---
+      const preGestureSnap = await snapshotGraph();
+      // 2a) Space + Blank left-drag passing through dev & audit, RELEASING SPACE MID-DRAG ->
+      //     stays locked in marquee (NEVER switches to pan!), highlights both nodes live, ZERO node drift!
+      const scrollBeforeMarq = await browser.eval(`(() => { const w = document.getElementById('wfcStageWrap'); return { l: w.scrollLeft, t: w.scrollTop }; })()`);
+      const blankTopLeft = await stageToClient(180, 90);
+      const blankBotRight = await stageToClient(650, 260);
+      const marqMid = await dragMarqueeWithSpace(blankTopLeft.x, blankTopLeft.y, blankBotRight.x, blankBotRight.y, {
+        releaseSpaceMidDrag: true,
+        inspectMid: `({ hasBox: Boolean(document.getElementById('wfcMarqueeBox')), marqNodes: document.querySelectorAll('#wfcStage .wfc-node.marquee-selected').length })`,
+        shot: '02-marquee-dragging-locked.png',
+      });
+      const scrollAfterMarq = await browser.eval(`(() => { const w = document.getElementById('wfcStageWrap'); return { l: w.scrollLeft, t: w.scrollTop }; })()`);
+      assert.equal(marqMid.hasBox, true, 'Space + blank drag (even after releasing Space mid-drag!) must stay locked in marquee');
+      assert.equal(marqMid.marqNodes, 2, 'Dragging Space+blank marquee across dev & audit must highlight both nodes live');
+      assert.deepEqual(scrollAfterMarq, scrollBeforeMarq, 'Releasing Space mid-marquee MUST NOT switch to canvas panning');
+      const postMarqSnap = await snapshotGraph();
+      assert.deepEqual(postMarqSnap.nodes, preGestureSnap.nodes, 'Space+blank marquee passing over nodes MUST NOT move any node (0px drift!)');
+      assert.equal(postMarqSnap.dirty, false, 'Marquee selection itself must NOT modify graph or mark dirty');
+      // Esc clears marquee cleanly
+      await browser.pressEscape();
+      await new Promise((r) => setTimeout(r, 80));
+      assert.equal(await browser.eval(`document.getElementById('wfcMarqueeBar')?.classList?.contains('hidden')`), true, 'Esc must dismiss marquee bar');
+      assert.equal(await browser.eval(`document.querySelectorAll('#wfcStage .marquee-selected').length`), 0);
+
+      // 2b) Node body left-drag out into blank area -> ALWAYS moves node, NEVER draws marquee box!
+      const devBefore = await getRect('.wfc-node[data-node-id="dev"]');
+      const nodeDragTarget = await stageToClient(260, 320);
+      const nodeDragMid = await dragReal(devBefore.cx, devBefore.cy, nodeDragTarget.x, nodeDragTarget.y, 'left', {
+        inspectMid: `({ hasBox: Boolean(document.getElementById('wfcMarqueeBox')) })`,
+      });
+      assert.equal(nodeDragMid.hasBox, false, 'Node body drag moving over blank area must NEVER draw marquee box');
+      const devAfterMove = await browser.eval(`(() => { const el = document.querySelector('.wfc-node[data-node-id="dev"]'); return { l: parseInt(el.style.left, 10), t: parseInt(el.style.top, 10) }; })()`);
+      assert.ok(devAfterMove.t > 240, `Node body drag must move dev downward to blank area, got ${JSON.stringify(devAfterMove)}`);
+      await browser.eval(`window.workflowCanvas.undo()`);
+      assert.deepEqual((await snapshotGraph()).nodes, preGestureSnap.nodes, 'Undo restores exact node coordinates after move');
+
+      // 2c) Port left-drag -> ALWAYS connects, NEVER draws marquee, ZERO node drift!
+      const devOutPort = await getRect('.wfc-node[data-node-id="dev"] .wfc-port-out');
+      const portDragMid = await dragReal(devOutPort.cx, devOutPort.cy, blankBotRight.x, blankBotRight.y, 'left', {
+        inspectMid: `({ hasBox: Boolean(document.getElementById('wfcMarqueeBox')), hasTemp: Boolean(document.querySelector('#wfcStage .wfc-edge-temp')) })`,
+      });
+      assert.equal(portDragMid.hasBox, false, 'Port drag must NEVER draw marquee box');
+      assert.equal(portDragMid.hasTemp, true, 'Port drag must render temp connection line');
+      assert.deepEqual((await snapshotGraph()).nodes, preGestureSnap.nodes, 'Port drag must cause 0px node drift');
+
+      // 2d) UI controls mousedown-drag (float bar, even with Space held) must NOT start marquee!
+      const floatBarRect = await getRect('.wfc-float-bar');
+      const uiDragMid = await dragMarqueeWithSpace(floatBarRect.cx, floatBarRect.cy, floatBarRect.cx - 80, floatBarRect.cy - 60, {
+        inspectMid: `({ hasBox: Boolean(document.getElementById('wfcMarqueeBox')) })`,
+      });
+      assert.equal(uiDragMid.hasBox, false, 'Dragging from UI float bar must NEVER start marquee');
+
+      // 2e) Ordinary blank left-drag (WITHOUT Space) pans cleanly AND pressing Space mid-pan NEVER switches to marquee!
+      //     Middle-button drag also pans back cleanly with 0px node drift!
+      const panP1 = await stageToClient(700, 70);
+      await browser.mouseMove(panP1.x, panP1.y, 0);
+      await browser.mouseDown(panP1.x, panP1.y, 'left');
+      await browser.mouseMove(panP1.x - 50, panP1.y - 15, 1);
+      await browser.keyDown(' ', 'Space', 32);
+      await browser.mouseMove(panP1.x - 100, panP1.y - 30, 1);
+      const panMidBox = await browser.eval(`Boolean(document.getElementById('wfcMarqueeBox'))`);
+      await browser.mouseUp(panP1.x - 100, panP1.y - 30, 'left');
+      await browser.keyUp(' ', 'Space', 32);
+      assert.equal(panMidBox, false, 'Ordinary left-drag pan (even if Space pressed mid-drag) must stay locked in pan and NEVER draw marquee');
+      assert.ok((await browser.eval(`document.getElementById('wfcStageWrap').scrollLeft`)) >= 70, 'Ordinary blank left-drag must increase scrollLeft');
+      await dragReal(panP1.x - 100, panP1.y - 30, panP1.x, panP1.y, 'middle');
+      assert.ok((await browser.eval(`document.getElementById('wfcStageWrap').scrollLeft`)) <= 15, 'Middle-button pan must scroll back near 0');
+      assert.deepEqual((await snapshotGraph()).nodes, preGestureSnap.nodes, 'Panning must cause 0px node drift');
+
+      // 2f) Space key safety: focused button does NOT activate on Space, text input DOES accept Space, blur/Esc clear Space state!
+      const inspOpenBeforeSpace = await browser.eval(`(() => {
+        window.workflowCanvas.toggleInspector(false);
+        const btn = document.getElementById('wfcToggleInspBtn');
+        btn.focus();
+        return Boolean(document.getElementById('wfcInspector'));
+      })()`);
+      assert.equal(inspOpenBeforeSpace, false);
+      await browser.pressKey(' ', 'Space', 32);
+      await new Promise((r) => setTimeout(r, 80));
+      assert.equal(await browser.eval(`Boolean(document.getElementById('wfcInspector'))`), false, 'Space with focused toolbar button must NOT trigger button click');
+
+      // Input accepts real Space character normally without entering space-marquee cursor mode
+      const spaceInInput = await browser.eval(`(() => {
+        const inp = document.getElementById('wfcNameInput');
+        inp.focus();
+        const ev = new KeyboardEvent('keydown', { key: ' ', code: 'Space', bubbles: true, cancelable: true });
+        inp.dispatchEvent(ev);
+        const hasSpaceCls = document.getElementById('wfcStageWrap')?.classList?.contains('is-space-marquee');
+        inp.blur();
+        return { prevented: ev.defaultPrevented, hasSpaceCls };
+      })()`);
+      assert.equal(spaceInInput.prevented, false, 'Space inside text input must NOT be prevented');
+      assert.equal(spaceInInput.hasSpaceCls, false, 'Space inside text input must NOT activate space-marquee mode');
+
+      // Window blur clears stuck Space state -> subsequent ordinary left-drag pans instead of drawing marquee!
+      await browser.keyDown(' ', 'Space', 32);
+      assert.equal(await browser.eval(`document.getElementById('wfcStageWrap')?.classList?.contains('is-space-marquee')`), true);
+      await browser.eval(`window.dispatchEvent(new Event('blur'))`);
+      await browser.keyUp(' ', 'Space', 32);
+      assert.equal(await browser.eval(`document.getElementById('wfcStageWrap')?.classList?.contains('is-space-marquee')`), false, 'Window blur must clear stuck Space state');
+
+      // --- 3) EXACT CURVE HIT-TESTING (NOT COARSE BBOX!) + SINGLE-EDGE & MIXED BATCH DELETE AT 100%, 50%, AND 130%+PAN ---
+      // 3a) Reject curve e3 (audit -> dev) drops below y=242 down to drop~316.
+      //     Box INSIDE the empty pocket of the U-curve (x: 290..410, y: 248..260) is inside curve bbox,
+      //     yet does NOT touch the actual curve stroke -> MUST select 0 edges!
+      const pocket1 = await stageToClient(290, 248);
+      const pocket2 = await stageToClient(410, 260);
+      await dragMarqueeWithSpace(pocket1.x, pocket1.y, pocket2.x, pocket2.y);
+      const pocketSel = await browser.eval(`window.workflowCanvas.getDebugState()`);
+      assert.equal(pocketSel.marqueeEdgeIds.length, 0, `Empty pocket inside U-curve bbox MUST NOT select reject curve! Got ${JSON.stringify(pocketSel.marqueeEdgeIds)}`);
+      assert.equal(pocketSel.marqueeNodeIds.length, 0);
+
+      // 3b) Drag Space+marquee tightly across ACTUAL right-side arc of reject edge e5 (gate -> dev) ONLY
+      //     (right of audit, so e3 does NOT pass there -> MUST hit ONLY e5, 0 nodes!)
+      const e5ArcStage = await browser.eval(`(() => {
+        const line = document.querySelector('#wfcStage .wfc-edge[data-edge-id="e5"] .wfc-edge-line');
+        const pt = line.getPointAtLength(line.getTotalLength() * 0.22);
+        return { x: pt.x, y: pt.y };
+      })()`);
+      const arc1 = await stageToClient(e5ArcStage.x - 22, e5ArcStage.y - 12);
+      const arc2 = await stageToClient(e5ArcStage.x + 22, e5ArcStage.y + 12);
+      await dragMarqueeWithSpace(arc1.x, arc1.y, arc2.x, arc2.y);
+      const arcSel = await browser.eval(`({
+        st: window.workflowCanvas.getDebugState(),
+        barText: document.getElementById('wfcMarqueeCount')?.innerText || '',
+        delBtnText: document.getElementById('wfcMarqueeDeleteBtn')?.innerText || '',
+      })`);
+      assert.equal(arcSel.st.marqueeNodeIds.length, 0, 'Arc-only marquee must select 0 nodes');
+      assert.deepEqual(arcSel.st.marqueeEdgeIds, ['e5'], `Arc-only marquee must hit ONLY reject edge e5, got ${JSON.stringify(arcSel.st.marqueeEdgeIds)}`);
+      assert.ok(arcSel.barText.includes('1 条连线') && arcSel.delBtnText.includes('删除所选 (1)'), `Unexpected marquee bar: ${JSON.stringify(arcSel)}`);
+      await browser.screenshot(path.join(shotsDir, '03-marquee-single-reject-edge.png'));
+
+      // Click 「删除所选」 -> deletes ONLY e5, preserves all 5 nodes! Single Undo restores e5!
+      await browser.eval(`document.getElementById('wfcMarqueeDeleteBtn').click()`);
+      await new Promise((r) => setTimeout(r, 120));
+      assert.equal(await browser.eval(`document.querySelectorAll('#wfcStage .wfc-node').length`), 5, 'Edge-only marquee delete must preserve all nodes');
+      assert.equal(await browser.eval(`document.querySelectorAll('#wfcStage .wfc-edge').length`), 5);
+      assert.equal(await browser.eval(`Boolean(document.querySelector('#wfcStage .wfc-edge[data-edge-id="e5"]'))`), false);
+      await browser.eval(`window.workflowCanvas.undo()`);
+      assert.equal(await browser.eval(`document.querySelectorAll('#wfcStage .wfc-edge').length`), 6, 'Single Undo must restore deleted reject curve');
+
+      // 3c) 50% ZOOM mixed Space+marquee covering audit, gate, AND protected __end__ -> __end__ MUST stay protected; Delete key removes audit+gate+incident edges atomically; 1 Undo restores ALL!
+      await browser.eval(`window.workflowCanvas.zoomBy(-0.5)`); // 100% -> 50%
+      assert.ok((await browser.eval(`document.getElementById('wfcZoomPct').innerText`)).includes('50%'));
+      const z50a = await stageToClient(420, 120);
+      const z50b = await stageToClient(1060, 270);
+      await dragMarqueeWithSpace(z50a.x, z50a.y, z50b.x, z50b.y);
+      const z50Sel = await browser.eval(`window.workflowCanvas.getDebugState()`);
+      assert.deepEqual(z50Sel.marqueeNodeIds.sort(), ['audit', 'gate'], `50% zoom marquee must select audit+gate and EXCLUDE __end__: ${JSON.stringify(z50Sel.marqueeNodeIds)}`);
+      assert.ok(z50Sel.marqueeEdgeIds.length >= 4, `50% zoom marquee must also highlight crossed edges: ${JSON.stringify(z50Sel.marqueeEdgeIds)}`);
+      await browser.screenshot(path.join(shotsDir, '04-marquee-50pct-mixed.png'));
+
+      // Press real Delete key -> atomic batch delete!
+      await browser.pressKey('Delete', 'Delete', 46);
+      await new Promise((r) => setTimeout(r, 150));
+      const after50Del = await snapshotGraph();
+      assert.deepEqual(after50Del.nodes.map((n) => n.id).sort(), ['__end__', '__start__', 'dev'], 'Delete must keep __start__, dev, and protected __end__');
+      assert.equal(after50Del.edges.length, 1, 'Only __start__->dev edge should remain after deleting audit+gate');
+      assert.equal(after50Del.dirty, true);
+
+      // 1 single Undo restores BOTH audit & gate + ALL 6 edges + exact positions! 1 Redo re-deletes; Undo back!
+      await browser.eval(`window.workflowCanvas.undo()`);
+      assert.deepEqual((await snapshotGraph()).nodes, preGestureSnap.nodes, 'Single Undo after batch delete must restore ALL nodes & exact positions');
+      assert.equal((await snapshotGraph()).edges.length, 6, 'Single Undo after batch delete must restore ALL 6 edges');
+      await browser.eval(`window.workflowCanvas.redo()`);
+      assert.equal((await snapshotGraph()).nodes.length, 3, 'Single Redo must re-apply batch delete');
+      await browser.eval(`window.workflowCanvas.undo()`);
+      assert.equal((await snapshotGraph()).nodes.length, 5);
+
+      // 3d) 130% ZOOM + PAN (scrollLeft=180, scrollTop=40): protected-only marquee over __end__ + valid marquee over gate + Esc cancel!
+      await browser.eval(`(() => {
+        window.workflowCanvas.zoomBy(0.8); // 50% -> 130%
+        const wrap = document.getElementById('wfcStageWrap');
+        wrap.scrollLeft = 180;
+        wrap.scrollTop = 40;
+      })()`);
+      assert.ok((await browser.eval(`document.getElementById('wfcZoomPct').innerText`)).includes('130%'));
+
+      // Space+marquee ONLY around __end__ -> protected, 0 deletable items
+      const endOnly1 = await stageToClient(910, 145);
+      const endOnly2 = await stageToClient(1045, 225);
+      await dragMarqueeWithSpace(endOnly1.x, endOnly1.y, endOnly2.x, endOnly2.y);
+      const endOnlySel = await browser.eval(`window.workflowCanvas.getDebugState()`);
+      assert.equal(endOnlySel.marqueeNodeIds.length, 0, 'Protected __end__ must never be added to deletable marquee selection');
+      assert.equal(await browser.eval(`document.querySelectorAll('#wfcStage .wfc-node[data-node-id="__end__"]').length`), 1);
+
+      // Space+marquee around gate under 130% zoom + pan -> highlights gate cleanly -> Esc cancels without deleting
+      const z130a = await stageToClient(665, 140);
+      const z130b = await stageToClient(895, 265);
+      await dragMarqueeWithSpace(z130a.x, z130a.y, z130b.x, z130b.y);
+      assert.deepEqual((await browser.eval(`window.workflowCanvas.getDebugState()`)).marqueeNodeIds, ['gate'], '130% zoom + pan marquee must accurately hit gate');
+      await browser.pressEscape();
+      assert.equal(await browser.eval(`document.querySelectorAll('#wfcStage .wfc-node').length`), 5);
+
+      // Reset zoom to 100% cleanly
+      await browser.eval(`(() => {
+        window.workflowCanvas.fitView();
+        const wrap = document.getElementById('wfcStageWrap');
+        wrap.scrollLeft = 0;
+        wrap.scrollTop = 0;
+      })()`);
+
+      // --- 4) CTRL+D SINGLE-NODE QUICK DELETE + FOCUS/SCOPE/MODAL/HOVER/RIGHT-CLICK ISOLATION ---
+      // Clear selection first
+      const clrBlank = await stageToClient(500, 60);
+      await browser.mouseMove(clrBlank.x, clrBlank.y, 0);
+      await browser.mouseDown(clrBlank.x, clrBlank.y, 'left');
+      await browser.mouseUp(clrBlank.x, clrBlank.y, 'left');
+      await new Promise((r) => setTimeout(r, 80));
+
+      // 4a) Hovering a node WITHOUT clicking it + Ctrl+D must NOT delete it
+      const devHoverRect = await getRect('.wfc-node[data-node-id="dev"]');
+      await browser.mouseMove(devHoverRect.cx, devHoverRect.cy, 0);
+      await browser.pressKey('d', 'KeyD', 68, 2); // Ctrl+D
+      await new Promise((r) => setTimeout(r, 100));
+      assert.equal(await browser.eval(`document.querySelectorAll('#wfcStage .wfc-node').length`), 5, 'Ctrl+D on merely hovered node must NOT delete');
+
+      // 4b) Right-clicking gate WITHOUT left-clicking it + Ctrl+D must NOT delete gate
+      const gateR2 = await getRect('.wfc-node[data-node-id="gate"]');
+      await browser.rightClick(gateR2.cx, gateR2.cy);
+      await new Promise((r) => setTimeout(r, 80));
+      await browser.pressKey('d', 'KeyD', 68, 2);
+      await new Promise((r) => setTimeout(r, 100));
+      assert.equal(await browser.eval(`document.querySelectorAll('#wfcStage .wfc-node').length`), 5, 'Ctrl+D must NOT delete merely right-clicked node when nothing is selected');
+
+      // 4c) Click __start__ (protected endpoint) + Ctrl+D -> defaultPrevented=true AND __start__ NOT deleted
+      const startR = await getRect('.wfc-node[data-node-id="__start__"]');
+      await browser.mouseMove(startR.cx, startR.cy, 0);
+      await browser.mouseDown(startR.cx, startR.cy, 'left');
+      await browser.mouseUp(startR.cx, startR.cy, 'left');
+      await new Promise((r) => setTimeout(r, 100));
+      const startCtrlDPrev = await browser.eval(`(() => {
+        const ev = new KeyboardEvent('keydown', { key: 'd', code: 'KeyD', ctrlKey: true, bubbles: true, cancelable: true });
+        window.dispatchEvent(ev);
+        return ev.defaultPrevented;
+      })()`);
+      assert.equal(startCtrlDPrev, true, 'Ctrl+D on selected endpoint should still intercept browser bookmark');
+      assert.equal(await browser.eval(`document.querySelectorAll('#wfcStage .wfc-node').length`), 5, 'Ctrl+D must NOT delete protected __start__');
+
+      // 4d) Click gate (valid node), then focus input & textarea -> Ctrl+D must NOT delete gate!
+      await browser.mouseMove(gateR2.cx, gateR2.cy, 0);
+      await browser.mouseDown(gateR2.cx, gateR2.cy, 'left');
+      await browser.mouseUp(gateR2.cx, gateR2.cy, 'left');
+      await new Promise((r) => setTimeout(r, 120));
+      assert.equal((await browser.eval(`window.workflowCanvas.getDebugState()`)).selectedNodeId, 'gate');
+
+      await browser.eval(`document.getElementById('wfcNameInput').focus()`);
+      await browser.pressKey('d', 'KeyD', 68, 2);
+      await new Promise((r) => setTimeout(r, 80));
+      assert.equal(await browser.eval(`document.querySelectorAll('#wfcStage .wfc-node').length`), 5, 'Ctrl+D while focused in name input must NOT delete gate');
+
+      await browser.eval(`document.querySelector('#wfcInspector textarea[data-field="promptTemplate"]').focus()`);
+      await browser.pressKey('d', 'KeyD', 68, 2);
+      await new Promise((r) => setTimeout(r, 80));
+      assert.equal(await browser.eval(`document.querySelectorAll('#wfcStage .wfc-node').length`), 5, 'Ctrl+D while focused in prompt textarea must NOT delete gate');
+
+      // 4e) Open modal (#aiNoticesModal) while gate is selected -> Ctrl+D must NOT delete gate!
+      await browser.eval(`(() => { document.activeElement?.blur?.(); document.getElementById('wfcNoticesBtn').click(); })()`);
+      await browser.waitForSelector('#aiNoticesModal');
+      await browser.pressKey('d', 'KeyD', 68, 2);
+      await new Promise((r) => setTimeout(r, 80));
+      assert.equal(await browser.eval(`document.querySelectorAll('#wfcStage .wfc-node').length`), 5, 'Ctrl+D while modal is open must NOT delete gate');
+      await browser.pressEscape();
+      await new Promise((r) => setTimeout(r, 100));
+
+      // 4f) Now on canvas scope with gate selected -> Ctrl+D intercepts browser bookmark AND immediately deletes gate!
+      await browser.eval(`document.activeElement?.blur?.()`);
+      const gateCtrlDPrevented = await browser.eval(`(() => {
+        const ev = new KeyboardEvent('keydown', { key: 'd', code: 'KeyD', ctrlKey: true, bubbles: true, cancelable: true });
+        window.dispatchEvent(ev);
+        return ev.defaultPrevented;
+      })()`);
+      assert.equal(gateCtrlDPrevented, true, 'Ctrl+D on clicked canvas node must preventDefault (intercept browser bookmark)');
+      assert.equal(await browser.eval(`document.querySelectorAll('#wfcStage .wfc-node').length`), 4, 'Ctrl+D must immediately delete clicked gate node');
+      assert.equal(await browser.eval(`Boolean(document.querySelector('#wfcStage .wfc-node[data-node-id="gate"]'))`), false);
+      assert.equal(await browser.eval(`window.workflowCanvas.isDirty()`), true);
+
+      // Single Undo restores gate + edges; real CDP Ctrl+D deletes gate again!
+      await browser.eval(`window.workflowCanvas.undo()`);
+      assert.equal(await browser.eval(`document.querySelectorAll('#wfcStage .wfc-node').length`), 5);
+      // Re-click gate and test real CDP keyDown/keyUp Ctrl+D!
+      const gateR3 = await getRect('.wfc-node[data-node-id="gate"]');
+      await browser.mouseMove(gateR3.cx, gateR3.cy, 0);
+      await browser.mouseDown(gateR3.cx, gateR3.cy, 'left');
+      await browser.mouseUp(gateR3.cx, gateR3.cy, 'left');
+      await new Promise((r) => setTimeout(r, 100));
+      await browser.pressKey('d', 'KeyD', 68, 2);
+      await new Promise((r) => setTimeout(r, 140));
+      assert.equal(await browser.eval(`document.querySelectorAll('#wfcStage .wfc-node').length`), 4, 'Real CDP Ctrl+D must immediately delete clicked node');
+
+      // Reconnect audit -> __end__ via real port drag after deletion, save, reload page, and verify persisted 2-step workflow!
+      await browser.eval(`(() => { window.workflowCanvas.toggleInspector(false); window.workflowCanvas.fitView(); })()`);
+      await new Promise((r) => setTimeout(r, 80));
+      const audOut = await getRect('.wfc-node[data-node-id="audit"] .wfc-port-out');
+      const endIn = await getRect('.wfc-node[data-node-id="__end__"] .wfc-port-in');
+      await dragReal(audOut.cx, audOut.cy, endIn.x + endIn.w / 2, endIn.y + endIn.h / 2, 'left');
+      await browser.eval(`(() => {
+        const inp = document.getElementById('wfcNameInput');
+        inp.value = '删除重连保存验证流程';
+        inp.dispatchEvent(new Event('input', { bubbles: true }));
+        inp.dispatchEvent(new FocusEvent('blur'));
+      })()`);
+      await waitUntil(() => browser.eval(`document.getElementById('wfcValidateBadge')?.innerText?.includes('校验通过（2 步）')`), 'Reconnected 2-step workflow valid');
+      await browser.eval(`document.getElementById('wfcSaveBtn').click()`);
+      await waitUntil(() => browser.eval(`!document.getElementById('wfcOverlayRoot')`), 'Saved workflow closes canvas');
+
+      // After closing canvas, Ctrl+D must NOT throw or delete anything
+      await browser.pressKey('d', 'KeyD', 68, 2);
+      await new Promise((r) => setTimeout(r, 100));
+
+      // Reload & confirm persisted 2-step graph (gate stays deleted!)
+      await browser.reload();
+      await browser.eval(`window.location.hash = '#/workflows'`);
+      await browser.waitForText('删除重连保存验证流程');
+      const persisted = (await apiJson(baseUrl, '/api/pipelines')).data.pipelines.find((p) => p.name === '删除重连保存验证流程');
+      assert.ok(persisted, 'Saved workflow must persist after reload');
+      assert.equal(persisted.steps.length, 2, 'Deleted gate must stay gone after save & reload');
+      assert.deepEqual(persisted.steps.map((s) => s.stepType), ['work', 'audit']);
+
+      assert.equal(browser.consoleErrors.length, 0, `Console errors: ${browser.consoleErrors.join('; ')}`);
+      assert.equal(browser.pageErrors.length, 0, `Page errors: ${browser.pageErrors.join('; ')}`);
+      assert.equal(browser.externalRequests.length, 0, `External requests: ${browser.externalRequests.join('; ')}`);
+      assert.equal(browser.httpErrors.length, 0, `Unexpected HTTP errors: ${browser.httpErrors.join('; ')}`);
+      console.log(`[P2.1-D] Test 7 screenshots saved to: ${shotsDir}`);
+    } finally {
+      await browser.close();
+      await stopHub(hubProc);
+      rmDirSafe(dataDir);
+      if (process.env.KEEP_P21D_SHOTS === '0') {
+        rmDirSafe(shotsDir);
+      }
+    }
+  });
+
+  // --------------------------------------------------------------------------
+  // Test 8: Native Windows Folder Picker Unified Flow & Security (Entry #36)
+  //   - Zero desktop popups / foreground touches (isolated mock dialog env hook)
+  //   - Strict local-only & anti-CSRF checks (OPTIONS 403, cross-origin 403, Sec-Fetch-Site 403, proxy 403, missing header 403)
+  //   - Cancel keeps original path/mode/draft & zero second popup
+  //   - Select returns full absolute path incl. Chinese / space / ' / & chars; reuses existing flow; non-blocking Hub; single-flight 409 lock
+  //   - Unavailable/error clearly falls back to built-in folder modal & recovers for next click
+  //   - Unified across Workbench, Projects Management, and Read-Only Review missing-directory entry (never auto-creates dirs or launches runs)
+  // --------------------------------------------------------------------------
+  await test('Unified native folder picker (mocked headless): security guards, cancel/draft preservation, Unicode/special-char path, concurrency lock, fallback & all 3 UI entries', async () => {
+    const dataDir = makeTempDir('comb-p21d-pick-data-');
+    const tmpWorkRoot = makeTempDir('comb-p21d-pick-dirs-');
+    const shotsDir = makeTempDir('comb-p21d-pick-shots-');
+    const mockCfgPath = path.join(tmpWorkRoot, 'mock-picker.json');
+    const mockLogPath = path.join(tmpWorkRoot, 'mock-picker.jsonl');
+    const trickyDir = path.join(tmpWorkRoot, "中文 项目 O'Brien & Co");
+    const projDir2 = path.join(tmpWorkRoot, "项目B & '测试 目录'");
+    fs.mkdirSync(trickyDir, { recursive: true });
+    fs.mkdirSync(projDir2, { recursive: true });
+
+    const setMock = (obj) => fs.writeFileSync(mockCfgPath, JSON.stringify(obj), 'utf8');
+    const readMockLog = () =>
+      fs.existsSync(mockLogPath)
+        ? fs
+            .readFileSync(mockLogPath, 'utf8')
+            .trim()
+            .split('\n')
+            .filter(Boolean)
+            .map((l) => JSON.parse(l))
+        : [];
+
+    setMock({ action: 'cancel' });
+    const hubProc = spawnHub(dataDir, {
+      AI_COMBAZATION_MOCK_FOLDER_PICKER: mockCfgPath,
+      AI_COMBAZATION_MOCK_FOLDER_PICKER_LOG: mockLogPath,
+    });
+    const browser = new HeadlessBrowser(browserBin);
+    try {
+      const baseUrl = await waitForUrl(hubProc);
+
+      // 1) Security & Anti-CSRF direct HTTP checks (must NEVER reach picker!)
+      const optRes = await fetch(`${baseUrl}/api/system/pick-folder`, {
+        method: 'OPTIONS',
+        headers: { Origin: 'https://evil.example', 'Access-Control-Request-Method': 'POST' },
+      });
+      assert.equal(optRes.status, 403, `Cross-site OPTIONS preflight must be rejected 403, got ${optRes.status}`);
+      assert.equal(optRes.headers.get('access-control-allow-origin'), null, 'pick-folder must NOT expose wildcard CORS');
+
+      const badOriginRes = await fetch(`${baseUrl}/api/system/pick-folder`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'ai-combazation-ui',
+          Origin: 'https://evil.example',
+        },
+        body: JSON.stringify({ purpose: 'select' }),
+      });
+      assert.equal(badOriginRes.status, 403, 'Cross-origin POST must be rejected 403');
+
+      const badFetchSiteRes = await fetch(`${baseUrl}/api/system/pick-folder`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'ai-combazation-ui',
+          'Sec-Fetch-Site': 'cross-site',
+        },
+        body: JSON.stringify({ purpose: 'select' }),
+      });
+      assert.equal(badFetchSiteRes.status, 403, 'Sec-Fetch-Site: cross-site must be rejected 403');
+
+      const proxyRes = await fetch(`${baseUrl}/api/system/pick-folder`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'ai-combazation-ui',
+          'X-Forwarded-For': '203.0.113.9',
+        },
+        body: JSON.stringify({ purpose: 'select' }),
+      });
+      assert.equal(proxyRes.status, 403, 'Proxied/forwarded request must be rejected 403');
+
+      const missingHeaderRes = await fetch(`${baseUrl}/api/system/pick-folder`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ purpose: 'select' }),
+      });
+      assert.equal(missingHeaderRes.status, 403, 'Missing X-Requested-With header must be rejected 403');
+
+      assert.equal(readMockLog().length, 0, 'Blocked security requests must NEVER invoke native folder picker');
+
+      // 2) Launch headless browser on Workbench
+      await browser.launch(baseUrl);
+      await browser.setViewport(1366, 768);
+      await browser.goto(`${baseUrl}/#/`);
+      await browser.waitForSelector('#pickDirBtn');
+
+      // 2a) Cancel branch: preserves auto mode, empty path, prompt draft, 0 bound projects, and opens NO second modal!
+      await browser.eval(`(() => {
+        const ta = document.getElementById('homePrompt');
+        ta.value = '保持原草稿不被清空';
+        ta.dispatchEvent(new Event('input', { bubbles: true }));
+      })()`);
+      setMock({ action: 'cancel' });
+      await browser.eval(`document.getElementById('pickDirBtn').click()`);
+      await waitUntil(() => readMockLog().length === 1, 'mock picker called once for cancel');
+      await new Promise((r) => setTimeout(r, 150));
+      const afterCancel = await browser.eval(`({
+        prompt: document.getElementById('homePrompt')?.value || '',
+        selectVal: document.getElementById('workspaceSelect')?.value || '',
+        modalHidden: document.getElementById('modalRoot')?.classList?.contains('hidden'),
+        pickBtnDisabled: Boolean(document.getElementById('pickDirBtn')?.disabled),
+      })`);
+      assert.equal(afterCancel.prompt, '保持原草稿不被清空', 'Cancel must preserve home prompt draft');
+      assert.equal(afterCancel.selectVal, 'auto', 'Cancel must preserve workspaceMode=auto');
+      assert.equal(afterCancel.modalHidden, true, 'Cancel must NEVER auto-open a second built-in modal');
+      assert.equal(afterCancel.pickBtnDisabled, false, 'Pick button must re-enable after cancel');
+      assert.equal((await apiJson(baseUrl, '/api/projects')).data.projects.length, 0, 'Cancel must NOT prematurely bind any project');
+
+      // 2b) Select Chinese + space + single quote + & directory with concurrency lock + non-blocking Hub check!
+      setMock({ action: 'select', path: trickyDir, delayMs: 350 });
+      await browser.eval(`(() => {
+        document.getElementById('pickDirBtn').click();
+        // Rapid duplicate click must be blocked by busy lock (no stacked dialogs!)
+        document.getElementById('pickDirBtn').click();
+      })()`);
+      await new Promise((r) => setTimeout(r, 80));
+      // Direct concurrent API call while native picker is open must return 409 busy AND /api/health must respond immediately!
+      const tHealth = Date.now();
+      const [healthRes, busyRes] = await Promise.all([
+        apiJson(baseUrl, '/api/health'),
+        fetch(`${baseUrl}/api/system/pick-folder`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Requested-With': 'ai-combazation-ui',
+            Origin: baseUrl,
+          },
+          body: JSON.stringify({ purpose: 'select' }),
+        }),
+      ]);
+      assert.equal(healthRes.status, 200, 'Hub /api/health must stay responsive while native picker is open');
+      assert.ok(Date.now() - tHealth < 1500, 'Native picker must NOT block Hub event loop');
+      assert.equal(busyRes.status, 409, `Concurrent native picker request must return 409 busy, got ${busyRes.status}`);
+
+      await waitUntil(
+        () => browser.eval(`(document.querySelector('.workspace-path-text')?.innerText || '').includes("O'Brien & Co")`),
+        'selected tricky Unicode/special-char absolute path reflected in Workbench'
+      );
+      const afterSelect = await browser.eval(`({
+        pathText: document.querySelector('.workspace-path-text')?.innerText || '',
+        prompt: document.getElementById('homePrompt')?.value || '',
+        modalHidden: document.getElementById('modalRoot')?.classList?.contains('hidden'),
+      })`);
+      assert.equal(afterSelect.pathText, trickyDir, `Workbench must store full absolute path, got ${afterSelect.pathText}`);
+      assert.equal(afterSelect.prompt, '保持原草稿不被清空', 'Selecting folder must preserve prompt draft');
+      assert.equal(afterSelect.modalHidden, true, 'Successful native pick must not open fallback modal');
+      assert.equal((await apiJson(baseUrl, '/api/runs')).data.runs.length, 0, 'Selecting folder must NEVER auto-start a run');
+      assert.equal(readMockLog().length, 2, 'Rapid double-click must only invoke native picker once (total=2 incl. prior cancel)');
+      await browser.screenshot(path.join(shotsDir, '01-workbench-selected-tricky-dir.png'));
+
+      // 2c) Next click starts from current valid directory (initialDir === trickyDir) AND unavailable triggers clean fallback to built-in modal!
+      setMock({ action: 'unavailable', reason: '当前为无桌面会话，已切换到内置目录浏览' });
+      await browser.eval(`document.getElementById('pickDirBtn').click()`);
+      await browser.waitForSelector('#pickerDirectPath');
+      const fallbackLog = readMockLog();
+      assert.equal(fallbackLog.length, 3);
+      assert.equal(fallbackLog[2].initialDir, trickyDir, `Picker must start from current valid directory, got ${fallbackLog[2].initialDir}`);
+      await browser.screenshot(path.join(shotsDir, '02-unavailable-builtin-fallback.png'));
+      await browser.eval(`window.appUI.closeModal()`);
+      await waitUntil(() => browser.eval(`document.getElementById('modalRoot')?.classList?.contains('hidden')`), 'fallback modal closed');
+
+      // Backup built-in browse button (#browseDirBtn) works directly without calling native picker
+      await browser.eval(`document.getElementById('browseDirBtn').click()`);
+      await browser.waitForSelector('#pickerDirectPath');
+      assert.equal(readMockLog().length, 3, 'Clicking 内置浏览 must open built-in modal directly without invoking native picker');
+      await browser.eval(`window.appUI.closeModal()`);
+
+      // 2d) Projects Management unified entry (#projPickDirBtn) binds existing directory cleanly
+      await browser.eval(`window.location.hash = '#/projects'`);
+      await browser.waitForSelector('#projPickDirBtn');
+      setMock({ action: 'select', path: projDir2 });
+      await browser.eval(`document.getElementById('projPickDirBtn').click()`);
+      await waitUntil(() => browser.eval(`document.body.innerText.includes("项目B & '测试 目录'")`), 'Projects view shows newly bound directory');
+      const logAfterProj = readMockLog();
+      assert.equal(logAfterProj[logAfterProj.length - 1].purpose, 'bind', 'Projects picker must pass purpose=bind');
+      assert.equal((await browser.eval(`window.location.hash`)).startsWith('#/projects'), true, 'Binding in Projects view must stay on Projects page');
+
+      // 2e) Read-Only Code Review missing directory entry (#reviewPickDirBtn & launchTask missing dir) uses same unified picker and NEVER auto-starts!
+      await browser.eval(`window.location.hash = '#/'`);
+      await browser.waitForSelector('#workspaceSelect');
+      await browser.eval(`(() => {
+        window.appUI.handleWorkspaceModeSelect('auto');
+        window.appUI.setCollabMode('code_review');
+      })()`);
+      await browser.waitForSelector('#reviewPickDirBtn');
+      setMock({ action: 'select', path: trickyDir });
+      await browser.eval(`document.getElementById('reviewPickDirBtn').click()`);
+      await waitUntil(
+        () => browser.eval(`(document.querySelector('.workspace-path-text')?.innerText || '') === ${JSON.stringify(trickyDir)}`),
+        'Read-only review picker fills exact directory'
+      );
+      assert.equal((await apiJson(baseUrl, '/api/runs')).data.runs.length, 0, 'Picking dir from Read-Only Review must NEVER auto-start run');
+
+      // Reset to auto and click Start Read-Only Review while missing dir -> opens unified picker; cancelling keeps auto & 0 runs!
+      setMock({ action: 'cancel' });
+      const logBeforeLaunch = readMockLog().length;
+      await browser.eval(`(() => {
+        window.appUI.handleWorkspaceModeSelect('auto');
+        const ta = document.getElementById('homePrompt');
+        ta.value = '只读审查测试草稿';
+        ta.dispatchEvent(new Event('input', { bubbles: true }));
+        const btn = document.getElementById('startTaskBtn');
+        if (btn && !btn.disabled) btn.click();
+        else window.appUI.launchTask();
+      })()`);
+      await waitUntil(() => readMockLog().length === logBeforeLaunch + 1, 'Launch missing-dir read-only review invokes unified picker');
+      await new Promise((r) => setTimeout(r, 150));
+      assert.equal((await apiJson(baseUrl, '/api/runs')).data.runs.length, 0, 'Cancelling missing-dir picker must NOT launch run');
+      assert.equal(await browser.eval(`document.getElementById('modalRoot')?.classList?.contains('hidden')`), true, 'Cancelling missing-dir picker must NOT open second modal');
+
+      assert.equal(browser.consoleErrors.length, 0, `Console errors: ${browser.consoleErrors.join('; ')}`);
+      assert.equal(browser.pageErrors.length, 0, `Page errors: ${browser.pageErrors.join('; ')}`);
+      assert.equal(browser.externalRequests.length, 0, `External requests: ${browser.externalRequests.join('; ')}`);
+      assert.equal(browser.httpErrors.length, 0, `Unexpected HTTP errors: ${browser.httpErrors.join('; ')}`);
+      console.log(`[P2.1-D] Test 8 screenshots saved to: ${shotsDir}`);
+    } finally {
+      await browser.close();
+      await stopHub(hubProc);
+      rmDirSafe(dataDir);
+      rmDirSafe(tmpWorkRoot);
       if (process.env.KEEP_P21D_SHOTS === '0') {
         rmDirSafe(shotsDir);
       }

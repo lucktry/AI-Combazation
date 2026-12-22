@@ -1897,7 +1897,8 @@
                 </select>
               </div>
               <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
-                <button type="button" id="pickDirBtn" class="btn btn-secondary btn-xs" onclick="window.appUI.openHomeFolderPicker()">选择目录</button>
+                <button type="button" id="pickDirBtn" data-folder-pick-btn class="btn btn-secondary btn-xs" onclick="window.appUI.openHomeFolderPicker()">选择目录</button>
+                <button type="button" id="browseDirBtn" class="btn btn-ghost btn-xs" onclick="window.appUI.openBuiltinFolderPicker('select')" title="使用应用内置目录浏览弹窗">内置浏览</button>
                 <button type="button" id="newDirBtn" class="btn btn-secondary btn-xs" onclick="window.appUI.openNewProjectModal()">新建目录</button>
                 <button type="button" class="btn btn-secondary btn-xs" onclick="window.appUI.toggleDirectPathInput()">粘贴路径</button>
                 ${
@@ -2006,6 +2007,14 @@
                   <span>未提交变更</span>
                 </label>
               </div>
+              ${
+                d.workspaceMode === 'auto' && !d.workspacePath
+                  ? `<div id="reviewMissingDirHint" style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-top:6px;padding:6px 8px;border-radius:var(--radius-sm);background:var(--surface-2);border:1px solid var(--border);font-size:12px;">
+                      <span class="muted">只读代码审查需先选定一个本机已有项目目录</span>
+                      <button type="button" id="reviewPickDirBtn" data-folder-pick-btn class="btn btn-secondary btn-xs" onclick="window.appUI.openHomeFolderPicker()">选择目录</button>
+                    </div>`
+                  : ''
+              }
               ${
                 d.reviewScope === 'files'
                   ? `<input type="text" class="input input-sm" placeholder="输入文件路径，逗号分隔，例如：src/auth.ts, src/server.ts" value="${escapeHtml(d.reviewFilesText)}" oninput="window.appUI.setDraft('reviewFilesText', this.value)" />`
@@ -4279,8 +4288,9 @@
             <p class="page-desc">集中管理本机开发项目目录，一键切换当前工作区并在历史任务间保持清晰边界。</p>
           </div>
           <div style="display:flex;gap:8px;">
-            <button class="btn btn-secondary btn-sm" onclick="window.appUI.openFolderPickerModal('bind')">${icon('folderOpen', 'svg-icon-sm')}<span>选择已有目录</span></button>
-            <button class="btn btn-primary btn-sm" onclick="window.appUI.openNewProjectModal()">${icon('plus', 'svg-icon-sm')}<span>新建项目</span></button>
+            <button type="button" id="projPickDirBtn" data-folder-pick-btn class="btn btn-secondary btn-sm" onclick="window.appUI.openProjectFolderPicker()">${icon('folderOpen', 'svg-icon-sm')}<span>选择已有目录</span></button>
+            <button type="button" id="projBuiltinBrowseBtn" class="btn btn-ghost btn-sm" onclick="window.appUI.openBuiltinFolderPicker('bind')" title="使用应用内置目录浏览弹窗">内置浏览</button>
+            <button type="button" class="btn btn-primary btn-sm" onclick="window.appUI.openNewProjectModal()">${icon('plus', 'svg-icon-sm')}<span>新建项目</span></button>
           </div>
         </div>
 
@@ -4290,8 +4300,8 @@
           <div class="card" style="text-align:center;padding:38px 20px;">
             <p class="muted">还没有保存的项目。你可以选择本机已有代码目录，或直接新建独立项目文件夹。</p>
             <div style="display:flex;justify-content:center;gap:8px;">
-              <button class="btn btn-secondary" onclick="window.appUI.openFolderPickerModal('bind')">浏览并绑定已有目录</button>
-              <button class="btn btn-primary" onclick="window.appUI.openNewProjectModal()">新建项目目录</button>
+              <button type="button" id="projEmptyPickDirBtn" data-folder-pick-btn class="btn btn-secondary" onclick="window.appUI.openProjectFolderPicker()">浏览并绑定已有目录</button>
+              <button type="button" class="btn btn-primary" onclick="window.appUI.openNewProjectModal()">新建项目目录</button>
             </div>
           </div>
         `
@@ -4827,10 +4837,90 @@
     }
   }
 
+  let folderPickerBusy = false;
+
+  function setFolderPickerButtonsBusy(busy) {
+    document.querySelectorAll('[data-folder-pick-btn]').forEach((btn) => {
+      btn.disabled = Boolean(busy);
+      if (busy) btn.setAttribute('aria-busy', 'true');
+      else btn.removeAttribute('aria-busy');
+    });
+  }
+
+  async function pickFolderUnified(purpose = 'select', startPath = '') {
+    if (folderPickerBusy) {
+      showToast('目录选择窗口已打开，请先完成或关闭当前窗口', 'info');
+      return { status: 'busy' };
+    }
+    folderPickerBusy = true;
+    setFolderPickerButtonsBusy(true);
+    try {
+      const res = await fetch('/api/system/pick-folder', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'ai-combazation-ui',
+        },
+        body: JSON.stringify({
+          initialDir: String(startPath || '').trim(),
+          purpose: purpose === 'bind' ? 'bind' : 'select',
+        }),
+      });
+      const text = await res.text();
+      let data = null;
+      try {
+        data = JSON.parse(text);
+      } catch {
+        data = null;
+      }
+
+      if (res.status === 409 || data?.status === 'busy') {
+        showToast(data?.error || '目录选择窗口已打开，请先完成或关闭当前窗口', 'info');
+        return { status: 'busy' };
+      }
+
+      if (!res.ok) {
+        showToast(data?.error || '原生目录窗口当前不可用，已切换到内置目录浏览', 'warning');
+        await openFolderPickerModal(purpose, startPath);
+        return { status: 'fallback' };
+      }
+
+      if (data?.status === 'selected' && typeof data.path === 'string' && data.path.trim()) {
+        await window.appUI.confirmFolderPick(purpose, data.path.trim());
+        return { status: 'selected', path: data.path.trim() };
+      }
+
+      if (data?.status === 'cancelled') {
+        // User cancelled or closed native dialog: keep original path, mode & draft untouched, NEVER open a second modal!
+        return { status: 'cancelled' };
+      }
+
+      showToast(data?.reason || '本机原生目录窗口暂不可用，已切换到内置目录浏览', 'info');
+      await openFolderPickerModal(purpose, startPath);
+      return { status: 'fallback' };
+    } catch {
+      showToast('本机原生目录窗口暂不可用，已切换到内置目录浏览', 'warning');
+      await openFolderPickerModal(purpose, startPath);
+      return { status: 'fallback' };
+    } finally {
+      folderPickerBusy = false;
+      setFolderPickerButtonsBusy(false);
+    }
+  }
+
   async function openFolderPickerModal(purpose = 'select', startPath = '') {
     try {
       const qs = startPath ? `?path=${encodeURIComponent(startPath)}` : '';
-      const info = await api(`/api/system/browse-dirs${qs}`);
+      let info;
+      try {
+        info = await api(`/api/system/browse-dirs${qs}`);
+      } catch (firstErr) {
+        if (startPath) {
+          info = await api('/api/system/browse-dirs');
+        } else {
+          throw firstErr;
+        }
+      }
       const listHtml = `
         <div style="display:flex;flex-direction:column;gap:10px;">
           <div style="display:flex;gap:8px;">
@@ -5877,9 +5967,23 @@
     },
 
     openHomeFolderPicker() {
+      const hp = document.getElementById('homePrompt');
+      if (hp) state.draft.prompt = hp.value;
       state.roundPopoverOpen = null;
       closeContextMenu();
-      void openFolderPickerModal('select', state.draft.workspacePath || '');
+      return pickFolderUnified('select', state.draft.workspacePath || '');
+    },
+
+    openProjectFolderPicker() {
+      state.roundPopoverOpen = null;
+      closeContextMenu();
+      return pickFolderUnified('bind', state.draft.workspacePath || '');
+    },
+
+    openBuiltinFolderPicker(purpose = 'select') {
+      state.roundPopoverOpen = null;
+      closeContextMenu();
+      return openFolderPickerModal(purpose === 'bind' ? 'bind' : 'select', state.draft.workspacePath || '');
     },
 
     toggleDirectPathInput() {
@@ -6131,7 +6235,7 @@
 
       if (isReadOnlyRun && d.workspaceMode === 'auto' && !d.workspacePath) {
         showToast('只读代码审查需要先选择一个已有项目目录', 'error');
-        void openFolderPickerModal('select', '');
+        void pickFolderUnified('select', '');
         return;
       }
 

@@ -21,12 +21,14 @@
 
   const KIND_META = {
     start: { label: '开始', sub: '任务入口', badge: 'badge-muted', color: 'var(--text-subtle)' },
-    work: { label: 'AI 做事', sub: '写代码 / 出方案 / 写文档', badge: 'badge-primary', color: 'var(--primary)' },
-    audit: { label: 'AI 找茬复验', sub: '检查结果，不通过自动打回', badge: 'badge-purple', color: 'var(--purple)' },
-    human_gate: { label: '等我点头确认', sub: '暂停等你批准再继续', badge: 'badge-warning', color: 'var(--warning)' },
+    work: { label: '开发', sub: '写代码 / 出方案', badge: 'badge-primary', color: 'var(--primary)' },
+    audit: { label: '复验', sub: '检查并打回', badge: 'badge-purple', color: 'var(--purple)' },
+    human_gate: { label: '人工确认', sub: '暂停等批准', badge: 'badge-warning', color: 'var(--warning)' },
     notify: { label: '汇总交付', sub: '整理最终结论', badge: 'badge-success', color: 'var(--success)' },
     end: { label: '结束', sub: '完成交付', badge: 'badge-muted', color: 'var(--text-subtle)' },
   };
+
+  const QUICK_STEP_KINDS = ['work', 'audit', 'human_gate', 'notify'];
 
   const DEFAULT_ROLE_LABELS = {
     developer: '开发工程师',
@@ -197,13 +199,22 @@
     let validateTimer = null;
     let textHistoryTimer = null;
     let pendingTextHistoryKey = null;
-    let dragState = null; // existing node move drag
-    let panState = null; // blank-area pan
+    let dragState = null; // existing node move drag (locked on node body mousedown)
+    let panState = null; // blank-area left-drag or middle-button pan (locked on mousedown)
+    let marqueeState = null; // Space + blank-area left-drag marquee selection (locked on mousedown)
+    let spacePressed = false;
+    let ctxMenuState = null; // right-click context menu target (isolated from selection/hover)
     let memberDrag = null; // pointer-based sidebar whole-card drag (member / role / step)
     let suppressNextClickUntil = 0;
     let lastNodeDraggedAt = 0;
+    let lastMarqueeEndedAt = 0;
     let isSaving = false;
     let globalListenersBound = false;
+
+    function resetSpacePanState() {
+      spacePressed = false;
+      document.getElementById('wfcStageWrap')?.classList.remove('is-space-marquee');
+    }
 
     function captureDocumentSnapshot() {
       if (!ctx) return null;
@@ -326,6 +337,9 @@
       if (ctx.selectedEdgeId && !getEdge(ctx.selectedEdgeId)) {
         ctx.selectedEdgeId = null;
       }
+      ctx.marqueeNodeIds = [];
+      ctx.marqueeEdgeIds = [];
+      closeContextMenu();
     }
 
     function scheduleValidate() {
@@ -595,32 +609,318 @@
       document.getElementById('wfcHelperLineY')?.remove();
     }
 
+    function evalCubicBezier(p0, c1, c2, p3, t) {
+      const mt = 1 - t;
+      const mt2 = mt * mt;
+      const t2 = t * t;
+      return {
+        x: mt2 * mt * p0.x + 3 * mt2 * t * c1.x + 3 * mt * t2 * c2.x + t2 * t * p3.x,
+        y: mt2 * mt * p0.y + 3 * mt2 * t * c1.y + 3 * mt * t2 * c2.y + t2 * t * p3.y,
+      };
+    }
+
+    function getEdgeGeometry(e) {
+      if (!e || !ctx) return null;
+      const s = getNode(e.source);
+      const t = getNode(e.target);
+      if (!s || !t) return null;
+      const isRej = e.sourcePort === 'reject';
+      const p0 = portPos(s, isRej ? 'reject' : 'out');
+      const p3 = portPos(t, 'in');
+      let c1;
+      let c2;
+      let d;
+      let lx;
+      let ly;
+      if (isRej) {
+        const drop = Math.max(p0.y, p3.y) + 74;
+        c1 = { x: p0.x, y: drop };
+        c2 = { x: p3.x - 40, y: drop };
+        d = `M ${p0.x} ${p0.y} C ${c1.x} ${c1.y}, ${c2.x} ${c2.y}, ${p3.x} ${p3.y}`;
+        lx = (p0.x + p3.x) / 2;
+        ly = drop - 10;
+      } else {
+        const dx = Math.max(50, Math.abs(p3.x - p0.x) * 0.45);
+        c1 = { x: p0.x + dx, y: p0.y };
+        c2 = { x: p3.x - dx, y: p3.y };
+        d = `M ${p0.x} ${p0.y} C ${c1.x} ${c1.y}, ${c2.x} ${c2.y}, ${p3.x} ${p3.y}`;
+        lx = (p0.x + p3.x) / 2;
+        ly = (p0.y + p3.y) / 2 - 8;
+      }
+      const mid = evalCubicBezier(p0, c1, c2, p3, 0.5);
+      return { s, t, isRej, p0, c1, c2, p3, d, lx, ly, mid };
+    }
+
+    function findUpstreamCandidates(nodeId) {
+      if (!ctx || !nodeId) return { all: [], work: [], nonWork: [], defaultTarget: null };
+      const distMap = new Map();
+      const queue = [{ id: nodeId, dist: 0 }];
+      const visited = new Set([nodeId]);
+      while (queue.length > 0) {
+        const cur = queue.shift();
+        for (const e of ctx.graph.edges || []) {
+          if (e.sourcePort === 'reject') continue;
+          if (e.target !== cur.id) continue;
+          if (visited.has(e.source)) continue;
+          visited.add(e.source);
+          const nextDist = cur.dist + 1;
+          distMap.set(e.source, nextDist);
+          queue.push({ id: e.source, dist: nextDist });
+        }
+      }
+      const upstream = [];
+      for (const [id, dist] of distMap.entries()) {
+        const n = getNode(id);
+        if (!n || n.kind === 'start' || n.kind === 'end' || n.id === nodeId) continue;
+        upstream.push({ node: n, dist });
+      }
+      upstream.sort((a, b) => a.dist - b.dist);
+      const all = upstream.map((x) => x.node);
+      const work = all.filter((n) => n.kind === 'work');
+      const nonWork = all.filter((n) => n.kind !== 'work');
+      // Quick toggle ONLY auto-targets actual executable upstream work nodes — NEVER falls back to gate / notify / audit!
+      return { all, work, nonWork, defaultTarget: work[0] || null };
+    }
+
+    function segmentIntersectsRect(x1, y1, x2, y2, rect) {
+      let t0 = 0;
+      let t1 = 1;
+      const dx = x2 - x1;
+      const dy = y2 - y1;
+      const checks = [
+        [-dx, x1 - rect.left],
+        [dx, rect.right - x1],
+        [-dy, y1 - rect.top],
+        [dy, rect.bottom - y1],
+      ];
+      for (const [p, q] of checks) {
+        if (p === 0) {
+          if (q < 0) return false;
+        } else {
+          const r = q / p;
+          if (p < 0) {
+            if (r > t1) return false;
+            if (r > t0) t0 = r;
+          } else {
+            if (r < t0) return false;
+            if (r < t1) t1 = r;
+          }
+        }
+      }
+      return t0 <= t1;
+    }
+
+    function edgeCurveIntersectsRect(edge, rect) {
+      const geom = getEdgeGeometry(edge);
+      if (!geom) return false;
+      const pad = 2;
+      const expanded = {
+        left: rect.left - pad,
+        right: rect.right + pad,
+        top: rect.top - pad,
+        bottom: rect.bottom + pad,
+      };
+      const STEPS = 48;
+      let prev = geom.p0;
+      for (let i = 1; i <= STEPS; i++) {
+        const cur = evalCubicBezier(geom.p0, geom.c1, geom.c2, geom.p3, i / STEPS);
+        if (segmentIntersectsRect(prev.x, prev.y, cur.x, cur.y, expanded)) {
+          return true;
+        }
+        prev = cur;
+      }
+      return false;
+    }
+
+    function nodeRectInStage(n) {
+      const x = Number(n.position?.x) || 0;
+      const y = Number(n.position?.y) || 0;
+      const dims = nodeDims(n);
+      const el = document.querySelector(`#wfcStage .wfc-node[data-node-id="${CSS.escape(n.id)}"]`);
+      const w = el && el.offsetWidth > 0 ? el.offsetWidth : dims.w;
+      const h = el && el.offsetHeight > 0 ? el.offsetHeight : dims.h;
+      return { left: x, top: y, right: x + w, bottom: y + h };
+    }
+
+    function rectsOverlap(a, b) {
+      return a.left <= b.right && a.right >= b.left && a.top <= b.bottom && a.bottom >= b.top;
+    }
+
+    function hasMarqueeSelection() {
+      return Boolean(ctx && ((ctx.marqueeNodeIds?.length || 0) > 0 || (ctx.marqueeEdgeIds?.length || 0) > 0));
+    }
+
+    function computeMarqueeHits(rect) {
+      const nodeIds = [];
+      const edgeIds = [];
+      let hitProtected = false;
+      if (!ctx?.graph) return { nodeIds, edgeIds, hitProtected };
+      for (const n of ctx.graph.nodes || []) {
+        const nr = nodeRectInStage(n);
+        if (rectsOverlap(nr, rect)) {
+          if (n.kind === 'start' || n.kind === 'end') {
+            hitProtected = true;
+          } else {
+            nodeIds.push(n.id);
+          }
+        }
+      }
+      for (const e of ctx.graph.edges || []) {
+        if (edgeCurveIntersectsRect(e, rect)) {
+          edgeIds.push(e.id);
+        }
+      }
+      return { nodeIds, edgeIds, hitProtected };
+    }
+
+    function updateMarqueeVisuals() {
+      const nSet = new Set(ctx?.marqueeNodeIds || []);
+      const eSet = new Set(ctx?.marqueeEdgeIds || []);
+      document.querySelectorAll('#wfcStage .wfc-node').forEach((el) => {
+        el.classList.toggle('marquee-selected', nSet.has(el.dataset.nodeId));
+      });
+      document.querySelectorAll('#wfcStage .wfc-edge').forEach((el) => {
+        el.classList.toggle('marquee-selected', eSet.has(el.dataset.edgeId));
+      });
+      const bar = document.getElementById('wfcMarqueeBar');
+      const hint = document.getElementById('wfcGestureHint');
+      const nCount = nSet.size;
+      const eCount = eSet.size;
+      const total = nCount + eCount;
+      if (bar) {
+        if (total > 0 && !marqueeState?.active) {
+          const parts = [];
+          if (nCount > 0) parts.push(`${nCount} 个节点`);
+          if (eCount > 0) parts.push(`${eCount} 条连线`);
+          const countEl = document.getElementById('wfcMarqueeCount');
+          const delBtn = document.getElementById('wfcMarqueeDeleteBtn');
+          if (countEl) countEl.textContent = `已框选 ${parts.join('、')}`;
+          if (delBtn) delBtn.textContent = `删除所选 (${total})`;
+          bar.classList.remove('hidden');
+          if (hint) hint.classList.add('hidden');
+        } else {
+          bar.classList.add('hidden');
+          if (hint) hint.classList.remove('hidden');
+        }
+      }
+    }
+
+    function clearMarqueeSelection(opts = {}) {
+      if (!ctx) return;
+      const had = hasMarqueeSelection();
+      ctx.marqueeNodeIds = [];
+      ctx.marqueeEdgeIds = [];
+      if (!opts.skipVisuals) updateMarqueeVisuals();
+      return had;
+    }
+
+    function closeContextMenu() {
+      ctxMenuState = null;
+      document.getElementById('wfcContextMenu')?.remove();
+    }
+
+    function openContextMenu(kind, id, clientX, clientY) {
+      if (!ctx) return;
+      closeContextMenu();
+      const menu = document.createElement('div');
+      menu.id = 'wfcContextMenu';
+      menu.className = 'wfc-context-menu';
+      menu.setAttribute('role', 'menu');
+      menu.dataset.ctxKind = kind;
+      menu.dataset.ctxTargetId = id || '';
+      menu.addEventListener('mousedown', (e) => e.stopPropagation());
+      menu.addEventListener('contextmenu', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+      });
+
+      if (kind === 'node') {
+        const n = getNode(id);
+        if (!n) return;
+        if (n.kind === 'start' || n.kind === 'end') {
+          ctxMenuState = { kind: 'protected', id, x: clientX, y: clientY };
+          menu.dataset.ctxKind = 'protected';
+          menu.innerHTML = `
+            <div class="wfc-ctx-header truncate">${esc(n.name || KIND_META[n.kind]?.label || '端点')}</div>
+            <div class="wfc-ctx-disabled">开始/结束节点受保护，不可删除</div>
+          `;
+        } else {
+          ctxMenuState = { kind: 'node', id, x: clientX, y: clientY };
+          menu.innerHTML = `
+            <div class="wfc-ctx-header truncate">${esc(n.name || KIND_META[n.kind]?.label || id)}</div>
+            <button type="button" class="wfc-ctx-item wfc-ctx-danger" role="menuitem" data-ctx-action="delete-node">删除节点</button>
+          `;
+          menu.querySelector('[data-ctx-action="delete-node"]')?.addEventListener('click', (e) => {
+            e.stopPropagation();
+            const targetId = id;
+            closeContextMenu();
+            deleteNode(targetId);
+          });
+        }
+      } else if (kind === 'edge') {
+        const edge = getEdge(id);
+        if (!edge) return;
+        const s = getNode(edge.source);
+        const t = getNode(edge.target);
+        const edgeTitle = `${s?.name || edge.source} → ${t?.name || edge.target}`;
+        ctxMenuState = { kind: 'edge', id, x: clientX, y: clientY };
+        menu.innerHTML = `
+          <div class="wfc-ctx-header truncate">${esc(edgeTitle)}</div>
+          <button type="button" class="wfc-ctx-item wfc-ctx-danger" role="menuitem" data-ctx-action="delete-edge">删除连线</button>
+        `;
+        menu.querySelector('[data-ctx-action="delete-edge"]')?.addEventListener('click', (e) => {
+          e.stopPropagation();
+          const targetId = id;
+          closeContextMenu();
+          deleteEdge(targetId);
+        });
+      } else {
+        return;
+      }
+
+      document.body.appendChild(menu);
+      const mr = menu.getBoundingClientRect();
+      const pad = 8;
+      const left = Math.max(pad, Math.min(clientX, window.innerWidth - mr.width - pad));
+      const top = Math.max(pad, Math.min(clientY, window.innerHeight - mr.height - pad));
+      menu.style.left = `${Math.round(left)}px`;
+      menu.style.top = `${Math.round(top)}px`;
+    }
+
+    function onNodeContextMenu(ev, id) {
+      if (!ctx) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      openContextMenu('node', id, ev.clientX, ev.clientY);
+    }
+
+    function onEdgeContextMenu(ev, id) {
+      if (!ctx) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      openContextMenu('edge', id, ev.clientX, ev.clientY);
+    }
+
+    function onStageContextMenu(ev) {
+      if (!ctx) return;
+      if (ev.target.closest?.('.wfc-node') || ev.target.closest?.('.wfc-edge')) return;
+      ev.preventDefault();
+      closeContextMenu();
+    }
+
     function buildEdgesSvg() {
       if (!ctx) return '';
       const paths = [];
+      const marqueeEdgeSet = new Set(ctx.marqueeEdgeIds || []);
       for (const e of ctx.graph.edges) {
-        const s = getNode(e.source);
-        const t = getNode(e.target);
-        if (!s || !t) continue;
-        const isRej = e.sourcePort === 'reject';
-        const p1 = portPos(s, isRej ? 'reject' : 'out');
-        const p2 = portPos(t, 'in');
-        let d = '';
-        let lx = (p1.x + p2.x) / 2;
-        let ly = (p1.y + p2.y) / 2 - 8;
-        if (isRej) {
-          const drop = Math.max(p1.y, p2.y) + 74;
-          d = `M ${p1.x} ${p1.y} C ${p1.x} ${drop}, ${p2.x - 40} ${drop}, ${p2.x} ${p2.y}`;
-          lx = (p1.x + p2.x) / 2;
-          ly = drop - 10;
-        } else {
-          const dx = Math.max(50, Math.abs(p2.x - p1.x) * 0.45);
-          d = `M ${p1.x} ${p1.y} C ${p1.x + dx} ${p1.y}, ${p2.x - dx} ${p2.y}, ${p2.x} ${p2.y}`;
-        }
+        const geom = getEdgeGeometry(e);
+        if (!geom) continue;
+        const { isRej, d, lx, ly } = geom;
         const selected = ctx.selectedEdgeId === e.id;
+        const mSel = marqueeEdgeSet.has(e.id);
         const lbl = e.label || (isRej ? `退回 · ≤${e.maxRounds || ctx.defaultMaxRounds || 3}轮` : '交接');
         paths.push(`
-          <g class="wfc-edge ${isRej ? 'reject' : 'forward'} ${selected ? 'selected' : ''}" data-edge-id="${esc(e.id)}" onclick="window.workflowCanvas.selectEdge('${esc(e.id)}')">
+          <g class="wfc-edge ${isRej ? 'reject' : 'forward'} ${selected ? 'selected' : ''} ${mSel ? 'marquee-selected' : ''}" data-edge-id="${esc(e.id)}" data-source-port="${esc(e.sourcePort || 'out')}" onclick="window.workflowCanvas.selectEdge('${esc(e.id)}')" oncontextmenu="window.workflowCanvas.onEdgeContextMenu(event, '${esc(e.id)}')">
             <path class="wfc-edge-hit" d="${d}" />
             <path class="wfc-edge-line" d="${d}" marker-end="url(#${isRej ? 'wfc-arrow-rej' : 'wfc-arrow-fwd'})" />
             <rect class="wfc-edge-lbl-bg" x="${lx - 42}" y="${ly - 10}" width="84" height="20" rx="10" />
@@ -705,9 +1005,9 @@
               <button type="button" class="btn btn-ghost btn-xs" onclick="window.workflowCanvas.toggleInspector(false)">收起</button>
             </div>
             <div class="muted" style="font-size:12px;line-height:1.6;">
-              <div>1. 把左侧 AI 成员拖到画布空白处，或拖到已有节点上直接换人</div>
-              <div>2. 从节点右侧圆点拖到下一节点左侧连线（滚轮缩放，空白处拖动画布）</div>
-              <div>3. 选中节点或连线即可编辑细节，按 Esc 取消拖拽</div>
+              <div>1. 把左侧常用环节或 AI 成员拖到连线上自动插入，拖到空白放置，拖到已有节点换人</div>
+              <div>2. 拖动空白处平移画布（中键亦可），按住空格 + 拖动空白框选批量删除，滚轮缩放</div>
+              <div>3. 右键节点/连线弹出删除菜单，单击大方块按 Ctrl+D 快捷删除，Esc 取消</div>
             </div>
             <div class="field-group" style="margin-top:6px;">
               <label class="field-label">工作流名称</label>
@@ -744,9 +1044,28 @@
       const roles = normalizedRoles();
       const boundAgent = !isGate && node.bindingMode !== 'role' ? getAgentById(node.agentId) : null;
       const rejectEdge = ctx.graph.edges.find((e) => e.source === node.id && e.sourcePort === 'reject');
-      const targetOpts = ctx.graph.nodes
-        .filter((n) => n.kind !== 'start' && n.kind !== 'end' && n.id !== node.id)
-        .map((n) => `<option value="${esc(n.id)}" ${rejectEdge?.target === n.id ? 'selected' : ''}>${esc(n.name || n.id)}</option>`)
+      const auditUpstream = isAudit ? findUpstreamCandidates(node.id) : null;
+      const auditHasWorkUpstream = Boolean(auditUpstream?.work?.length);
+      const auditHasNonWorkOnly = !auditHasWorkUpstream && Boolean(auditUpstream?.nonWork?.length);
+      const auditCandidateList = isAudit
+        ? (() => {
+            const list = [...auditUpstream.work];
+            if (rejectEdge?.target && !list.some((n) => n.id === rejectEdge.target)) {
+              const manualTarget = getNode(rejectEdge.target);
+              if (manualTarget) list.push(manualTarget);
+            }
+            return list;
+          })()
+        : [];
+      const targetOpts = (isAudit
+        ? auditCandidateList
+        : ctx.graph.nodes.filter((n) => n.kind !== 'start' && n.kind !== 'end' && n.id !== node.id)
+      )
+        .map((n) => {
+          const isManualNonWork = isAudit && n.kind !== 'work';
+          const suffix = isManualNonWork ? '（手动连线）' : '';
+          return `<option value="${esc(n.id)}" ${rejectEdge?.target === n.id ? 'selected' : ''}>${esc((n.name || n.id) + suffix)}</option>`;
+        })
         .join('');
 
       return `
@@ -848,8 +1167,45 @@
             }
           </div>
           ${
-            isAudit || isGate
+            isAudit
               ? `
+            <div class="wfc-audit-reject-box">
+              <label class="wfc-audit-reject-toggle">
+                <input
+                  type="checkbox"
+                  id="wfcAuditRejectToggle"
+                  data-field="rejectEnabled"
+                  ${rejectEdge ? 'checked' : ''}
+                  ${!rejectEdge && !auditUpstream?.defaultTarget ? 'disabled' : ''}
+                  onchange="window.workflowCanvas.toggleAuditReject('${esc(node.id)}', this.checked)"
+                />
+                <span>不通过时退回开发</span>
+              </label>
+              ${
+                !rejectEdge && !auditUpstream?.defaultTarget
+                  ? `<div id="wfcAuditNoUpstreamNote" class="wfc-audit-note muted">${
+                      auditHasNonWorkOnly
+                        ? '当前复验节点上游暂无开发环节（仅有人工确认/汇总等非开发节点），快捷开关仅支持退回到上游「开发」节点，请先在前方添加「开发」节点或手动从下方退回圆点连线。'
+                        : '当前复验节点上游暂无开发环节，请先在前方连接「开发」节点，或从下方退回圆点手动连线。'
+                    }</div>`
+                  : `
+                <div class="field-group" style="margin-top:6px;">
+                  <label class="field-label">退回目标${auditCandidateList.length > 1 ? `（共 ${auditCandidateList.length} 个候选）` : '（默认最近上游开发）'}</label>
+                  <select class="select select-sm" data-field="rejectTarget" onchange="window.workflowCanvas.setRejectTarget('${esc(node.id)}', this.value)">
+                    <option value="">不自动退回</option>
+                    ${targetOpts}
+                  </select>
+                </div>
+              `
+              }
+              <div class="field-group" style="margin-top:6px;">
+                <label class="field-label">共享总轮次上限（1–10）</label>
+                <input type="number" class="input input-sm" data-field="maxRounds" min="1" max="10" value="${node.maxRounds || ctx.defaultMaxRounds || 3}" onchange="window.workflowCanvas.updateBudget(this.value)" />
+              </div>
+            </div>
+          `
+              : isGate
+                ? `
             <div class="field-group">
               <label class="field-label">不通过时退回给谁</label>
               <select class="select select-sm" data-field="rejectTarget" onchange="window.workflowCanvas.setRejectTarget('${esc(node.id)}', this.value)">
@@ -862,7 +1218,7 @@
               <input type="number" class="input input-sm" data-field="maxRounds" min="1" max="10" value="${node.maxRounds || ctx.defaultMaxRounds || 3}" onchange="window.workflowCanvas.updateBudget(this.value)" />
             </div>
           `
-              : ''
+                : ''
           }
           <details class="wfc-advanced">
             <summary>高级设置（模型 / 推理 / 系统提示词 / 测试 / 超时 / 只读）</summary>
@@ -933,10 +1289,12 @@
       const justDroppedId = ctx.lastDroppedNodeId || null;
       ctx.lastDroppedNodeId = null;
 
+      const marqueeNodeSet = new Set(ctx.marqueeNodeIds || []);
       const nodesHtml = ctx.graph.nodes
         .map((n) => {
           const km = KIND_META[n.kind] || KIND_META.work;
           const sel = ctx.selectedNodeId === n.id;
+          const mSel = marqueeNodeSet.has(n.id);
           const isEndp = n.kind === 'start' || n.kind === 'end';
           const isGate = n.kind === 'human_gate';
           const ag = !isEndp && !isGate
@@ -950,7 +1308,7 @@
           const droppedCls = justDroppedId === n.id ? ' wfc-just-dropped' : '';
           return `
             <div
-              class="wfc-node ${esc(n.kind)} ${sel ? 'selected' : ''}${droppedCls}"
+              class="wfc-node ${esc(n.kind)} ${sel ? 'selected' : ''} ${mSel ? 'marquee-selected' : ''}${droppedCls}"
               data-node-id="${esc(n.id)}"
               data-binding-mode="${esc(n.bindingMode || '')}"
               data-role-slot="${esc(n.roleSlot || '')}"
@@ -958,6 +1316,7 @@
               style="left:${Number(n.position?.x) || 0}px;top:${Number(n.position?.y) || 0}px;"
               onmousedown="window.workflowCanvas.onNodeMouseDown(event, '${esc(n.id)}')"
               onclick="window.workflowCanvas.selectNode('${esc(n.id)}', event)"
+              oncontextmenu="window.workflowCanvas.onNodeContextMenu(event, '${esc(n.id)}')"
             >
               ${n.kind !== 'start' ? `<div class="wfc-port wfc-port-in" data-port="in" title="拖到这里连接" onmousedown="event.stopPropagation();event.preventDefault()" onclick="event.stopPropagation()" onmouseup="window.workflowCanvas.onPortMouseUp(event, '${esc(n.id)}', 'in')"></div>` : ''}
               ${
@@ -1026,16 +1385,17 @@
         }
 
         if (opts.refreshSidebar) {
-          const leftEl = document.querySelector('.wfc-left');
-          const prevLeftTop = leftEl ? leftEl.scrollTop : 0;
+          const leftScroll = document.getElementById('wfcLeftScroll');
+          const prevLeftTop = leftScroll ? leftScroll.scrollTop : 0;
           const groupsEl = document.getElementById('wfcLeftGroups');
           if (groupsEl) groupsEl.innerHTML = renderSidebarGroupsHtml();
-          if (leftEl) leftEl.scrollTop = prevLeftTop;
+          if (leftScroll) leftScroll.scrollTop = prevLeftTop;
         }
 
         updateValidationBadge();
         updateDirtyIndicator();
         updateToolbarControls();
+        updateMarqueeVisuals();
         if (isSaving) setSaveButtonsDisabled(true);
         return;
       }
@@ -1043,8 +1403,8 @@
       const prevWrap = document.getElementById('wfcStageWrap');
       const prevScrollLeft = prevWrap ? prevWrap.scrollLeft : 0;
       const prevScrollTop = prevWrap ? prevWrap.scrollTop : 0;
-      const prevLeft = document.querySelector('.wfc-left');
-      const prevLeftScrollTop = prevLeft ? prevLeft.scrollTop : 0;
+      const prevLeftScroll = document.getElementById('wfcLeftScroll');
+      const prevLeftScrollTop = prevLeftScroll ? prevLeftScroll.scrollTop : 0;
       const prevRight = document.getElementById('wfcInspector');
       const prevRightScrollTop = prevRight ? prevRight.scrollTop : 0;
       const sidebarQ = String(ctx.sidebarQuery || '');
@@ -1079,27 +1439,46 @@
           </div>
           <div class="wfc-body ${inspOpen ? 'inspector-open' : 'inspector-collapsed'}" id="wfcBody">
             <div class="wfc-left">
-              <div class="wfc-sidebar-search-wrap">
-                <input
-                  id="wfcSidebarSearch"
-                  type="text"
-                  class="input input-sm wfc-sidebar-search-input"
-                  value="${esc(sidebarQ)}"
-                  placeholder="筛选成员、职责或环节..."
-                  aria-label="筛选成员、职责或环节"
-                  oninput="window.workflowCanvas.setSidebarSearch(this.value)"
-                />
-                <button
-                  type="button"
-                  id="wfcSidebarSearchClear"
-                  class="wfc-sidebar-search-clear ${sidebarQ.trim() ? '' : 'hidden'}"
-                  onclick="window.workflowCanvas.clearSidebarSearch()"
-                  title="清空筛选并恢复位置"
-                  aria-label="清空筛选"
-                >×</button>
+              <div class="wfc-quick-steps-pin" id="wfcQuickStepsPin">
+                <div class="wfc-quick-steps-head">
+                  <span>常用环节</span>
+                  <span class="subtle" style="font-size:10.5px;">拖上连线或点击</span>
+                </div>
+                <div class="wfc-palette wfc-quick-grid">
+                  ${QUICK_STEP_KINDS.map(
+                    (k) => `<button type="button" class="wfc-palette-btn wfc-quick-card wfc-draggable-card" data-drag-kind="step" data-step-kind="${k}" onmousedown="window.workflowCanvas.onStepMouseDown(event, '${k}')" onclick="window.workflowCanvas.onSidebarCardClick(event, 'step', '${k}')" title="整卡可拖到正向连线自动插入，拖到空白处放置，或单击加入">
+                      <span class="wfc-quick-card-head">
+                        <span class="wfc-node-dot" style="background:${KIND_META[k].color};"></span>
+                        <strong class="truncate">${esc(KIND_META[k].label)}</strong>
+                      </span>
+                      <span class="subtle truncate wfc-quick-card-sub">${esc(KIND_META[k].sub)}</span>
+                    </button>`
+                  ).join('')}
+                </div>
               </div>
-              <div id="wfcLeftGroups" class="wfc-left-groups">
-                ${renderSidebarGroupsHtml()}
+              <div class="wfc-left-scroll" id="wfcLeftScroll">
+                <div class="wfc-sidebar-search-wrap">
+                  <input
+                    id="wfcSidebarSearch"
+                    type="text"
+                    class="input input-sm wfc-sidebar-search-input"
+                    value="${esc(sidebarQ)}"
+                    placeholder="筛选 AI 成员或角色..."
+                    aria-label="筛选 AI 成员或角色"
+                    oninput="window.workflowCanvas.setSidebarSearch(this.value)"
+                  />
+                  <button
+                    type="button"
+                    id="wfcSidebarSearchClear"
+                    class="wfc-sidebar-search-clear ${sidebarQ.trim() ? '' : 'hidden'}"
+                    onclick="window.workflowCanvas.clearSidebarSearch()"
+                    title="清空筛选并恢复位置"
+                    aria-label="清空筛选"
+                  >×</button>
+                </div>
+                <div id="wfcLeftGroups" class="wfc-left-groups">
+                  ${renderSidebarGroupsHtml()}
+                </div>
               </div>
             </div>
             <div class="wfc-center-shell" id="wfcCenterShell">
@@ -1107,8 +1486,7 @@
                 class="wfc-center"
                 id="wfcStageWrap"
                 onmousedown="window.workflowCanvas.onStageWrapMouseDown(event)"
-                onmousemove="window.workflowCanvas.onStageMouseMove(event)"
-                onmouseup="window.workflowCanvas.onStageMouseUp(event)"
+                oncontextmenu="window.workflowCanvas.onStageContextMenu(event)"
                 onwheel="window.workflowCanvas.onStageWheel(event)"
               >
                 <div class="wfc-stage" id="wfcStage" style="width:${stageSize.w}px;height:${stageSize.h}px;transform:scale(${zoom});transform-origin:0 0;">
@@ -1120,6 +1498,14 @@
               <div id="wfcEmptyHint" class="wfc-empty-hint ${execCount === 0 ? '' : 'hidden'}">
                 <span class="wfc-empty-hint-dot" aria-hidden="true"></span>
                 <span>从左侧拖入一位 AI 成员开始，或点「换模板」快速套用</span>
+              </div>
+              <div id="wfcMarqueeBar" class="wfc-marquee-bar hidden" onmousedown="event.stopPropagation()">
+                <span id="wfcMarqueeCount" class="wfc-marquee-count">已框选 0 项</span>
+                <button type="button" id="wfcMarqueeDeleteBtn" class="btn btn-primary btn-xs wfc-confirm-danger" onclick="window.workflowCanvas.deleteMarqueeSelection()" title="删除所选节点和连线（Delete 键）">删除所选</button>
+                <button type="button" id="wfcMarqueeClearBtn" class="btn btn-ghost btn-xs" onclick="window.workflowCanvas.clearMarqueeSelection()" title="取消框选（Esc）">取消</button>
+              </div>
+              <div id="wfcGestureHint" class="wfc-gesture-hint" aria-hidden="true">
+                拖动空白处平移 · 空格 + 拖动框选 · 右键删除 · Ctrl+D 删选中节点
               </div>
               <div class="wfc-float-bar" onmousedown="event.stopPropagation()">
                 <button type="button" class="btn btn-secondary btn-xs" data-float-action="autoConnect" onclick="window.workflowCanvas.autoConnect()" title="按从左到右顺序自动串连">自动连线</button>
@@ -1138,9 +1524,9 @@
         nextWrap.scrollLeft = prevScrollLeft;
         nextWrap.scrollTop = prevScrollTop;
       }
-      const nextLeft = document.querySelector('.wfc-left');
-      if (nextLeft) {
-        nextLeft.scrollTop = prevLeftScrollTop;
+      const nextLeftScroll = document.getElementById('wfcLeftScroll');
+      if (nextLeftScroll) {
+        nextLeftScroll.scrollTop = prevLeftScrollTop;
       }
       const nextRight = document.getElementById('wfcInspector');
       if (nextRight) {
@@ -1149,6 +1535,7 @@
       updateValidationBadge();
       updateDirtyIndicator();
       updateToolbarControls();
+      updateMarqueeVisuals();
       if (isSaving) setSaveButtonsDisabled(true);
     }
 
@@ -1156,9 +1543,8 @@
       if (!ctx) return '';
       const agents = getAgents();
       const roles = normalizedRoles();
-      const stepKinds = ['work', 'audit', 'human_gate', 'notify'];
       const q = String(ctx.sidebarQuery || '').trim().toLowerCase();
-      const groups = ctx.sidebarGroups || { members: true, roles: true, steps: true };
+      const groups = ctx.sidebarGroups || { members: true, roles: true };
 
       const matchedAgents = q
         ? agents.filter((a) => {
@@ -1186,25 +1572,15 @@
           })
         : roles;
 
-      const matchedSteps = q
-        ? stepKinds.filter((k) => {
-            const km = KIND_META[k] || {};
-            const hay = [k, km.label, km.sub].filter(Boolean).join(' ').toLowerCase();
-            return hay.includes(q);
-          })
-        : stepKinds;
-
       const memOpen = q ? matchedAgents.length > 0 : groups.members !== false;
       const roleOpen = q ? matchedRoles.length > 0 : groups.roles !== false;
-      const stepOpen = q ? matchedSteps.length > 0 : groups.steps !== false;
 
-      if (q && matchedAgents.length === 0 && matchedRoles.length === 0 && matchedSteps.length === 0) {
-        return `<div class="wfc-sidebar-empty muted">未找到匹配「${esc(ctx.sidebarQuery.trim())}」的成员、角色或环节</div>`;
+      if (q && matchedAgents.length === 0 && matchedRoles.length === 0) {
+        return `<div class="wfc-sidebar-empty muted">未找到匹配「${esc(ctx.sidebarQuery.trim())}」的成员或角色</div>`;
       }
 
       const memCount = q ? `${matchedAgents.length}/${agents.length}` : `${agents.length}`;
       const roleCount = q ? `${matchedRoles.length}/${roles.length}` : `${roles.length}`;
-      const stepCount = q ? `${matchedSteps.length}/${stepKinds.length}` : `${stepKinds.length}`;
 
       return `
         <div class="wfc-sidebar-group" data-group="members">
@@ -1218,7 +1594,7 @@
               ? `<div class="wfc-members">
                   ${matchedAgents
                     .map(
-                      (a) => `<button type="button" class="wfc-member-btn wfc-draggable-card" data-drag-kind="member" data-agent-id="${esc(a.id)}" onmousedown="window.workflowCanvas.onMemberMouseDown(event, '${esc(a.id)}')" onclick="window.workflowCanvas.onSidebarCardClick(event, 'member', '${esc(a.id)}')" title="整卡可拖：拖到空白建节点，拖到已有节点换人，点头像看立绘，单击直接加入">
+                      (a) => `<button type="button" class="wfc-member-btn wfc-draggable-card" data-drag-kind="member" data-agent-id="${esc(a.id)}" onmousedown="window.workflowCanvas.onMemberMouseDown(event, '${esc(a.id)}')" onclick="window.workflowCanvas.onSidebarCardClick(event, 'member', '${esc(a.id)}')" title="整卡可拖：拖到空白或连线建节点，拖到已有节点换人，点头像看立绘，单击直接加入">
                         ${avatarHtml(a, 34, 'wfc-member-avatar')}
                         <span class="wfc-member-info">
                           <strong class="truncate">${esc(a.name)}</strong>
@@ -1234,7 +1610,7 @@
         <div class="wfc-sidebar-group" data-group="roles">
           <button type="button" class="wfc-group-toggle" data-sidebar-group="roles" aria-expanded="${roleOpen ? 'true' : 'false'}" onclick="window.workflowCanvas.toggleSidebarGroup('roles')">
             <span class="wfc-group-chevron">${roleOpen ? '▾' : '▸'}</span>
-            <span class="wfc-group-label">按角色拖入</span>
+            <span class="wfc-group-label">按角色分配</span>
             <span class="wfc-group-count mono">${roleCount}</span>
           </button>
           ${
@@ -1244,7 +1620,7 @@
                     .map((r) => {
                       const defAg = resolveRoleDefaultAgent(r.id);
                       const sub = defAg ? `按职责绑定 · 默认 ${defAg.name}` : '按职责绑定 · 自动匹配';
-                      return `<button type="button" class="wfc-role-btn wfc-draggable-card" data-drag-kind="role" data-role-slot="${esc(r.id)}" onmousedown="window.workflowCanvas.onRoleMouseDown(event, '${esc(r.id)}')" onclick="window.workflowCanvas.onSidebarCardClick(event, 'role', '${esc(r.id)}')" title="整卡可拖：拖到空白按角色建节点，拖到已有节点切换为按该角色执行，单击直接加入">
+                      return `<button type="button" class="wfc-role-btn wfc-draggable-card" data-drag-kind="role" data-role-slot="${esc(r.id)}" onmousedown="window.workflowCanvas.onRoleMouseDown(event, '${esc(r.id)}')" onclick="window.workflowCanvas.onSidebarCardClick(event, 'role', '${esc(r.id)}')" title="整卡可拖：拖到空白或连线按角色建节点，拖到已有节点切换为按该角色执行，单击直接加入">
                         ${avatarHtml(defAg || { id: r.id, name: r.label }, 32, 'wfc-role-avatar')}
                         <span class="wfc-member-info">
                           <strong class="truncate">${esc(r.label)}</strong>
@@ -1257,38 +1633,17 @@
               : ''
           }
         </div>
-        <div class="wfc-sidebar-group" data-group="steps">
-          <button type="button" class="wfc-group-toggle" data-sidebar-group="steps" aria-expanded="${stepOpen ? 'true' : 'false'}" onclick="window.workflowCanvas.toggleSidebarGroup('steps')">
-            <span class="wfc-group-chevron">${stepOpen ? '▾' : '▸'}</span>
-            <span class="wfc-group-label">加一个环节</span>
-            <span class="wfc-group-count mono">${stepCount}</span>
-          </button>
-          ${
-            stepOpen
-              ? `<div class="wfc-palette">
-                  ${matchedSteps
-                    .map(
-                      (k) => `<button type="button" class="wfc-palette-btn wfc-draggable-card" data-drag-kind="step" data-step-kind="${k}" style="flex-direction:column;align-items:flex-start;gap:2px;" onmousedown="window.workflowCanvas.onStepMouseDown(event, '${k}')" onclick="window.workflowCanvas.onSidebarCardClick(event, 'step', '${k}')" title="整卡可拖到画布空白处放置，或单击自动加入">
-                        <strong>+ ${esc(KIND_META[k].label)}</strong>
-                        <span class="subtle" style="font-size:11px;font-weight:400;">${esc(KIND_META[k].sub)}</span>
-                      </button>`
-                    )
-                    .join('')}
-                </div>`
-              : ''
-          }
-        </div>
       `;
     }
 
     function setSidebarSearch(val) {
       if (!ctx) return;
-      const leftEl = document.querySelector('.wfc-left');
+      const leftScroll = document.getElementById('wfcLeftScroll');
       const prevTrim = String(ctx.sidebarQuery || '').trim();
       const nextRaw = String(val ?? '');
       const nextTrim = nextRaw.trim();
       if (!prevTrim && nextTrim) {
-        ctx.sidebarPreFilterScrollTop = leftEl ? leftEl.scrollTop : 0;
+        ctx.sidebarPreFilterScrollTop = leftScroll ? leftScroll.scrollTop : 0;
       }
       ctx.sidebarQuery = nextRaw;
       const groupsEl = document.getElementById('wfcLeftGroups');
@@ -1299,14 +1654,14 @@
       if (clearBtn) {
         clearBtn.classList.toggle('hidden', !nextTrim);
       }
-      if (leftEl) {
+      if (leftScroll) {
         if (prevTrim && !nextTrim) {
           if (typeof ctx.sidebarPreFilterScrollTop === 'number') {
-            leftEl.scrollTop = ctx.sidebarPreFilterScrollTop;
+            leftScroll.scrollTop = ctx.sidebarPreFilterScrollTop;
           }
           ctx.sidebarPreFilterScrollTop = null;
         } else if (nextTrim) {
-          leftEl.scrollTop = 0;
+          leftScroll.scrollTop = 0;
         }
       }
     }
@@ -1320,16 +1675,16 @@
 
     function toggleSidebarGroup(groupKey) {
       if (!ctx || !groupKey) return;
-      const leftEl = document.querySelector('.wfc-left');
-      const prevTop = leftEl ? leftEl.scrollTop : 0;
-      ctx.sidebarGroups = ctx.sidebarGroups || { members: true, roles: true, steps: true };
+      const leftScroll = document.getElementById('wfcLeftScroll');
+      const prevTop = leftScroll ? leftScroll.scrollTop : 0;
+      ctx.sidebarGroups = ctx.sidebarGroups || { members: true, roles: true };
       ctx.sidebarGroups[groupKey] = !ctx.sidebarGroups[groupKey];
       const groupsEl = document.getElementById('wfcLeftGroups');
       if (groupsEl) {
         groupsEl.innerHTML = renderSidebarGroupsHtml();
       }
-      if (leftEl) {
-        leftEl.scrollTop = prevTop;
+      if (leftScroll) {
+        leftScroll.scrollTop = prevTop;
       }
     }
 
@@ -1373,6 +1728,8 @@
           graph: g || makeDefaultGraphFromAgents(preset, agents).graph,
           selectedNodeId: null,
           selectedEdgeId: null,
+          marqueeNodeIds: [],
+          marqueeEdgeIds: [],
           inspectorOpen: false,
           lastDroppedNodeId: null,
           validation: { valid: false, pending: true, errors: [], count: 0 },
@@ -1400,6 +1757,8 @@
           graph: seed.graph,
           selectedNodeId: null,
           selectedEdgeId: null,
+          marqueeNodeIds: [],
+          marqueeEdgeIds: [],
           inspectorOpen: false,
           lastDroppedNodeId: null,
           validation: { valid: false, pending: true, errors: [], count: 0 },
@@ -1489,7 +1848,79 @@
       if (document.getElementById('aiPortraitModal') || document.getElementById('aiNoticesModal')) {
         return;
       }
+      if (document.querySelector('.modal-backdrop:not(.hidden)')) {
+        return;
+      }
       if (memberDrag) return;
+
+      const editable = isTextEditableTarget(ev.target) || isTextEditableTarget(document.activeElement);
+      const overlay = document.getElementById('wfcOverlayRoot');
+      const active = document.activeElement;
+      const inCanvasScope = !active || active === document.body || !overlay || overlay.contains(active);
+
+      if (ev.key === 'Escape') {
+        resetSpacePanState();
+        if (ctxMenuState || document.getElementById('wfcContextMenu')) {
+          ev.preventDefault();
+          closeContextMenu();
+          return;
+        }
+        if (marqueeState) {
+          ev.preventDefault();
+          cancelActiveMarquee();
+          return;
+        }
+        if (hasMarqueeSelection()) {
+          ev.preventDefault();
+          clearMarqueeSelection();
+          return;
+        }
+        if (ctx.connecting) {
+          ev.preventDefault();
+          ctx.connecting = null;
+          const svg = document.querySelector('#wfcStage svg.wfc-svg');
+          if (svg) svg.outerHTML = buildEdgesSvg();
+          return;
+        }
+        return;
+      }
+
+      if ((ev.code === 'Space' || ev.key === ' ' || ev.key === 'Spacebar') && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
+        if (!editable && inCanvasScope) {
+          ev.preventDefault();
+          if (!spacePressed) {
+            spacePressed = true;
+            document.getElementById('wfcStageWrap')?.classList.add('is-space-marquee');
+          }
+        }
+        return;
+      }
+
+      if (ev.key === 'Delete' && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
+        if (editable || !inCanvasScope) return;
+        if (hasMarqueeSelection()) {
+          ev.preventDefault();
+          deleteMarqueeSelection();
+          return;
+        }
+        if (ctx.selectedNodeId) {
+          ev.preventDefault();
+          const n = getNode(ctx.selectedNodeId);
+          if (n && (n.kind === 'start' || n.kind === 'end')) {
+            toast('开始/结束节点受保护，不可删除', 'warning');
+          } else {
+            deleteNode(ctx.selectedNodeId);
+          }
+          return;
+        }
+        if (ctx.selectedEdgeId) {
+          ev.preventDefault();
+          deleteEdge(ctx.selectedEdgeId);
+          return;
+        }
+        return;
+      }
+
       const mod = (ev.ctrlKey || ev.metaKey) && !ev.altKey;
       if (!mod) return;
       const key = String(ev.key || '').toLowerCase();
@@ -1498,11 +1929,23 @@
         void save(false);
         return;
       }
+      if (key === 'd') {
+        if (editable || !inCanvasScope) return;
+        ev.preventDefault();
+        closeContextMenu();
+        // Ctrl+D strictly acts on single-selected canvas node (NEVER hover, NEVER context menu, NEVER marquee)
+        if (!ctx.selectedNodeId) return;
+        const n = getNode(ctx.selectedNodeId);
+        if (!n) return;
+        if (n.kind === 'start' || n.kind === 'end') {
+          toast('开始/结束节点受保护，不可删除', 'warning');
+          return;
+        }
+        deleteNode(n.id);
+        return;
+      }
       if (key === 'z' || key === 'y') {
-        if (isTextEditableTarget(ev.target)) return;
-        const overlay = document.getElementById('wfcOverlayRoot');
-        const active = document.activeElement;
-        if (active && active !== document.body && overlay && !overlay.contains(active)) return;
+        if (editable || !inCanvasScope) return;
         ev.preventDefault();
         if (key === 'y' || ev.shiftKey) {
           redo();
@@ -1512,11 +1955,59 @@
       }
     }
 
+    function onGlobalKeyUp(ev) {
+      if (ev.code === 'Space' || ev.key === ' ' || ev.key === 'Spacebar') {
+        const editable = isTextEditableTarget(ev.target) || isTextEditableTarget(document.activeElement);
+        if (spacePressed && !editable) {
+          ev.preventDefault();
+        }
+        // Releasing Space cleans key flag only — NEVER interrupts or switches an active locked marquee gesture!
+        resetSpacePanState();
+      }
+    }
+
+    function onWindowBlur() {
+      resetSpacePanState();
+    }
+
+    function onVisibilityChange() {
+      if (document.hidden) resetSpacePanState();
+    }
+
+    function onGlobalMouseDown(ev) {
+      if (!ctx) return;
+      if (ctxMenuState || document.getElementById('wfcContextMenu')) {
+        if (!ev.target?.closest?.('#wfcContextMenu')) {
+          closeContextMenu();
+        }
+      }
+    }
+
+    function onGlobalMouseMove(ev) {
+      if (!ctx) return;
+      if (panState || dragState || marqueeState || ctx.connecting) {
+        onStageMouseMove(ev);
+      }
+    }
+
+    function onGlobalMouseUp(ev) {
+      if (!ctx) return;
+      if (panState || dragState || marqueeState || ctx.connecting) {
+        onStageMouseUp(ev);
+      }
+    }
+
     function bindGlobalCanvasListeners() {
       if (globalListenersBound) return;
       globalListenersBound = true;
       window.addEventListener('beforeunload', onBeforeUnload);
       window.addEventListener('keydown', onGlobalKeyDown);
+      window.addEventListener('keyup', onGlobalKeyUp);
+      window.addEventListener('blur', onWindowBlur);
+      document.addEventListener('visibilitychange', onVisibilityChange);
+      window.addEventListener('mousedown', onGlobalMouseDown, true);
+      window.addEventListener('mousemove', onGlobalMouseMove);
+      window.addEventListener('mouseup', onGlobalMouseUp);
     }
 
     function unbindGlobalCanvasListeners() {
@@ -1524,17 +2015,27 @@
       globalListenersBound = false;
       window.removeEventListener('beforeunload', onBeforeUnload);
       window.removeEventListener('keydown', onGlobalKeyDown);
+      window.removeEventListener('keyup', onGlobalKeyUp);
+      window.removeEventListener('blur', onWindowBlur);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      window.removeEventListener('mousedown', onGlobalMouseDown, true);
+      window.removeEventListener('mousemove', onGlobalMouseMove);
+      window.removeEventListener('mouseup', onGlobalMouseUp);
     }
 
     function cleanupMemberDragDom() {
       window.__aiAvatarSuppressHover = false;
       document.getElementById('wfcDragGhost')?.remove();
       document.getElementById('wfcDropPreview')?.remove();
+      document.getElementById('wfcEdgeInsertPreview')?.remove();
       clearHelperLines();
       document.querySelectorAll('.wfc-draggable-card.dragging, .wfc-member-btn.dragging').forEach((el) => el.classList.remove('dragging'));
       document.querySelectorAll('.wfc-node.drop-target, .wfc-node.drop-invalid').forEach((el) => {
         el.classList.remove('drop-target', 'drop-invalid');
         el.removeAttribute('data-drop-hint');
+      });
+      document.querySelectorAll('#wfcStage .wfc-edge.edge-insert-target, #wfcStage .wfc-edge.edge-insert-invalid').forEach((el) => {
+        el.classList.remove('edge-insert-target', 'edge-insert-invalid');
       });
     }
 
@@ -1544,6 +2045,8 @@
       textHistoryTimer = null;
       pendingTextHistoryKey = null;
       closeConfirmModal();
+      closeContextMenu();
+      document.getElementById('wfcMarqueeBox')?.remove();
       cleanupMemberDragDom();
       unbindGlobalCanvasListeners();
       if (memberDrag) {
@@ -1554,6 +2057,8 @@
       }
       dragState = null;
       panState = null;
+      marqueeState = null;
+      spacePressed = false;
       isSaving = false;
       ctx = null;
       const root = document.getElementById('wfcOverlayRoot');
@@ -1619,6 +2124,9 @@
       ctx.defaultMaxRounds = seed.defaultMaxRounds;
       ctx.selectedNodeId = null;
       ctx.selectedEdgeId = null;
+      ctx.marqueeNodeIds = [];
+      ctx.marqueeEdgeIds = [];
+      closeContextMenu();
       ctx.inspectorOpen = false;
       ctx.validation = { valid: false, pending: true, errors: [], count: 0 };
       pushHistory({ skipFlush: true });
@@ -1711,6 +2219,8 @@
 
       ctx.selectedNodeId = id;
       ctx.selectedEdgeId = null;
+      ctx.marqueeNodeIds = [];
+      ctx.marqueeEdgeIds = [];
       ctx.inspectorOpen = extra.openInspector !== undefined ? Boolean(extra.openInspector) : true;
       ctx.lastDroppedNodeId = extra.animateDrop ? id : null;
       pushHistory();
@@ -1854,32 +2364,83 @@
     function deleteNode(id) {
       if (!ctx) return;
       const n = getNode(id);
-      if (!n || n.kind === 'start' || n.kind === 'end') return;
+      if (!n) return;
+      if (n.kind === 'start' || n.kind === 'end') {
+        toast('开始/结束节点受保护，不可删除', 'warning');
+        return;
+      }
+      closeContextMenu();
+      const label = n.name || KIND_META[n.kind]?.label || id;
       ctx.graph.nodes = ctx.graph.nodes.filter((x) => x.id !== id);
       ctx.graph.edges = ctx.graph.edges.filter((e) => e.source !== id && e.target !== id);
-      ctx.selectedNodeId = null;
+      if (ctx.selectedNodeId === id) ctx.selectedNodeId = null;
+      if (ctx.selectedEdgeId && !getEdge(ctx.selectedEdgeId)) ctx.selectedEdgeId = null;
+      ctx.marqueeNodeIds = (ctx.marqueeNodeIds || []).filter((x) => x !== id);
+      ctx.marqueeEdgeIds = (ctx.marqueeEdgeIds || []).filter((eid) => Boolean(getEdge(eid)));
       pushHistory();
       renderOverlay();
       scheduleValidate();
+      toast(`已删除节点「${label}」（可 Ctrl+Z 撤销）`, 'info');
     }
 
     function deleteEdge(id) {
       if (!ctx) return;
+      if (!getEdge(id)) return;
+      closeContextMenu();
       ctx.graph.edges = ctx.graph.edges.filter((e) => e.id !== id);
-      ctx.selectedEdgeId = null;
+      if (ctx.selectedEdgeId === id) ctx.selectedEdgeId = null;
+      ctx.marqueeEdgeIds = (ctx.marqueeEdgeIds || []).filter((eid) => eid !== id);
       pushHistory();
       renderOverlay();
       scheduleValidate();
+      toast('已删除连线，可重新连线或按 Ctrl+Z 撤销', 'info');
+    }
+
+    function deleteMarqueeSelection() {
+      if (!ctx) return false;
+      closeContextMenu();
+      const nodeIds = (ctx.marqueeNodeIds || []).filter((id) => {
+        const n = getNode(id);
+        return Boolean(n && n.kind !== 'start' && n.kind !== 'end');
+      });
+      const edgeIds = (ctx.marqueeEdgeIds || []).filter((id) => Boolean(getEdge(id)));
+      if (nodeIds.length === 0 && edgeIds.length === 0) return false;
+
+      const nodeSet = new Set(nodeIds);
+      const edgeSet = new Set(edgeIds);
+      ctx.graph.nodes = ctx.graph.nodes.filter((n) => !nodeSet.has(n.id));
+      ctx.graph.edges = ctx.graph.edges.filter(
+        (e) => !edgeSet.has(e.id) && !nodeSet.has(e.source) && !nodeSet.has(e.target)
+      );
+      if (ctx.selectedNodeId && !getNode(ctx.selectedNodeId)) ctx.selectedNodeId = null;
+      if (ctx.selectedEdgeId && !getEdge(ctx.selectedEdgeId)) ctx.selectedEdgeId = null;
+      ctx.marqueeNodeIds = [];
+      ctx.marqueeEdgeIds = [];
+      pushHistory();
+      renderOverlay();
+      scheduleValidate();
+
+      if (nodeIds.length > 0 && edgeIds.length > 0) {
+        toast(`已批量删除 ${nodeIds.length} 个节点与选中连线（可按 Ctrl+Z 一次撤销）`, 'info');
+      } else if (nodeIds.length > 0) {
+        toast(`已批量删除 ${nodeIds.length} 个节点及关联连线（可按 Ctrl+Z 一次撤销）`, 'info');
+      } else {
+        toast(`已删除 ${edgeIds.length} 条连线（端点保留，可重新连线或按 Ctrl+Z 撤销）`, 'info');
+      }
+      return true;
     }
 
     function selectNode(id, ev) {
       if (!ctx) return;
-      if (dragState?.moved || Date.now() - lastNodeDraggedAt < 220) return;
+      if (dragState?.moved || Date.now() - lastNodeDraggedAt < 220 || Date.now() - lastMarqueeEndedAt < 180) return;
+      closeContextMenu();
       const av = ev?.target?.closest?.('.ai-avatar-wrap');
       if (av && window.aiAvatars?.openPortraitFromEl) {
         window.aiAvatars.openPortraitFromEl(av);
         return;
       }
+      ctx.marqueeNodeIds = [];
+      ctx.marqueeEdgeIds = [];
       ctx.selectedNodeId = id;
       ctx.selectedEdgeId = null;
       ctx.inspectorOpen = true;
@@ -1888,6 +2449,10 @@
 
     function selectEdge(id) {
       if (!ctx) return;
+      if (Date.now() - lastMarqueeEndedAt < 180) return;
+      closeContextMenu();
+      ctx.marqueeNodeIds = [];
+      ctx.marqueeEdgeIds = [];
       ctx.selectedEdgeId = id;
       ctx.selectedNodeId = null;
       ctx.inspectorOpen = true;
@@ -1943,6 +2508,24 @@
       e[key] = val;
       scheduleTextHistoryCommit(`edge:${id}:${key}`);
       scheduleValidate();
+    }
+
+    function toggleAuditReject(nodeId, enabled) {
+      if (!ctx || !nodeId) return;
+      if (!enabled) {
+        setRejectTarget(nodeId, '');
+        return;
+      }
+      const up = findUpstreamCandidates(nodeId);
+      if (!up.defaultTarget) {
+        const msg = up.nonWork.length
+          ? '当前复验节点上游仅有非开发环节，快捷开关只能退回到上游「开发」节点'
+          : '当前复验节点上游暂无开发环节，请先在前方连接「开发」节点';
+        toast(msg, 'warning');
+        renderOverlay();
+        return;
+      }
+      setRejectTarget(nodeId, up.defaultTarget.id);
     }
 
     function setRejectTarget(nodeId, targetId) {
@@ -2157,6 +2740,216 @@
       document.getElementById('wfcDropPreview')?.remove();
     }
 
+    function hideEdgeInsertPreview() {
+      document.getElementById('wfcEdgeInsertPreview')?.remove();
+    }
+
+    function showEdgeInsertPreview(visual, geom, isInvalid) {
+      const stage = document.getElementById('wfcStage');
+      if (!stage || !geom) return;
+      let prev = document.getElementById('wfcEdgeInsertPreview');
+      if (!prev) {
+        prev = document.createElement('div');
+        prev.id = 'wfcEdgeInsertPreview';
+        stage.appendChild(prev);
+      }
+      prev.className = isInvalid ? 'wfc-edge-insert-preview invalid' : 'wfc-edge-insert-preview';
+      const sName = geom.s?.name || KIND_META[geom.s?.kind]?.label || geom.s?.id || '上一步';
+      const tName = geom.t?.name || KIND_META[geom.t?.kind]?.label || geom.t?.id || '下一步';
+      if (isInvalid) {
+        prev.innerHTML = `<div class="wfc-edge-insert-pill invalid">退回虚线不可拆分插入</div>`;
+      } else {
+        prev.innerHTML = `
+          <div class="wfc-edge-insert-pill">插入「${esc(visual.title)}」：${esc(sName)} → ${esc(tName)} 之间</div>
+          <div class="wfc-edge-insert-ghost">${visual.previewIconHtml}<div class="wfc-node-meta"><strong>${esc(visual.title)}</strong><span class="subtle">${esc(sName)} → ${esc(tName)}</span></div></div>
+        `;
+      }
+      prev.style.left = `${Math.round(geom.mid.x)}px`;
+      prev.style.top = `${Math.round(geom.mid.y)}px`;
+    }
+
+    function findNearestEdgeUnderPoint(clientX, clientY) {
+      const stage = document.getElementById('wfcStage');
+      if (!stage || !ctx?.graph?.edges?.length) return null;
+      const zoom = ctx.graph.viewport?.zoom || 1;
+      const stageRect = stage.getBoundingClientRect();
+      const sx = (clientX - stageRect.left) / zoom;
+      const sy = (clientY - stageRect.top) / zoom;
+      const THRESHOLD_PX = 30;
+      let best = null;
+      for (const e of ctx.graph.edges) {
+        const geom = getEdgeGeometry(e);
+        if (!geom) continue;
+        let minStageDist = Infinity;
+        for (let i = 1; i <= 27; i++) {
+          const pt = evalCubicBezier(geom.p0, geom.c1, geom.c2, geom.p3, i / 28);
+          const d = Math.hypot(pt.x - sx, pt.y - sy);
+          if (d < minStageDist) minStageDist = d;
+        }
+        // Also check proximity to edge label pill
+        if (Math.abs(sx - geom.lx) <= 44 && Math.abs(sy - (geom.ly - 4)) <= 16) {
+          minStageDist = Math.min(minStageDist, 4 / Math.max(0.5, zoom));
+        }
+        const distPx = minStageDist * zoom;
+        if (distPx <= THRESHOLD_PX && (!best || distPx < best.distPx)) {
+          best = { edge: e, geom, distPx, isRej: geom.isRej };
+        }
+      }
+      return best;
+    }
+
+    function insertNodeOnEdge(edgeId, descriptor) {
+      if (!ctx || !edgeId || !descriptor) return false;
+      const edgeIdx = ctx.graph.edges.findIndex((e) => e.id === edgeId);
+      if (edgeIdx < 0) return false;
+      const targetEdge = ctx.graph.edges[edgeIdx];
+      if (targetEdge.sourcePort === 'reject') {
+        toast('退回虚线不可拆分插入', 'warning');
+        return false;
+      }
+      const s = getNode(targetEdge.source);
+      const t = getNode(targetEdge.target);
+      if (!s || !t) return false;
+
+      flushPendingHistory();
+      const agents = getAgents();
+      let kind = 'work';
+      let name = '开发';
+      let agentId = '';
+      let bindingMode = 'role';
+      let roleSlot = 'developer';
+
+      if (descriptor.kind === 'step') {
+        kind = descriptor.stepKind;
+        name = KIND_META[kind]?.label || kind;
+        roleSlot = kind === 'audit' ? 'auditor' : 'developer';
+        bindingMode = 'role';
+        agentId = '';
+      } else if (descriptor.kind === 'member') {
+        const ag = getAgentById(descriptor.agentId);
+        if (!ag) return false;
+        const isAud = /审计|review|qa/i.test(ag.role || '');
+        kind = isAud ? 'audit' : 'work';
+        name = isAud ? '复验' : '开发';
+        bindingMode = 'fixed';
+        agentId = ag.id;
+        roleSlot = isAud ? 'auditor' : 'developer';
+      } else if (descriptor.kind === 'role') {
+        roleSlot = descriptor.roleSlot;
+        kind = defaultKindForRole(roleSlot);
+        name = defaultTaskNameForRole(roleSlot);
+        bindingMode = 'role';
+        agentId = '';
+      } else {
+        return false;
+      }
+
+      const id = uniqueNodeId(kind === 'human_gate' ? 'gate' : kind);
+      const sDims = nodeDims(s);
+      const tDims = nodeDims(t);
+      const sRight = (Number(s.position?.x) || 0) + sDims.w;
+      const tLeft = Number(t.position?.x) || 0;
+      const GAP = 48;
+      const minSpan = NODE_W + GAP * 2;
+      const curSpan = tLeft - sRight;
+      const midY = ((Number(s.position?.y) || 0) + sDims.h / 2 + (Number(t.position?.y) || 0) + tDims.h / 2) / 2;
+      const ny = snapGrid(midY - NODE_H / 2);
+      let nx;
+
+      if (curSpan >= minSpan) {
+        nx = snapGrid(sRight + (curSpan - NODE_W) / 2);
+      } else {
+        const shiftX = Math.ceil((minSpan - Math.max(0, curSpan)) / GRID_SIZE) * GRID_SIZE;
+        // Shift ONLY downstream nodes from target (and any node directly in the way on the same band) — NEVER re-layout or re-wire unrelated parts!
+        const toShift = new Set([t.id]);
+        const q = [t.id];
+        while (q.length > 0) {
+          const curId = q.shift();
+          for (const ed of ctx.graph.edges) {
+            if (ed.sourcePort === 'reject') continue;
+            if (ed.source === curId && ed.target !== s.id && !toShift.has(ed.target)) {
+              toShift.add(ed.target);
+              q.push(ed.target);
+            }
+          }
+        }
+        for (const nd of ctx.graph.nodes) {
+          if (nd.id === s.id || toShift.has(nd.id)) continue;
+          const ndX = Number(nd.position?.x) || 0;
+          const ndCy = (Number(nd.position?.y) || 0) + nodeDims(nd).h / 2;
+          if (ndX >= tLeft - 10 && Math.abs(ndCy - midY) < NODE_H + 40) {
+            toShift.add(nd.id);
+          }
+        }
+        for (const nd of ctx.graph.nodes) {
+          if (toShift.has(nd.id)) {
+            nd.position = { x: (Number(nd.position?.x) || 0) + shiftX, y: Number(nd.position?.y) || 0 };
+          }
+        }
+        nx = snapGrid(sRight + GAP);
+      }
+
+      const newNode = {
+        id,
+        kind,
+        name,
+        position: { x: nx, y: ny },
+        ...(kind !== 'human_gate'
+          ? {
+              agentId: bindingMode === 'role' ? '' : (agentId || agents[0]?.id || ''),
+              bindingMode,
+              roleSlot,
+              promptTemplate:
+                kind === 'audit'
+                  ? '请审查改动，首行输出 [VERDICT: APPROVE] 或 [VERDICT: REJECT]：\n{{prev_output}}'
+                  : kind === 'notify'
+                    ? '请把前面所有步骤的结果整理成清晰的最终汇报：\n{{prev_output}}'
+                    : '请根据需求完成工作：\n{{input}}\n{{#if last_audit}}\n需要修正的问题：\n{{last_audit}}\n{{/if}}',
+            }
+          : { promptTemplate: '' }),
+        ...(kind === 'audit' || kind === 'human_gate' ? { maxRounds: ctx.defaultMaxRounds || 3 } : {}),
+      };
+
+      const newOutPort = kind === 'audit' || kind === 'human_gate' ? 'approve' : 'out';
+      const firstEdgeId = uniqueEdgeId();
+      const firstEdge = {
+        id: firstEdgeId,
+        source: targetEdge.source,
+        sourcePort: targetEdge.sourcePort,
+        target: newNode.id,
+        targetPort: 'in',
+        label: targetEdge.label || (s.kind === 'start' ? '' : '交接'),
+      };
+      // Generate second unique id distinct from firstEdgeId
+      let nextIdx = ctx.graph.edges.length + 2;
+      while (ctx.graph.edges.some((x) => x.id === `e_${nextIdx}`) || `e_${nextIdx}` === firstEdgeId) nextIdx += 1;
+      const secondEdge = {
+        id: `e_${nextIdx}`,
+        source: newNode.id,
+        sourcePort: newOutPort,
+        target: targetEdge.target,
+        targetPort: targetEdge.targetPort || 'in',
+        label: newOutPort === 'approve' ? '通过' : '交接',
+      };
+
+      ctx.graph.nodes.push(newNode);
+      // Split ONLY the target edge into [firstEdge, secondEdge] — keep every other edge untouched!
+      ctx.graph.edges.splice(edgeIdx, 1, firstEdge, secondEdge);
+      ctx.selectedNodeId = newNode.id;
+      ctx.selectedEdgeId = null;
+      ctx.marqueeNodeIds = [];
+      ctx.marqueeEdgeIds = [];
+      ctx.lastDroppedNodeId = newNode.id;
+      if (kind === 'audit') {
+        ctx.inspectorOpen = true;
+      }
+      pushHistory({ skipFlush: true });
+      renderOverlay();
+      scheduleValidate();
+      toast(`已将「${newNode.name}」插入到「${s.name || s.id}」→「${t.name || t.id}」之间`, 'success');
+      return true;
+    }
+
     function buildDragVisual(descriptor) {
       if (descriptor.kind === 'member') {
         const ag = getAgentById(descriptor.agentId);
@@ -2218,6 +3011,8 @@
         cancelled: false,
         hoverNodeId: null,
         hoverReplaceable: false,
+        hoverEdgeId: null,
+        hoverEdgeInsertable: false,
         dropPos: null,
       };
 
@@ -2240,8 +3035,13 @@
           el.classList.remove('drop-target', 'drop-invalid');
           el.removeAttribute('data-drop-hint');
         });
+        document.querySelectorAll('#wfcStage .wfc-edge.edge-insert-target, #wfcStage .wfc-edge.edge-insert-invalid').forEach((el) => {
+          el.classList.remove('edge-insert-target', 'edge-insert-invalid');
+        });
         state.hoverNodeId = null;
         state.hoverReplaceable = false;
+        state.hoverEdgeId = null;
+        state.hoverEdgeInsertable = false;
         state.dropPos = null;
 
         const wrap = document.getElementById('wfcStageWrap');
@@ -2256,6 +3056,7 @@
 
         if (!inCanvas || !stage) {
           hideDropPreview();
+          hideEdgeInsertPreview();
           clearHelperLines();
           return;
         }
@@ -2263,6 +3064,7 @@
         const hit = findNodeUnderPoint(moveEv.clientX, moveEv.clientY);
         if (hit && hit.node) {
           hideDropPreview();
+          hideEdgeInsertPreview();
           clearHelperLines();
           state.hoverNodeId = hit.id;
           if (visual.canReplace && !['start', 'end', 'human_gate'].includes(hit.node.kind)) {
@@ -2271,11 +3073,31 @@
             hit.el.setAttribute('data-drop-hint', visual.replaceHint);
           } else {
             hit.el.classList.add('drop-invalid');
-            hit.el.setAttribute('data-drop-hint', visual.canReplace ? '不可绑定 AI' : '请拖到画布空白处');
+            hit.el.setAttribute('data-drop-hint', visual.canReplace ? '不可绑定 AI' : '请拖到连线或空白处');
           }
           return;
         }
 
+        // Check nearest edge under pointer (zoom & pan exact!)
+        const edgeHit = findNearestEdgeUnderPoint(moveEv.clientX, moveEv.clientY);
+        if (edgeHit && edgeHit.edge) {
+          hideDropPreview();
+          clearHelperLines();
+          state.hoverEdgeId = edgeHit.edge.id;
+          const edgeEl = document.querySelector(`#wfcStage .wfc-edge[data-edge-id="${CSS.escape(edgeHit.edge.id)}"]`);
+          if (edgeHit.isRej) {
+            state.hoverEdgeInsertable = false;
+            edgeEl?.classList?.add('edge-insert-invalid');
+            showEdgeInsertPreview(visual, edgeHit.geom, true);
+          } else {
+            state.hoverEdgeInsertable = true;
+            edgeEl?.classList?.add('edge-insert-target');
+            showEdgeInsertPreview(visual, edgeHit.geom, false);
+          }
+          return;
+        }
+
+        hideEdgeInsertPreview();
         const zoom = ctx.graph.viewport?.zoom || 1;
         const stageRect = stage.getBoundingClientRect();
         const sx = (moveEv.clientX - stageRect.left) / zoom;
@@ -2315,6 +3137,14 @@
           if (state.hoverReplaceable) {
             if (descriptor.kind === 'member') replaceNodeAgent(state.hoverNodeId, descriptor.agentId);
             else if (descriptor.kind === 'role') replaceNodeRole(state.hoverNodeId, descriptor.roleSlot);
+          }
+          return;
+        }
+        if (state.hoverEdgeId) {
+          if (state.hoverEdgeInsertable) {
+            insertNodeOnEdge(state.hoverEdgeId, descriptor);
+          } else {
+            toast('退回虚线不可拆分插入', 'warning');
           }
           return;
         }
@@ -2370,26 +3200,107 @@
     }
 
     // ----------------------------------------------------------------------
-    // Canvas Pan, Wheel Zoom, Node Drag (with Grid Snap + Helper Lines), Port Connect
+    // Locked Canvas Gestures (determined strictly on mousedown, never switches mid-drag):
+    //   1. Blank + Space+Left / Middle button -> Pan
+    //   2. Blank + Left drag (> 5px threshold) -> Marquee box-select (nodes & exact curved edges)
+    //   3. Node body + Left drag -> Move node (never draws marquee even over blank)
+    //   4. Port + Left drag -> Connect edge
     // ----------------------------------------------------------------------
+    function cancelActiveMarquee() {
+      document.getElementById('wfcMarqueeBox')?.remove();
+      document.getElementById('wfcStageWrap')?.classList.remove('is-marqueeing');
+      marqueeState = null;
+      if (ctx) {
+        ctx.marqueeNodeIds = [];
+        ctx.marqueeEdgeIds = [];
+        updateMarqueeVisuals();
+      }
+    }
+
     function onStageWrapMouseDown(ev) {
-      if (ev.button !== 0 || !ctx) return;
+      if (!ctx) return;
+      if (ev.button !== 0 && ev.button !== 1) return;
+      closeContextMenu();
       flushPendingHistory();
+
+      // UI controls never trigger marquee or pan
       if (
-        ev.target.closest?.('.wfc-node') ||
-        ev.target.closest?.('.wfc-port') ||
-        ev.target.closest?.('.wfc-edge') ||
-        ev.target.closest?.('.wfc-float-bar')
+        ev.target.closest?.('.wfc-float-bar') ||
+        ev.target.closest?.('.wfc-marquee-bar') ||
+        ev.target.closest?.('.wfc-context-menu') ||
+        ev.target.closest?.('.wfc-empty-hint') ||
+        ev.target.closest?.('.wfc-validation-err') ||
+        ev.target.closest?.('.wfc-gesture-hint') ||
+        ev.target.closest?.('button, input, textarea, select, a, label')
       ) {
         return;
       }
+
       const wrap = document.getElementById('wfcStageWrap');
-      if (!wrap) return;
+      const stage = document.getElementById('wfcStage');
+      if (!wrap || !stage) return;
+
+      // Middle mouse button anywhere inside stage wrap pans canvas
+      if (ev.button === 1) {
+        ev.preventDefault();
+        panState = {
+          sx: ev.clientX,
+          sy: ev.clientY,
+          sl: wrap.scrollLeft,
+          st: wrap.scrollTop,
+          button: 1,
+        };
+        wrap.classList.add('is-panning');
+        return;
+      }
+
+      // Left button on node or port is handled by its own handler (never starts blank gesture)
+      if (ev.target.closest?.('.wfc-node') || ev.target.closest?.('.wfc-port')) {
+        return;
+      }
+      // Without Space, clicking an edge selects the edge rather than panning; with Space, allow starting marquee cleanly even near an edge hit area
+      if (!spacePressed && ev.target.closest?.('.wfc-edge')) {
+        return;
+      }
+
+      // Clicking native scrollbar track/thumb on #wfcStageWrap must NOT start marquee or pan
+      const wrapRect = wrap.getBoundingClientRect();
+      if (ev.clientX >= wrapRect.left + wrap.clientWidth || ev.clientY >= wrapRect.top + wrap.clientHeight) {
+        return;
+      }
+
+      if (document.activeElement && isTextEditableTarget(document.activeElement)) {
+        document.activeElement.blur();
+      }
+
+      // Space + Left drag on blank canvas -> locked Marquee gesture (never switches to pan even if Space is released mid-drag!)
+      if (spacePressed) {
+        ev.preventDefault();
+        const zoom = ctx.graph.viewport?.zoom || 1;
+        const stageRect = stage.getBoundingClientRect();
+        const sx = (ev.clientX - stageRect.left) / zoom;
+        const sy = (ev.clientY - stageRect.top) / zoom;
+        marqueeState = {
+          startClientX: ev.clientX,
+          startClientY: ev.clientY,
+          startStageX: sx,
+          startStageY: sy,
+          curStageX: sx,
+          curStageY: sy,
+          active: false,
+          hitProtected: false,
+        };
+        return;
+      }
+
+      // Ordinary Left drag on blank canvas -> locked Pan gesture (restored per #35; pure click <4px clears selection)
       panState = {
         sx: ev.clientX,
         sy: ev.clientY,
         sl: wrap.scrollLeft,
         st: wrap.scrollTop,
+        button: 0,
+        moved: false,
       };
       wrap.classList.add('is-panning');
     }
@@ -2424,8 +3335,14 @@
       if (ev.button !== 0) return;
       if (ev.target.classList?.contains('wfc-port')) return;
       ev.stopPropagation();
+      closeContextMenu();
+      flushPendingHistory();
+      if (document.activeElement && isTextEditableTarget(document.activeElement)) {
+        document.activeElement.blur();
+      }
       const n = getNode(id);
       if (!n) return;
+      // Lock gesture strictly to node move until mouseup (never switches to marquee even over blank)
       dragState = {
         id,
         sx: ev.clientX,
@@ -2437,8 +3354,10 @@
     }
 
     function onPortMouseDown(ev, source, sourcePort) {
+      if (ev.button !== 0) return;
       ev.preventDefault();
       ev.stopPropagation();
+      closeContextMenu();
       if (!ctx) return;
       const stage = document.getElementById('wfcStage');
       const rect = stage?.getBoundingClientRect();
@@ -2481,14 +3400,66 @@
     function onStageMouseMove(ev) {
       if (!ctx) return;
       if (panState) {
+        const dx = ev.clientX - panState.sx;
+        const dy = ev.clientY - panState.sy;
+        if (!panState.moved && Math.hypot(dx, dy) >= 4) {
+          panState.moved = true;
+        }
         const wrap = document.getElementById('wfcStageWrap');
         if (wrap) {
-          wrap.scrollLeft = Math.max(0, panState.sl - (ev.clientX - panState.sx));
-          wrap.scrollTop = Math.max(0, panState.st - (ev.clientY - panState.sy));
+          wrap.scrollLeft = Math.max(0, panState.sl - dx);
+          wrap.scrollTop = Math.max(0, panState.st - dy);
         }
         return;
       }
       const zoom = ctx.graph.viewport?.zoom || 1;
+      if (marqueeState) {
+        const moveDist = Math.hypot(ev.clientX - marqueeState.startClientX, ev.clientY - marqueeState.startClientY);
+        if (!marqueeState.active && moveDist < 5) return;
+        const stage = document.getElementById('wfcStage');
+        if (!stage) return;
+        if (!marqueeState.active) {
+          marqueeState.active = true;
+          document.getElementById('wfcStageWrap')?.classList.add('is-marqueeing');
+          // Hide previous selection bar while dragging new box
+          document.getElementById('wfcMarqueeBar')?.classList.add('hidden');
+        }
+        const stageRect = stage.getBoundingClientRect();
+        marqueeState.curStageX = (ev.clientX - stageRect.left) / zoom;
+        marqueeState.curStageY = (ev.clientY - stageRect.top) / zoom;
+        const rect = {
+          left: Math.min(marqueeState.startStageX, marqueeState.curStageX),
+          right: Math.max(marqueeState.startStageX, marqueeState.curStageX),
+          top: Math.min(marqueeState.startStageY, marqueeState.curStageY),
+          bottom: Math.max(marqueeState.startStageY, marqueeState.curStageY),
+        };
+        let box = document.getElementById('wfcMarqueeBox');
+        if (!box) {
+          box = document.createElement('div');
+          box.id = 'wfcMarqueeBox';
+          box.className = 'wfc-marquee-box';
+          stage.appendChild(box);
+        }
+        box.style.left = `${rect.left}px`;
+        box.style.top = `${rect.top}px`;
+        box.style.width = `${Math.max(1, rect.right - rect.left)}px`;
+        box.style.height = `${Math.max(1, rect.bottom - rect.top)}px`;
+        box.style.borderWidth = `${Math.max(1, 1.5 / zoom).toFixed(2)}px`;
+
+        const hits = computeMarqueeHits(rect);
+        marqueeState.hitProtected = hits.hitProtected;
+        ctx.marqueeNodeIds = hits.nodeIds;
+        ctx.marqueeEdgeIds = hits.edgeIds;
+        const nSet = new Set(hits.nodeIds);
+        const eSet = new Set(hits.edgeIds);
+        document.querySelectorAll('#wfcStage .wfc-node').forEach((el) => {
+          el.classList.toggle('marquee-selected', nSet.has(el.dataset.nodeId));
+        });
+        document.querySelectorAll('#wfcStage .wfc-edge').forEach((el) => {
+          el.classList.toggle('marquee-selected', eSet.has(el.dataset.edgeId));
+        });
+        return;
+      }
       if (dragState) {
         const dx = (ev.clientX - dragState.sx) / zoom;
         const dy = (ev.clientY - dragState.sy) / zoom;
@@ -2533,8 +3504,61 @@
 
     function onStageMouseUp() {
       if (panState) {
+        const wasBlankClick = panState.button === 0 && !panState.moved;
         document.getElementById('wfcStageWrap')?.classList.remove('is-panning');
         panState = null;
+        if (wasBlankClick && ctx) {
+          const hadAny = Boolean(ctx.selectedNodeId || ctx.selectedEdgeId || hasMarqueeSelection());
+          ctx.marqueeNodeIds = [];
+          ctx.marqueeEdgeIds = [];
+          ctx.selectedNodeId = null;
+          ctx.selectedEdgeId = null;
+          if (hadAny) {
+            renderOverlay();
+          } else {
+            updateMarqueeVisuals();
+          }
+        }
+      }
+      if (marqueeState) {
+        const wasActive = marqueeState.active;
+        const hitProtected = marqueeState.hitProtected;
+        document.getElementById('wfcMarqueeBox')?.remove();
+        document.getElementById('wfcStageWrap')?.classList.remove('is-marqueeing');
+        marqueeState = null;
+        if (ctx) {
+          if (wasActive) {
+            lastMarqueeEndedAt = Date.now();
+            const total = (ctx.marqueeNodeIds?.length || 0) + (ctx.marqueeEdgeIds?.length || 0);
+            if (total > 0) {
+              // Marquee selection replaces single-item selection so they are never confused
+              if (ctx.selectedNodeId || ctx.selectedEdgeId) {
+                ctx.selectedNodeId = null;
+                ctx.selectedEdgeId = null;
+                renderOverlay();
+              } else {
+                updateMarqueeVisuals();
+              }
+            } else {
+              updateMarqueeVisuals();
+              if (hitProtected) {
+                toast('开始/结束节点受保护，不可删除', 'info');
+              }
+            }
+          } else {
+            // Pure blank single-click (< 5px): clear selections cleanly without modifying graph
+            const hadAny = Boolean(ctx.selectedNodeId || ctx.selectedEdgeId || hasMarqueeSelection());
+            ctx.marqueeNodeIds = [];
+            ctx.marqueeEdgeIds = [];
+            ctx.selectedNodeId = null;
+            ctx.selectedEdgeId = null;
+            if (hadAny) {
+              renderOverlay();
+            } else {
+              updateMarqueeVisuals();
+            }
+          }
+        }
       }
       if (dragState) {
         clearHelperLines();
@@ -2632,6 +3656,10 @@
         isSaving,
         historyLen: ctx.history.length,
         historyIdx: ctx.historyIdx,
+        selectedNodeId: ctx.selectedNodeId,
+        selectedEdgeId: ctx.selectedEdgeId,
+        marqueeNodeIds: [...(ctx.marqueeNodeIds || [])],
+        marqueeEdgeIds: [...(ctx.marqueeEdgeIds || [])],
       };
     }
 
@@ -2658,12 +3686,18 @@
       previewPrompt,
       deleteNode,
       deleteEdge,
+      deleteMarqueeSelection,
+      clearMarqueeSelection,
+      closeContextMenu,
       selectNode,
       selectEdge,
       setMeta,
       updateNode,
       updateEdge,
       setRejectTarget,
+      toggleAuditReject,
+      insertNodeOnEdge,
+      getEdgeGeometry,
       updateBudget,
       autoConnect,
       autoLayout,
@@ -2678,6 +3712,9 @@
       onStepMouseDown,
       onSidebarCardClick,
       onStageWrapMouseDown,
+      onStageContextMenu,
+      onNodeContextMenu,
+      onEdgeContextMenu,
       onStageWheel,
       onNodeMouseDown,
       onPortMouseDown,
