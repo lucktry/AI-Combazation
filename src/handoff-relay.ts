@@ -47,6 +47,97 @@ export function sanitizeRelayText(text: string, knownSecrets: string[] = []): st
   return out;
 }
 
+export function stripHandoffInternalFields(h: HandoffRecord): HandoffRecord {
+  const copy = { ...h };
+  delete copy.submittedContent;
+  return copy;
+}
+
+export function formatRelaySubmissionContent(
+  content: string,
+  verdict?: 'APPROVE' | 'REJECT'
+): string {
+  const verdictPrefix =
+    verdict === 'APPROVE'
+      ? '[VERDICT: APPROVE]\n'
+      : verdict === 'REJECT'
+        ? '[VERDICT: REJECT]\n'
+        : '';
+  return verdictPrefix && !content.includes('[VERDICT:') ? `${verdictPrefix}${content}` : content;
+}
+
+function parseExpectedRev(raw: unknown): number {
+  if (typeof raw !== 'number' || !Number.isSafeInteger(raw) || raw < 0) {
+    throw new ValidationError(
+      '必须提供合法的非负整数修订号 expectedRev / rev',
+      400,
+      'invalid_expected_rev'
+    );
+  }
+  return raw;
+}
+
+function normalizeVerdict(raw: unknown): 'APPROVE' | 'REJECT' | undefined {
+  if (raw === undefined || raw === null || raw === '') return undefined;
+  if (typeof raw !== 'string') {
+    throw new ValidationError('verdict 必须是字符串（APPROVE 或 REJECT）', 400, 'invalid_handoff_payload');
+  }
+  const v = raw.trim().toUpperCase();
+  if (v === 'APPROVE' || v === 'REJECT') return v;
+  throw new ValidationError(`不支持的裁决值「${raw}」，仅允许 APPROVE 或 REJECT`, 400, 'invalid_handoff_payload');
+}
+
+function normalizeDeliverablePaths(raw: unknown): string[] {
+  if (raw === undefined || raw === null) return [];
+  if (!Array.isArray(raw)) {
+    throw new ValidationError('deliverablePaths 必须是字符串数组', 400, 'invalid_handoff_payload');
+  }
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'string') {
+      throw new ValidationError('deliverablePaths 中的每一项都必须是字符串', 400, 'invalid_handoff_payload');
+    }
+    const norm = item.trim().replace(/\\/g, '/');
+    if (norm && !norm.startsWith('/') && !norm.includes('..') && !/^[A-Za-z]:/.test(norm)) {
+      out.push(norm);
+    }
+    if (out.length >= 50) break;
+  }
+  return out;
+}
+
+function normalizeDeliverableDigest(raw: unknown): string | undefined {
+  if (raw === undefined || raw === null || raw === '') return undefined;
+  if (typeof raw !== 'string') {
+    throw new ValidationError('deliverableDigest 必须是字符串', 400, 'invalid_handoff_payload');
+  }
+  const trimmed = raw.trim().slice(0, 128);
+  return trimmed || undefined;
+}
+
+function computeSubmissionHash(input: {
+  agentId: string;
+  status: string;
+  content: string;
+  verdict?: 'APPROVE' | 'REJECT';
+  deliverablePaths: string[];
+  deliverableDigest?: string;
+}): string {
+  return crypto
+    .createHash('sha256')
+    .update(
+      JSON.stringify({
+        agentId: input.agentId,
+        status: input.status,
+        content: input.content,
+        verdict: input.verdict ?? null,
+        deliverablePaths: input.deliverablePaths,
+        deliverableDigest: input.deliverableDigest ?? null,
+      })
+    )
+    .digest('hex');
+}
+
 function getSafeId(raw: string, fallback = 'item'): string {
   const cleaned = path.basename(String(raw || '').trim()).replace(/[^A-Za-z0-9._-]/g, '_');
   return cleaned || fallback;
@@ -126,7 +217,7 @@ export function renderRelayBoardMarkdown(run: RunRecord, knownSecrets: string[] 
     maxRounds: run.maxRounds,
     status: run.status,
     handoffs: handoffs.map((h) => ({
-      ...h,
+      ...stripHandoffInternalFields(h),
       summary: sanitizeRelayText(h.summary, knownSecrets).slice(0, 800),
       reviewFeedback: h.reviewFeedback
         ? sanitizeRelayText(h.reviewFeedback, knownSecrets).slice(0, 800)
@@ -164,7 +255,7 @@ export function syncRelayBoardFiles(
       maxRounds: run.maxRounds,
       updatedAt: new Date().toISOString(),
       handoffs: (run.handoffs || []).map((h) => ({
-        ...h,
+        ...stripHandoffInternalFields(h),
         summary: sanitizeRelayText(h.summary, knownSecrets).slice(0, 800),
         reviewFeedback: h.reviewFeedback
           ? sanitizeRelayText(h.reviewFeedback, knownSecrets).slice(0, 800)
@@ -290,18 +381,19 @@ export function claimRelayHandoff(
   if (!agentId || agentId !== handoff.toAgentId) {
     throw new ValidationError(`成员「${agentId || '空'}」无权签收目标为「${handoff.toAgentId}」的交接单`, 403, 'handoff_forbidden');
   }
-  if (payload?.expectedRev !== undefined && Number(payload.expectedRev) !== handoff.rev) {
-    throw new ValidationError(
-      `交接单修订号已过期（请求 rev=${String(payload.expectedRev)}，当前 rev=${handoff.rev}）`,
-      409,
-      'stale_handoff_rev'
-    );
-  }
+  const expectedRev = parseExpectedRev(payload?.expectedRev);
   if (handoff.status === 'working') {
     throw new ValidationError(`交接单 "${handoffId}" 已被签收处理中`, 409, 'handoff_already_claimed');
   }
   if (!['waiting_client', 'ready', 'returned'].includes(handoff.status)) {
     throw new ValidationError(`交接单当前状态「${handoff.status}」不允许签收`, 409, 'handoff_invalid_state');
+  }
+  if (expectedRev !== handoff.rev) {
+    throw new ValidationError(
+      `交接单修订号已过期（请求 rev=${expectedRev}，当前 rev=${handoff.rev}）`,
+      409,
+      'stale_handoff_rev'
+    );
   }
 
   const now = new Date().toISOString();
@@ -355,13 +447,21 @@ export function submitRelayHandoff(
     throw new ValidationError(`成员「${agentId || '空'}」无权提交目标为「${handoff.toAgentId}」的回执`, 403, 'handoff_forbidden');
   }
 
-  const nextStatusRaw = typeof payload?.status === 'string' ? payload.status.trim() : 'submitted';
+  const nextStatusRaw =
+    payload?.status === undefined
+      ? 'submitted'
+      : typeof payload.status === 'string'
+        ? payload.status.trim()
+        : '';
   if (!['submitted', 'blocked', 'quota_exhausted'].includes(nextStatusRaw)) {
-    throw new ValidationError(`不支持的回执状态「${nextStatusRaw}」`, 400, 'invalid_handoff_status');
+    throw new ValidationError(`不支持的回执状态「${String(payload?.status)}」`, 400, 'invalid_handoff_status');
   }
   const nextStatus = nextStatusRaw as 'submitted' | 'blocked' | 'quota_exhausted';
 
-  const content = typeof payload?.content === 'string' ? payload.content.trim() : '';
+  if (typeof payload?.content !== 'string') {
+    throw new ValidationError('提交内容必须是字符串', 400, 'invalid_handoff_payload');
+  }
+  const content = payload.content.trim();
   if (!content) {
     throw new ValidationError('提交内容不能为空', 400, 'invalid_handoff_payload');
   }
@@ -369,18 +469,40 @@ export function submitRelayHandoff(
     throw new ValidationError('检测到疑似密钥或凭据内容，已拒绝写入交接板', 400, 'secret_detected');
   }
 
-  // Idempotent duplicate check (same handoffId, agentId, status, summary)
-  const summary = content.slice(0, 800);
-  if (
-    ['submitted', 'passed', 'returned', 'blocked', 'quota_exhausted'].includes(handoff.status) &&
-    handoff.claimedBy === agentId &&
-    handoff.status === nextStatus &&
-    handoff.summary === summary
-  ) {
-    return { httpStatus: 200, idempotent: true, handoff, run };
-  }
+  const expectedRev = parseExpectedRev(payload?.expectedRev);
+  const verdict = normalizeVerdict(payload?.verdict);
+  const deliverablePaths = normalizeDeliverablePaths(payload?.deliverablePaths);
+  const deliverableDigest = normalizeDeliverableDigest(payload?.deliverableDigest);
+  const known = getKnownSecrets(hub);
+  const sanitizedContent = sanitizeRelayText(content, known);
+  const incomingHash = computeSubmissionHash({
+    agentId,
+    status: nextStatus,
+    content: sanitizedContent,
+    verdict,
+    deliverablePaths,
+    deliverableDigest,
+  });
 
-  if (['submitted', 'passed', 'returned', 'blocked', 'quota_exhausted', 'aborted'].includes(handoff.status)) {
+  // Full-payload idempotent duplicate check (never truncate to 800 chars!)
+  const summary = content.slice(0, 800);
+  if (['submitted', 'passed', 'returned', 'blocked', 'quota_exhausted'].includes(handoff.status)) {
+    const revMatches = expectedRev === handoff.rev || expectedRev === handoff.rev - 1;
+    const statusMatches =
+      handoff.status === nextStatus ||
+      (nextStatus === 'submitted' && ['passed', 'returned'].includes(handoff.status));
+    const exactMatch = handoff.submissionHash
+      ? handoff.submissionHash === incomingHash
+      : content.length < 800 &&
+        handoff.summary.length < 800 &&
+        handoff.summary === sanitizeRelayText(summary, known) &&
+        !verdict &&
+        !deliverableDigest &&
+        deliverablePaths.length === 0 &&
+        (handoff.deliverablePaths || []).length === 0;
+    if (handoff.claimedBy === agentId && statusMatches && revMatches && exactMatch) {
+      return { httpStatus: 200, idempotent: true, handoff, run };
+    }
     throw new ValidationError(
       `交接单 "${handoffId}" 已结束（${handoff.status}），拒绝覆盖冲突回执`,
       409,
@@ -388,13 +510,25 @@ export function submitRelayHandoff(
     );
   }
 
+  if (handoff.status === 'aborted') {
+    throw new ValidationError(`交接单 "${handoffId}" 已中止，拒绝迟到回执`, 409, 'handoff_conflict');
+  }
+
   if (run.status === 'aborted' || run.status === 'completed' || run.status === 'failed') {
     throw new ValidationError(`任务已处于终态（${run.status}），拒绝迟到回执`, 409, 'run_terminal');
   }
 
-  if (payload?.expectedRev !== undefined && Number(payload.expectedRev) !== handoff.rev) {
+  if (handoff.status !== 'working' || handoff.claimedBy !== agentId) {
     throw new ValidationError(
-      `回执修订号已过期（请求 rev=${String(payload.expectedRev)}，当前 rev=${handoff.rev}）`,
+      `交接单 "${handoffId}" 尚未被「${agentId}」签收（当前状态：${handoff.status}），禁止直接提交`,
+      409,
+      'handoff_not_claimed'
+    );
+  }
+
+  if (expectedRev !== handoff.rev) {
+    throw new ValidationError(
+      `回执修订号已过期（请求 rev=${expectedRev}，当前 rev=${handoff.rev}）`,
       409,
       'stale_handoff_rev'
     );
@@ -409,15 +543,15 @@ export function submitRelayHandoff(
   target.submittedAt = now;
   target.lastContactAt = now;
   target.summary = summary;
+  target.submissionHash = incomingHash;
+  target.submittedContent = sanitizedContent;
+  target.submittedVerdict = verdict;
   target.updatedAt = now;
-  if (Array.isArray(payload?.deliverablePaths)) {
-    target.deliverablePaths = payload.deliverablePaths
-      .map((p) => String(p || '').trim().replace(/\\/g, '/'))
-      .filter((p) => p && !p.startsWith('/') && !p.includes('..') && !/^[A-Za-z]:/.test(p))
-      .slice(0, 50);
+  if (payload?.deliverablePaths !== undefined && payload?.deliverablePaths !== null) {
+    target.deliverablePaths = deliverablePaths;
   }
-  if (typeof payload?.deliverableDigest === 'string' && payload.deliverableDigest.trim()) {
-    target.deliverableDigest = payload.deliverableDigest.trim().slice(0, 128);
+  if (deliverableDigest) {
+    target.deliverableDigest = deliverableDigest;
   }
 
   const customDir = hub.store.getAgent(agentId)?.config.relayDir;
@@ -446,14 +580,7 @@ export function submitRelayHandoff(
     );
   if (waitingTask) {
     if (nextStatus === 'submitted') {
-      const verdictPrefix =
-        payload?.verdict === 'APPROVE'
-          ? '[VERDICT: APPROVE]\n'
-          : payload?.verdict === 'REJECT'
-            ? '[VERDICT: REJECT]\n'
-            : '';
-      const finalContent =
-        verdictPrefix && !content.includes('[VERDICT:') ? `${verdictPrefix}${content}` : content;
+      const finalContent = formatRelaySubmissionContent(sanitizedContent, verdict);
       hub.submitTaskResponse(waitingTask.id, finalContent, {
         source: payload?.source || 'file_relay',
         handoffId,
@@ -488,6 +615,10 @@ export function ingestReceiptFileIfReady(
 
   let raw = '';
   try {
+    if (fs.lstatSync(filePath).isSymbolicLink()) {
+      rejectReceiptFile(rejectedDir, filePath, 'symlink_receipt_forbidden');
+      return true;
+    }
     raw = fs.readFileSync(filePath, 'utf8');
   } catch {
     return false;
@@ -496,9 +627,9 @@ export function ingestReceiptFileIfReady(
     rejectReceiptFile(rejectedDir, filePath, 'empty_receipt');
     return true;
   }
-  let parsed: Record<string, unknown>;
+  let parsedRaw: unknown;
   try {
-    parsed = JSON.parse(raw) as Record<string, unknown>;
+    parsedRaw = JSON.parse(raw);
   } catch (err) {
     rejectReceiptFile(
       rejectedDir,
@@ -507,19 +638,28 @@ export function ingestReceiptFileIfReady(
     );
     return true;
   }
-  if (parsed.handoffId && String(parsed.handoffId) !== handoffId) {
-    rejectReceiptFile(rejectedDir, filePath, `handoff_id_mismatch: got ${String(parsed.handoffId)}`);
+  if (!parsedRaw || typeof parsedRaw !== 'object' || Array.isArray(parsedRaw)) {
+    rejectReceiptFile(rejectedDir, filePath, 'invalid_json_object');
     return true;
   }
-  if (parsed.runId && String(parsed.runId) !== runId) {
-    rejectReceiptFile(rejectedDir, filePath, `run_id_mismatch: got ${String(parsed.runId)}`);
+  const parsed = parsedRaw as Record<string, unknown>;
+  if (typeof parsed.runId !== 'string' || parsed.runId.trim() !== runId) {
+    rejectReceiptFile(rejectedDir, filePath, `run_id_missing_or_mismatch: got ${String(parsed.runId)}`);
+    return true;
+  }
+  if (typeof parsed.handoffId !== 'string' || parsed.handoffId.trim() !== handoffId) {
+    rejectReceiptFile(rejectedDir, filePath, `handoff_id_missing_or_mismatch: got ${String(parsed.handoffId)}`);
+    return true;
+  }
+  if (typeof parsed.agentId !== 'string' || !parsed.agentId.trim()) {
+    rejectReceiptFile(rejectedDir, filePath, 'agent_id_missing');
     return true;
   }
 
   try {
     submitRelayHandoff(hub, runId, handoffId, {
       agentId: parsed.agentId,
-      expectedRev: parsed.rev,
+      expectedRev: Object.hasOwn(parsed, 'expectedRev') ? parsed.expectedRev : parsed.rev,
       content: parsed.content,
       verdict: parsed.verdict,
       status: parsed.status,

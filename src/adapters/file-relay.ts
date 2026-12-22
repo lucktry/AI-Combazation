@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   createHandoffId,
+  formatRelaySubmissionContent,
   getRunRelayReceiptsDir,
   getRunRelayRejectedDir,
   ingestReceiptFileIfReady,
@@ -25,22 +26,62 @@ export async function runFileRelayAdapter(
   fs.mkdirSync(rejectedDir, { recursive: true });
 
   const now = new Date().toISOString();
-  const existingRunHandoff = run?.handoffs
-    ?.slice()
-    .reverse()
-    .find(
-      (h) =>
-        h.toStepId === ctx.stepId &&
-        h.toAgentId === agent.id &&
-        ['waiting_client', 'ready', 'returned'].includes(h.status)
-    );
+  const existingRunHandoff = ctx.handoffId
+    ? run?.handoffs?.find((h) => h.handoffId === ctx.handoffId)
+    : run?.handoffs
+        ?.slice()
+        .reverse()
+        .find(
+          (h) =>
+            h.toStepId === ctx.stepId &&
+            h.toAgentId === agent.id &&
+            h.toAdapter === 'file_relay' &&
+            ['waiting_client', 'ready', 'returned', 'working', 'submitted', 'blocked', 'quota_exhausted'].includes(h.status)
+        );
 
-  const handoffId = existingRunHandoff?.handoffId || createHandoffId();
+  const handoffId = existingRunHandoff?.handoffId || ctx.handoffId || createHandoffId();
+
+  // Handle startup race where client already submitted or failed before pendingTask was re-attached
+  if (existingRunHandoff?.status === 'submitted') {
+    if (run && run.waitingSource === 'file_relay') {
+      const up = structuredClone(run);
+      up.waitingSource = undefined;
+      if (up.status === 'waiting_input') up.status = 'running';
+      up.stateRevision = (run.stateRevision ?? 0) + 1;
+      up.updatedAt = now;
+      hub.store.saveRun(up);
+      hub.emit('run:updated', structuredClone(up));
+    }
+    const content = formatRelaySubmissionContent(
+      existingRunHandoff.submittedContent || existingRunHandoff.summary,
+      existingRunHandoff.submittedVerdict
+    );
+    return {
+      content,
+      metadata: {
+        source: 'file_relay_recovered',
+        adapter: 'file_relay',
+        handoffId,
+        rev: existingRunHandoff.rev,
+        agentId: agent.id,
+        deliverablePaths: existingRunHandoff.deliverablePaths,
+        deliverableDigest: existingRunHandoff.deliverableDigest,
+      },
+    };
+  }
+  if (
+    existingRunHandoff?.status === 'blocked' ||
+    existingRunHandoff?.status === 'quota_exhausted'
+  ) {
+    throw new Error(
+      `${existingRunHandoff.status}: ${existingRunHandoff.summary.slice(0, 300)}`
+    );
+  }
+
   const handoff: HandoffRecord = existingRunHandoff
     ? {
         ...existingRunHandoff,
-        status: existingRunHandoff.lastContactAt ? 'ready' : 'waiting_client',
-        updatedAt: now,
+        updatedAt: existingRunHandoff.updatedAt || now,
       }
     : {
         handoffId,
@@ -65,11 +106,13 @@ export async function runFileRelayAdapter(
       };
 
   if (run) {
-    const updatedRun = structuredClone(run);
+    const latestBeforeSave = hub.store.getRun(ctx.runId) || run;
+    const latestHo = latestBeforeSave.handoffs?.find((h) => h.handoffId === handoffId);
+    const updatedRun = structuredClone(latestBeforeSave);
     updatedRun.waitingSource = 'file_relay';
     updatedRun.status = 'waiting_input';
-    upsertRunHandoff(hub, updatedRun, handoff, customBaseDir);
-    updatedRun.stateRevision = (run.stateRevision ?? 0) + 1;
+    upsertRunHandoff(hub, updatedRun, latestHo || handoff, customBaseDir);
+    updatedRun.stateRevision = (latestBeforeSave.stateRevision ?? 0) + 1;
     updatedRun.updatedAt = now;
     hub.store.saveRun(updatedRun);
     hub.emit('run:updated', structuredClone(updatedRun));
@@ -93,11 +136,20 @@ export async function runFileRelayAdapter(
   });
 
   const receiptFile = path.join(receiptsDir, `receipt-${handoffId}.json`);
-  const pollTimer = setInterval(() => {
-    if (fs.existsSync(receiptFile)) {
+  let settled = false;
+  let polling = false;
+  const pollOnce = () => {
+    if (settled || polling) return;
+    if (!fs.existsSync(receiptFile)) return;
+    polling = true;
+    try {
       ingestReceiptFileIfReady(hub, ctx.runId, handoffId, receiptFile, rejectedDir);
+    } finally {
+      polling = false;
     }
-  }, 350);
+  };
+  pollOnce();
+  const pollTimer = setInterval(pollOnce, 350);
   pollTimer.unref?.();
 
   ctx.onLog?.(
@@ -107,6 +159,7 @@ export async function runFileRelayAdapter(
 
   return promise
     .then((res) => {
+      settled = true;
       const latest = hub.store.getRun(ctx.runId);
       if (latest && latest.waitingSource === 'file_relay') {
         const up = structuredClone(latest);
@@ -128,6 +181,7 @@ export async function runFileRelayAdapter(
       };
     })
     .catch((err) => {
+      settled = true;
       const latest = hub.store.getRun(ctx.runId);
       if (latest) {
         const up = structuredClone(latest);
@@ -146,6 +200,7 @@ export async function runFileRelayAdapter(
       throw err;
     })
     .finally(() => {
+      settled = true;
       clearInterval(pollTimer);
     });
 }

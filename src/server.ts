@@ -28,6 +28,7 @@ import {
   claimRelayHandoff,
   heartbeatRelayAgent,
   renderRelayBoardMarkdown,
+  stripHandoffInternalFields,
   submitRelayHandoff,
 } from './handoff-relay';
 import type { Hub } from './hub';
@@ -108,7 +109,7 @@ function readJsonBody<T = Record<string, unknown>>(req: IncomingMessage): Promis
     req.on('data', (chunk: Buffer) => {
       total += chunk.length;
       if (total > MAX_BODY_BYTES) {
-        reject(new Error('Request body too large'));
+        reject(new ValidationError('Request body too large', 413, 'payload_too_large'));
         req.destroy();
         return;
       }
@@ -123,7 +124,13 @@ function readJsonBody<T = Record<string, unknown>>(req: IncomingMessage): Promis
       try {
         resolve(JSON.parse(raw) as T);
       } catch (err) {
-        reject(new Error(`Invalid JSON body: ${err instanceof Error ? err.message : String(err)}`));
+        reject(
+          new ValidationError(
+            `Invalid JSON body: ${err instanceof Error ? err.message : String(err)}`,
+            400,
+            'invalid_json_body'
+          )
+        );
       }
     });
     req.on('error', reject);
@@ -161,6 +168,16 @@ function sanitizeAgentForClient(agent: AgentConfig): AgentConfig {
     copy.config.apiKey = '';
   }
   return copy;
+}
+
+function sanitizeRunForClient<T extends { handoffs?: unknown[] }>(run: T): T {
+  if (!run || !Array.isArray(run.handoffs) || run.handoffs.length === 0) return run;
+  return {
+    ...run,
+    handoffs: run.handoffs.map((h) =>
+      h && typeof h === 'object' ? stripHandoffInternalFields(h as any) : h
+    ),
+  };
 }
 
 function resolveProtectedAgentConfig(
@@ -1900,7 +1917,7 @@ export async function startServer(
         const onlyDeleted = reqUrl.searchParams.get('onlyDeleted') === '1';
         const includeDeleted = reqUrl.searchParams.get('includeDeleted') === '1';
         return sendJson(res, 200, {
-          runs: hub.store.listRuns(100, { onlyDeleted, includeDeleted }),
+          runs: hub.store.listRuns(100, { onlyDeleted, includeDeleted }).map(sanitizeRunForClient),
         });
       }
 
@@ -2028,7 +2045,7 @@ export async function startServer(
         const runId = decodeURIComponent(runMatch[1]);
         const run = hub.store.getRun(runId);
         if (!run) return sendJson(res, 404, { error: 'Run not found' });
-        return sendJson(res, 200, { run });
+        return sendJson(res, 200, { run: sanitizeRunForClient(run) });
       }
 
       if (runMatch && method === 'PATCH') {
@@ -2178,7 +2195,7 @@ export async function startServer(
                 runTitle: r.title || r.pipelineName,
                 runStatus: r.status,
                 relayBoardPath: r.relayBoardPath,
-                handoff: h,
+                handoff: stripHandoffInternalFields(h),
               });
             }
           }
@@ -2195,7 +2212,7 @@ export async function startServer(
         return sendJson(res, 200, {
           runId: run.id,
           relayBoardPath: run.relayBoardPath,
-          handoffs: run.handoffs || [],
+          handoffs: (run.handoffs || []).map(stripHandoffInternalFields),
           markdown: renderRelayBoardMarkdown(run, knownSecrets),
         });
       }
@@ -2205,21 +2222,26 @@ export async function startServer(
         const runId = decodeURIComponent(relayOpMatch[1]);
         const handoffId = decodeURIComponent(relayOpMatch[2]);
         const op = relayOpMatch[3];
-        const body = await readJsonBody<Record<string, unknown>>(req);
+        const rawBody = await readJsonBody<unknown>(req);
+        if (!rawBody || typeof rawBody !== 'object' || Array.isArray(rawBody)) {
+          return sendJson(res, 400, { error: '请求体必须是 JSON 对象', code: 'invalid_json_body' });
+        }
+        const body = rawBody as Record<string, unknown>;
+        const expectedRev = Object.hasOwn(body, 'expectedRev') ? body.expectedRev : body.rev;
         if (op === 'heartbeat') {
           const handoff = heartbeatRelayAgent(hub, runId, handoffId, { agentId: body.agentId });
-          return sendJson(res, 200, { ok: true, handoff });
+          return sendJson(res, 200, { ok: true, handoff: stripHandoffInternalFields(handoff) });
         }
         if (op === 'claim') {
           const { handoff, run } = claimRelayHandoff(hub, runId, handoffId, {
             agentId: body.agentId,
-            expectedRev: body.expectedRev ?? body.rev,
+            expectedRev,
           });
-          return sendJson(res, 200, { ok: true, handoff, run });
+          return sendJson(res, 200, { ok: true, handoff: stripHandoffInternalFields(handoff), run: sanitizeRunForClient(run) });
         }
         const sub = submitRelayHandoff(hub, runId, handoffId, {
           agentId: body.agentId,
-          expectedRev: body.expectedRev ?? body.rev,
+          expectedRev,
           content: body.content,
           verdict: body.verdict,
           status: body.status,
@@ -2230,8 +2252,8 @@ export async function startServer(
         return sendJson(res, sub.httpStatus, {
           ok: true,
           idempotent: sub.idempotent || false,
-          handoff: sub.handoff,
-          run: sub.run,
+          handoff: stripHandoffInternalFields(sub.handoff),
+          run: sanitizeRunForClient(sub.run),
         });
       }
 

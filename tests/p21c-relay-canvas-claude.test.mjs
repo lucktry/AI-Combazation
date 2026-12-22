@@ -1011,6 +1011,306 @@ process.stdin.on('end', () => {
     }
   });
 
+  // ------------------------------------------------------------------
+  // 7. Regression tests for Codex P2.1-C QA findings:
+  //    (a) Pre-claim Hub restart recovery (REST claim+submit & atomic receipt drop)
+  //    (b) Already-claimed (working) Hub restart -> honest failed, NEVER auto-resend
+  //    (c) Full-payload idempotency (>800 chars diff, verdict/paths/digest diff -> 409)
+  //    (d) Strict claim, expectedRev, invalid JSON body/fields, & receipt ownership quarantine
+  // ------------------------------------------------------------------
+  await test('file_relay restart recovery, full-payload idempotency (>800 chars), strict claim/rev/JSON guards', async () => {
+    const setupRelayRun = async () => {
+      const dataDir = makeTempDir('comb-p21c-reg-');
+      const wsDir = makeTempDir('comb-p21c-regws-');
+      const proc = spawnHub(dataDir);
+      const baseUrl = await waitForUrl(proc);
+
+      const devRes = await apiJson(baseUrl, '/api/agents', {
+        method: 'POST',
+        body: JSON.stringify({ id: 'relay-dev', name: '接力开发', role: '开发工程师', adapter: 'file_relay', config: { cliTimeoutSec: 60 } }),
+      });
+      assert.ok(devRes.status === 200 || devRes.status === 201);
+      const audRes = await apiJson(baseUrl, '/api/agents', {
+        method: 'POST',
+        body: JSON.stringify({ id: 'relay-aud', name: '接力审计', role: '代码审计员', adapter: 'file_relay', config: { cliTimeoutSec: 60 } }),
+      });
+      assert.ok(audRes.status === 200 || audRes.status === 201);
+
+      const plRes = await apiJson(baseUrl, '/api/pipelines', {
+        method: 'POST',
+        body: JSON.stringify({
+          name: 'P2.1-C 回归流程',
+          purpose: 'code_dev',
+          defaultMaxRounds: 3,
+          steps: [
+            { id: 'dev', name: '开发实现', stepType: 'work', agentId: 'relay-dev', bindingMode: 'fixed', promptTemplate: '需求: {{input}}' },
+            { id: 'audit', name: '复验审计', stepType: 'audit', agentId: 'relay-aud', bindingMode: 'fixed', maxRounds: 3, loopTargetStepId: 'dev', promptTemplate: '审查: {{prev_output}}' },
+          ],
+        }),
+      });
+      assert.ok(plRes.status === 200 || plRes.status === 201);
+
+      const runRes = await apiJson(baseUrl, '/api/runs', {
+        method: 'POST',
+        body: JSON.stringify({ pipelineId: plRes.data.pipeline.id, input: '回归验证', workspaceDir: wsDir, maxRounds: 3 }),
+      });
+      assert.ok(runRes.status === 200 || runRes.status === 201);
+      const runId = runRes.data.run.id;
+
+      const devWait = await waitUntil(async () => {
+        const r = await apiJson(baseUrl, `/api/runs/${encodeURIComponent(runId)}`);
+        const run = r.data.run || r.data;
+        const ho = (run.handoffs || []).find((h) => h.toAgentId === 'relay-dev' && ['waiting_client', 'ready'].includes(h.status));
+        return run.status === 'waiting_input' && run.waitingSource === 'file_relay' && ho ? { run, ho } : null;
+      }, 'dev waiting');
+
+      return { dataDir, wsDir, proc, baseUrl, runId, devHo: devWait.ho, boardPath: devWait.run.relayBoardPath };
+    };
+
+    // Case A: Pre-claim restart + strict guards + >800 char idempotency/conflict + REST advances once
+    let ctx = await setupRelayRun();
+    try {
+      await stopHub(ctx.proc);
+      ctx.proc = spawnHub(ctx.dataDir);
+      ctx.baseUrl = await waitForUrl(ctx.proc);
+
+      const urlBase = `/api/relays/${encodeURIComponent(ctx.runId)}/handoffs/${encodeURIComponent(ctx.devHo.handoffId)}`;
+
+      // Invalid JSON body syntax -> 400 (not 500)
+      const badJsonRes = await fetch(`${ctx.baseUrl}${urlBase}/submit`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{broken',
+      });
+      assert.equal(badJsonRes.status, 400, 'malformed JSON body must return 400');
+
+      // Non-object JSON body (null / array) -> 400
+      for (const literal of ['null', '[]', '"str"', '123']) {
+        const nonObj = await fetch(`${ctx.baseUrl}${urlBase}/submit`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: literal,
+        });
+        assert.equal(nonObj.status, 400, `non-object JSON body ${literal} must return 400`);
+      }
+
+      // Unclaimed submit without expectedRev -> 400
+      const noRev = await apiJson(ctx.baseUrl, `${urlBase}/submit`, {
+        method: 'POST',
+        body: JSON.stringify({ agentId: 'relay-dev', content: 'premature', status: 'submitted' }),
+      });
+      assert.equal(noRev.status, 400, 'submit without expectedRev must return 400');
+
+      // Unclaimed submit with valid rev -> 409 (must claim first!)
+      const unclaimed = await apiJson(ctx.baseUrl, `${urlBase}/submit`, {
+        method: 'POST',
+        body: JSON.stringify({ agentId: 'relay-dev', expectedRev: ctx.devHo.rev, content: 'premature', status: 'submitted' }),
+      });
+      assert.equal(unclaimed.status, 409, 'unclaimed submit must return 409');
+
+      // Invalid expectedRev values -> 400
+      for (const badRev of [null, '', '0', false, -1, 1.5, {}]) {
+        const badClaim = await apiJson(ctx.baseUrl, `${urlBase}/claim`, {
+          method: 'POST',
+          body: JSON.stringify({ agentId: 'relay-dev', expectedRev: badRev }),
+        });
+        assert.equal(badClaim.status, 400, `invalid claim expectedRev=${JSON.stringify(badRev)} must return 400`);
+      }
+
+      // Claim without expectedRev -> 400
+      const claimNoRev = await apiJson(ctx.baseUrl, `${urlBase}/claim`, {
+        method: 'POST',
+        body: JSON.stringify({ agentId: 'relay-dev' }),
+      });
+      assert.equal(claimNoRev.status, 400, 'claim without expectedRev must return 400');
+
+      // Concurrent claims -> exactly one 200, one 409
+      const claimPair = await Promise.all([
+        apiJson(ctx.baseUrl, `${urlBase}/claim`, { method: 'POST', body: JSON.stringify({ agentId: 'relay-dev', expectedRev: ctx.devHo.rev }) }),
+        apiJson(ctx.baseUrl, `${urlBase}/claim`, { method: 'POST', body: JSON.stringify({ agentId: 'relay-dev', expectedRev: ctx.devHo.rev }) }),
+      ]);
+      const claimStatuses = claimPair.map((x) => x.status).sort();
+      assert.deepEqual(claimStatuses, [200, 409], `expected [200,409] claims, got ${claimStatuses}`);
+      const claimedRev = claimPair.find((x) => x.status === 200).data.handoff.rev;
+
+      // Invalid field types on submit -> 400
+      const badVerdict = await apiJson(ctx.baseUrl, `${urlBase}/submit`, {
+        method: 'POST',
+        body: JSON.stringify({ agentId: 'relay-dev', expectedRev: claimedRev, content: 'ok', verdict: 'MAYBE', status: 'submitted' }),
+      });
+      assert.equal(badVerdict.status, 400, 'invalid verdict must return 400');
+
+      const badPaths = await apiJson(ctx.baseUrl, `${urlBase}/submit`, {
+        method: 'POST',
+        body: JSON.stringify({ agentId: 'relay-dev', expectedRev: claimedRev, content: 'ok', deliverablePaths: 'not-array', status: 'submitted' }),
+      });
+      assert.equal(badPaths.status, 400, 'non-array deliverablePaths must return 400');
+
+      // Legitimate >800 char submit
+      const payloadA = {
+        agentId: 'relay-dev',
+        expectedRev: claimedRev,
+        content: 'a'.repeat(800) + '1',
+        status: 'submitted',
+        deliverablePaths: ['src/demo.ts'],
+        deliverableDigest: 'sha256:aaa',
+      };
+      const subA = await apiJson(ctx.baseUrl, `${urlBase}/submit`, { method: 'POST', body: JSON.stringify(payloadA) });
+      assert.equal(subA.status, 200);
+
+      // Identical retry (with original pre-submit rev AND with post-submit rev) -> 200 idempotent: true
+      const retryOrig = await apiJson(ctx.baseUrl, `${urlBase}/submit`, { method: 'POST', body: JSON.stringify(payloadA) });
+      assert.equal(retryOrig.status, 200);
+      assert.equal(retryOrig.data.idempotent, true, 'identical retry with original rev must be idempotent');
+
+      const retryNewRev = await apiJson(ctx.baseUrl, `${urlBase}/submit`, {
+        method: 'POST',
+        body: JSON.stringify({ ...payloadA, expectedRev: subA.data.handoff.rev }),
+      });
+      assert.equal(retryNewRev.status, 200);
+      assert.equal(retryNewRev.data.idempotent, true, 'identical retry with post-submit rev must be idempotent');
+
+      // Diff at char 801 -> 409!
+      const diff801 = await apiJson(ctx.baseUrl, `${urlBase}/submit`, {
+        method: 'POST',
+        body: JSON.stringify({ ...payloadA, content: 'a'.repeat(800) + '2' }),
+      });
+      assert.equal(diff801.status, 409, 'diff at char 801 MUST return 409, never idempotent');
+
+      // Diff in deliverableDigest -> 409!
+      const diffDigest = await apiJson(ctx.baseUrl, `${urlBase}/submit`, {
+        method: 'POST',
+        body: JSON.stringify({ ...payloadA, deliverableDigest: 'sha256:bbb' }),
+      });
+      assert.equal(diffDigest.status, 409, 'diff in deliverableDigest MUST return 409');
+
+      // Diff in deliverablePaths -> 409!
+      const diffPaths = await apiJson(ctx.baseUrl, `${urlBase}/submit`, {
+        method: 'POST',
+        body: JSON.stringify({ ...payloadA, deliverablePaths: ['src/other.ts'] }),
+      });
+      assert.equal(diffPaths.status, 409, 'diff in deliverablePaths MUST return 409');
+
+      // Diff in verdict -> 409!
+      const diffVerdict = await apiJson(ctx.baseUrl, `${urlBase}/submit`, {
+        method: 'POST',
+        body: JSON.stringify({ ...payloadA, verdict: 'APPROVE' }),
+      });
+      assert.equal(diffVerdict.status, 409, 'diff in verdict MUST return 409');
+
+      // Wait until run advances to audit EXACTLY ONCE (same dev handoffId, no duplicate dev nodeExec)
+      const audRun = await waitUntil(async () => {
+        const r = await apiJson(ctx.baseUrl, `/api/runs/${encodeURIComponent(ctx.runId)}`);
+        const run = r.data.run || r.data;
+        const audHo = (run.handoffs || []).find((h) => h.toAgentId === 'relay-aud');
+        return audHo ? run : null;
+      }, 'advance to audit after restart');
+      const devHandoffs = audRun.handoffs.filter((h) => h.toAgentId === 'relay-dev');
+      assert.equal(devHandoffs.length, 1, 'must reuse original dev handoffId');
+      assert.equal(devHandoffs[0].handoffId, ctx.devHo.handoffId);
+      const devExecs = audRun.nodeExecutions.filter((e) => e.stepId === 'dev');
+      assert.equal(devExecs.length, 1, 'must not duplicate dev nodeExec on restart');
+      const dispatchMsgs = audRun.messages.filter((m) => m.metadata?.kind === 'dispatch' && m.stepId === 'dev');
+      assert.equal(dispatchMsgs.length, 1, 'must not duplicate dispatch message on restart');
+
+      // Confirm 协作.md / state.json do NOT leak internal submittedContent
+      assert.equal(devHandoffs[0].submittedContent, undefined, 'REST must strip internal submittedContent');
+      const relayDir = path.dirname(ctx.boardPath);
+      const stateText = fs.readFileSync(path.join(relayDir, 'state.json'), 'utf8');
+      assert.ok(!stateText.includes('submittedContent'), 'state.json must not contain internal submittedContent');
+    } finally {
+      await stopHub(ctx.proc);
+      rmDirSafe(ctx.dataDir);
+      rmDirSafe(ctx.wsDir);
+    }
+
+    // Case B: Pre-claim restart + invalid receipt quarantine + atomic valid receipt drop -> advances once
+    ctx = await setupRelayRun();
+    try {
+      await stopHub(ctx.proc);
+      ctx.proc = spawnHub(ctx.dataDir);
+      ctx.baseUrl = await waitForUrl(ctx.proc);
+
+      const relayDir = path.dirname(ctx.boardPath);
+      const receiptsDir = path.join(relayDir, 'receipts');
+      const rejectedDir = path.join(relayDir, 'rejected');
+      const receiptFile = path.join(receiptsDir, `receipt-${ctx.devHo.handoffId}.json`);
+
+      // JSON literal null must be quarantined without crashing Hub
+      fs.writeFileSync(receiptFile, 'null', 'utf8');
+      await waitUntil(
+        () => fs.existsSync(rejectedDir) && fs.readdirSync(rejectedDir).some((f) => f.includes(ctx.devHo.handoffId)),
+        'null receipt quarantined'
+      );
+
+      // Missing runId/handoffId receipt must be quarantined
+      fs.writeFileSync(receiptFile, JSON.stringify({ agentId: 'relay-dev', rev: 0, content: 'bad' }), 'utf8');
+      await waitUntil(
+        () => fs.existsSync(rejectedDir) && fs.readdirSync(rejectedDir).filter((f) => f.includes(ctx.devHo.handoffId) && f.endsWith('.json')).length >= 2,
+        'missing ids receipt quarantined'
+      );
+
+      // Claim then drop valid atomic receipt
+      const cl = await apiJson(
+        ctx.baseUrl,
+        `/api/relays/${encodeURIComponent(ctx.runId)}/handoffs/${encodeURIComponent(ctx.devHo.handoffId)}/claim`,
+        { method: 'POST', body: JSON.stringify({ agentId: 'relay-dev', expectedRev: ctx.devHo.rev }) }
+      );
+      assert.equal(cl.status, 200);
+      const staged = `${receiptFile}.tmp`;
+      fs.writeFileSync(
+        staged,
+        JSON.stringify({
+          runId: ctx.runId,
+          handoffId: ctx.devHo.handoffId,
+          agentId: 'relay-dev',
+          rev: cl.data.handoff.rev,
+          content: 'RECOVERED_BY_RECEIPT_OK',
+          status: 'submitted',
+        }),
+        'utf8'
+      );
+      fs.renameSync(staged, receiptFile);
+
+      const audRun = await waitUntil(async () => {
+        const r = await apiJson(ctx.baseUrl, `/api/runs/${encodeURIComponent(ctx.runId)}`);
+        const run = r.data.run || r.data;
+        return (run.handoffs || []).some((h) => h.toAgentId === 'relay-aud') ? run : null;
+      }, 'advance via atomic receipt after restart');
+      assert.equal(audRun.handoffs.filter((h) => h.toAgentId === 'relay-dev').length, 1);
+    } finally {
+      await stopHub(ctx.proc);
+      rmDirSafe(ctx.dataDir);
+      rmDirSafe(ctx.wsDir);
+    }
+
+    // Case C: Already-claimed (working) Hub restart -> honest failed, NEVER auto-resend
+    ctx = await setupRelayRun();
+    try {
+      const cl = await apiJson(
+        ctx.baseUrl,
+        `/api/relays/${encodeURIComponent(ctx.runId)}/handoffs/${encodeURIComponent(ctx.devHo.handoffId)}/claim`,
+        { method: 'POST', body: JSON.stringify({ agentId: 'relay-dev', expectedRev: ctx.devHo.rev }) }
+      );
+      assert.equal(cl.status, 200);
+      await stopHub(ctx.proc);
+      ctx.proc = spawnHub(ctx.dataDir);
+      ctx.baseUrl = await waitForUrl(ctx.proc);
+
+      const failedRun = await waitUntil(async () => {
+        const r = await apiJson(ctx.baseUrl, `/api/runs/${encodeURIComponent(ctx.runId)}`);
+        const run = r.data.run || r.data;
+        return run.status === 'failed' ? run : null;
+      }, 'working restart marked failed');
+      assert.ok(String(failedRun.error || '').includes('interrupted_unknown_outcome'));
+      assert.equal(failedRun.handoffs.filter((h) => h.toAgentId === 'relay-dev').length, 1);
+    } finally {
+      await stopHub(ctx.proc);
+      rmDirSafe(ctx.dataDir);
+      rmDirSafe(ctx.wsDir);
+    }
+  });
+
   console.log(`\nP2.1-C suite finished: ${passed} passed, ${failed} failed`);
   if (failed > 0) process.exit(1);
 }

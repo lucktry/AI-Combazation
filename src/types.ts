@@ -259,6 +259,9 @@ export interface HandoffRecord {
   summary: string;
   deliverablePaths: string[];
   deliverableDigest?: string;
+  submissionHash?: string;
+  submittedContent?: string;
+  submittedVerdict?: 'APPROVE' | 'REJECT';
   reviewFeedback?: string;
   claimedBy?: string;
   claimedAt?: string;

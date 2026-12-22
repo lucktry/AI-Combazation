@@ -647,6 +647,35 @@ function mergeLoopAlerts(
   return out;
 }
 
+function mergeHandoffs(
+  baseList: RunRecord['handoffs'],
+  incomingList: RunRecord['handoffs']
+): NonNullable<RunRecord['handoffs']> {
+  const byId = new Map<string, NonNullable<RunRecord['handoffs']>[number]>();
+  const add = (item: NonNullable<RunRecord['handoffs']>[number]) => {
+    if (!item?.handoffId) return;
+    const prev = byId.get(item.handoffId);
+    if (!prev) {
+      byId.set(item.handoffId, item);
+      return;
+    }
+    const pickIncoming =
+      item.rev > prev.rev ||
+      (item.rev === prev.rev && String(item.updatedAt || '') >= String(prev.updatedAt || ''));
+    const winner = pickIncoming ? item : prev;
+    const loser = pickIncoming ? prev : item;
+    byId.set(item.handoffId, {
+      ...winner,
+      submissionHash: winner.submissionHash || loser.submissionHash,
+      submittedContent: winner.submittedContent ?? loser.submittedContent,
+      submittedVerdict: winner.submittedVerdict ?? loser.submittedVerdict,
+    });
+  };
+  for (const item of baseList || []) add(item);
+  for (const item of incomingList || []) add(item);
+  return Array.from(byId.values());
+}
+
 function mergeNodeExecutions(
   baseList: RunRecord['nodeExecutions'],
   incomingList: RunRecord['nodeExecutions']
@@ -720,6 +749,12 @@ function syncAndSaveRun(
     run.checkpoints = mergeCheckpointsById(latest.checkpoints, run.checkpoints);
     run.messages = mergeMessagesById(latest.messages, run.messages);
     run.loopAlerts = mergeLoopAlerts(latest.loopAlerts, run.loopAlerts);
+    if (latest.handoffs?.length || run.handoffs?.length) {
+      run.handoffs = mergeHandoffs(latest.handoffs, run.handoffs);
+    }
+    if (latest.relayBoardPath && !run.relayBoardPath) {
+      run.relayBoardPath = latest.relayBoardPath;
+    }
     run.nodeExecutions = opts?.writeControl
       ? mergeNodeExecutions(run.nodeExecutions, latest.nodeExecutions)
       : mergeNodeExecutions(latest.nodeExecutions, run.nodeExecutions);
@@ -2241,13 +2276,28 @@ async function executePipeline(
       }
 
       const step = pipeline.steps[stepIdx];
-      // Persist target node, round, entry transition and actual predecessor BEFORE any check/checkpoint/evidence that may fail
-      commitStepEntry(hub, run, step, {
-        round: run.round,
-        entryTransition: currentEntryTransition,
-        actualPrevStepId: currentActualPrevStepId,
-        stepRetryCount: currentStepRetryCount,
-      });
+      // Do NOT let commitStepEntry clobber waiting_input when resuming an existing file_relay handoff
+      const preCommitRelayHo =
+        run.waitingSource === 'file_relay'
+          ? [...(run.handoffs || [])]
+              .reverse()
+              .find(
+                (h) =>
+                  h.toStepId === step.id &&
+                  h.toAdapter === 'file_relay' &&
+                  h.round === run.round &&
+                  ['waiting_client', 'ready', 'returned', 'working', 'submitted'].includes(h.status)
+              )
+          : undefined;
+      if (!preCommitRelayHo) {
+        // Persist target node, round, entry transition and actual predecessor BEFORE any check/checkpoint/evidence that may fail
+        commitStepEntry(hub, run, step, {
+          round: run.round,
+          entryTransition: currentEntryTransition,
+          actualPrevStepId: currentActualPrevStepId,
+          stepRetryCount: currentStepRetryCount,
+        });
+      }
 
       // P2.1-B2: Handle agentless human_gate node (capture artifact basis, persist pending, release lock & wait)
       if (step.stepType === 'human_gate') {
@@ -2432,8 +2482,42 @@ async function executePipeline(
         throw new Error('Run aborted');
       }
 
+      // Check for an existing waiting/resumable file_relay handoff (e.g. pre-claim Hub restart recovery)
+      let resumedRelayHandoff: NonNullable<RunRecord['handoffs']>[number] | undefined;
+      if (effectiveAgent.adapter === 'file_relay') {
+        const latestDiskForRelay = hub.store.getRun(run.id);
+        if (latestDiskForRelay) {
+          if (latestDiskForRelay.handoffs?.length) {
+            run.handoffs = mergeHandoffs(run.handoffs, latestDiskForRelay.handoffs);
+          }
+          if (latestDiskForRelay.relayBoardPath && !run.relayBoardPath) {
+            run.relayBoardPath = latestDiskForRelay.relayBoardPath;
+          }
+          if (latestDiskForRelay.waitingSource === 'file_relay' && latestDiskForRelay.status === 'waiting_input') {
+            run.waitingSource = 'file_relay';
+            run.status = 'waiting_input';
+          }
+        }
+        if (run.waitingSource === 'file_relay') {
+          resumedRelayHandoff = [...(run.handoffs || [])]
+            .reverse()
+            .find(
+              (h) =>
+                h.toStepId === step.id &&
+                h.toAgentId === effectiveAgent.id &&
+                h.toAdapter === 'file_relay' &&
+                h.round === run.round &&
+                ['waiting_client', 'ready', 'returned', 'working', 'submitted'].includes(h.status)
+            );
+        }
+      }
+
       run.currentStepId = step.id;
-      run.status = hub.isRunPaused(run.id) ? 'paused' : 'running';
+      run.status = hub.isRunPaused(run.id)
+        ? 'paused'
+        : resumedRelayHandoff
+          ? 'waiting_input'
+          : 'running';
       const activeCont = ensureContinuationState(run);
       activeCont.currentRound = run.round;
       activeCont.currentStepId = step.id;
@@ -2445,71 +2529,90 @@ async function executePipeline(
         activeCont.approvedGateBasisRef.verifiedBeforeDispatch = true;
       }
       run.nodeExecutions = Array.isArray(run.nodeExecutions) ? run.nodeExecutions : [];
-      const localAttemptCount = run.nodeExecutions.filter(
-        (e) => e.stepId === step.id && e.round === run.round
-      ).length;
-      const attemptNum = localAttemptCount + (localAttemptCount === 0 ? currentStepRetryCount : 0) + 1;
-      const dispatchId = `${run.id}:${step.id}:r${run.round}:a${attemptNum}`;
-      activeCont.dispatchId = dispatchId;
-      const nodeExec: NodeExecutionRecord = {
-        executionId: createNodeExecutionId(),
-        stepId: step.id,
-        stepName: step.name,
-        stepType: step.stepType,
-        round: run.round,
-        attempt: attemptNum,
-        dispatchId,
-        agentId: effectiveAgent.id,
-        agentName: effectiveAgent.name,
-        model:
-          step.modelOverride ||
-          effectiveAgent.config.model ||
-          effectiveAgent.config.cliModel ||
-          undefined,
-        reasoningEffort:
-          step.reasoningEffortOverride ||
-          effectiveAgent.config.reasoningEffort ||
-          effectiveAgent.config.codexReasoningEffort ||
-          effectiveAgent.config.dshReasoningEffort ||
-          undefined,
-        status: 'running',
-        startedAt: new Date().toISOString(),
-      };
-      run.nodeExecutions.push(nodeExec);
+      const existingRunningExec = resumedRelayHandoff
+        ? [...run.nodeExecutions]
+            .reverse()
+            .find(
+              (e) =>
+                e.stepId === step.id &&
+                e.round === run.round &&
+                e.agentId === effectiveAgent.id &&
+                e.status === 'running'
+            )
+        : undefined;
+      let nodeExec: NodeExecutionRecord;
+      if (existingRunningExec) {
+        nodeExec = existingRunningExec;
+        activeCont.dispatchId = nodeExec.dispatchId;
+      } else {
+        const localAttemptCount = run.nodeExecutions.filter(
+          (e) => e.stepId === step.id && e.round === run.round
+        ).length;
+        const attemptNum = localAttemptCount + (localAttemptCount === 0 ? currentStepRetryCount : 0) + 1;
+        const dispatchId = `${run.id}:${step.id}:r${run.round}:a${attemptNum}`;
+        activeCont.dispatchId = dispatchId;
+        nodeExec = {
+          executionId: createNodeExecutionId(),
+          stepId: step.id,
+          stepName: step.name,
+          stepType: step.stepType,
+          round: run.round,
+          attempt: attemptNum,
+          dispatchId,
+          agentId: effectiveAgent.id,
+          agentName: effectiveAgent.name,
+          model:
+            step.modelOverride ||
+            effectiveAgent.config.model ||
+            effectiveAgent.config.cliModel ||
+            undefined,
+          reasoningEffort:
+            step.reasoningEffortOverride ||
+            effectiveAgent.config.reasoningEffort ||
+            effectiveAgent.config.codexReasoningEffort ||
+            effectiveAgent.config.dshReasoningEffort ||
+            undefined,
+          status: 'running',
+          startedAt: new Date().toISOString(),
+        };
+        run.nodeExecutions.push(nodeExec);
+      }
 
       // P2.1-C: Unified edge handoff record across ALL channels (shared-file 协作.md single source of truth)
       const prevStepId = currentActualPrevStepId || 'init';
       const prevStepMeta = pipeline.steps.find((s) => s.id === prevStepId);
-      const stepHandoffId = createHandoffId();
-      const stepHandoffRev = 0;
-      const handoffEdgeKind: 'forward' | 'reject' =
-        currentEntryTransition === 'loop_back' ? 'reject' : 'forward';
-      const handoffRecord = {
-        handoffId: stepHandoffId,
-        runId: run.id,
-        executionScopeId: run.executionScopeId || run.id,
-        pipelineVersion: run.pipelineVersion || run.pipelineSnapshot?.pipelineVersion || 1,
-        edgeKind: handoffEdgeKind,
-        fromStepId: prevStepId,
-        fromStepName: prevStepMeta?.name || (prevStepId === 'init' ? '任务发起' : prevStepId),
-        fromAgentId: prevSenderId || run.initiatorAgentId || 'human',
-        toStepId: step.id,
-        toStepName: step.name,
-        toAgentId: effectiveAgent.id,
-        toAdapter: effectiveAgent.adapter,
-        round: run.round,
-        attempt: attemptNum,
-        rev: stepHandoffRev,
-        status: effectiveAgent.adapter === 'file_relay' ? ('waiting_client' as const) : ('working' as const),
-        summary: handoffEdgeKind === 'reject' ? '审计或人工退回，交由目标节点返工修改' : `交付至「${step.name}」执行`,
-        deliverablePaths: latestEvidence.changedFiles.slice(0, 50),
-        reviewFeedback: handoffEdgeKind === 'reject' ? prevOutput.slice(0, 600) : undefined,
-        claimedBy: effectiveAgent.adapter === 'file_relay' ? undefined : effectiveAgent.id,
-        claimedAt: effectiveAgent.adapter === 'file_relay' ? undefined : new Date().toISOString(),
-        updatedAt: new Date().toISOString(),
-      };
-      upsertRunHandoff(hub, run, handoffRecord, effectiveAgent.config.relayDir);
-      syncAndSaveRun(hub, run);
+      const stepHandoffId = resumedRelayHandoff?.handoffId || createHandoffId();
+      if (!resumedRelayHandoff) {
+        const stepHandoffRev = 0;
+        const handoffEdgeKind: 'forward' | 'reject' =
+          currentEntryTransition === 'loop_back' ? 'reject' : 'forward';
+        const handoffRecord = {
+          handoffId: stepHandoffId,
+          runId: run.id,
+          executionScopeId: run.executionScopeId || run.id,
+          pipelineVersion: run.pipelineVersion || run.pipelineSnapshot?.pipelineVersion || 1,
+          edgeKind: handoffEdgeKind,
+          fromStepId: prevStepId,
+          fromStepName: prevStepMeta?.name || (prevStepId === 'init' ? '任务发起' : prevStepId),
+          fromAgentId: prevSenderId || run.initiatorAgentId || 'human',
+          toStepId: step.id,
+          toStepName: step.name,
+          toAgentId: effectiveAgent.id,
+          toAdapter: effectiveAgent.adapter,
+          round: run.round,
+          attempt: nodeExec.attempt,
+          rev: stepHandoffRev,
+          status: effectiveAgent.adapter === 'file_relay' ? ('waiting_client' as const) : ('working' as const),
+          summary: handoffEdgeKind === 'reject' ? '审计或人工退回，交由目标节点返工修改' : `交付至「${step.name}」执行`,
+          deliverablePaths: latestEvidence.changedFiles.slice(0, 50),
+          reviewFeedback: handoffEdgeKind === 'reject' ? prevOutput.slice(0, 600) : undefined,
+          claimedBy: effectiveAgent.adapter === 'file_relay' ? undefined : effectiveAgent.id,
+          claimedAt: effectiveAgent.adapter === 'file_relay' ? undefined : new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+        };
+        upsertRunHandoff(hub, run, handoffRecord, effectiveAgent.config.relayDir);
+      }
+      syncAndSaveRun(hub, run, resumedRelayHandoff ? { allowStatusTransition: true } : undefined);
 
       const initiatorObj = hub.store.getAgent(run.initiatorAgentId);
       const changedFilesStr =
@@ -2543,24 +2646,31 @@ async function executePipeline(
         run.collabMode === 'code_review' ||
         step.id === 'readonly-review';
 
-      appendMessage(hub, run, {
-        runId: run.id,
-        stepId: step.id,
-        round: run.round,
-        fromAgentId: prevSenderId,
-        toAgentId: effectiveAgent.id,
-        role: 'system',
-        content: renderedPrompt,
-        metadata: {
-          kind: 'dispatch',
-          stepName: step.name,
-          adapter: effectiveAgent.adapter,
-          forceReadOnly,
-          executionId: nodeExec.executionId,
-          modelOverride: step.modelOverride,
-          reasoningEffortOverride: step.reasoningEffortOverride,
-        },
-      });
+      const hasExistingDispatchMsg =
+        resumedRelayHandoff &&
+        run.messages.some(
+          (m) => m.metadata?.kind === 'dispatch' && m.metadata?.executionId === nodeExec.executionId
+        );
+      if (!hasExistingDispatchMsg) {
+        appendMessage(hub, run, {
+          runId: run.id,
+          stepId: step.id,
+          round: run.round,
+          fromAgentId: prevSenderId,
+          toAgentId: effectiveAgent.id,
+          role: 'system',
+          content: renderedPrompt,
+          metadata: {
+            kind: 'dispatch',
+            stepName: step.name,
+            adapter: effectiveAgent.adapter,
+            forceReadOnly,
+            executionId: nodeExec.executionId,
+            modelOverride: step.modelOverride,
+            reasoningEffortOverride: step.reasoningEffortOverride,
+          },
+        });
+      }
 
       const preStepReadOnlySnap =
         forceReadOnly && run.workspaceDir
@@ -2586,6 +2696,7 @@ async function executePipeline(
           forceReadOnly,
           sessionId: stepSessionId,
           freshSession: isolatedSession ? true : undefined,
+          handoffId: effectiveAgent.adapter === 'file_relay' ? stepHandoffId : undefined,
           onLog: (stream, text) => {
             hub.appendRunLog(run.id, {
               stepId: step.id,
@@ -2821,24 +2932,43 @@ async function executePipeline(
         recordedAt,
       });
 
+      // Clear waitingSource on in-memory run once file_relay returns so the next step starts clean
+      if (effectiveAgent.adapter === 'file_relay' && run.waitingSource === 'file_relay') {
+        run.waitingSource = undefined;
+        if (run.status === 'waiting_input') {
+          run.status = 'running';
+        }
+      }
+
       // P2.1-C: Mark this step's handoff record submitted/passed/returned on unified relay board
       const activeHo = (run.handoffs || []).find((h) => h.handoffId === stepHandoffId);
       if (activeHo) {
-        activeHo.status =
+        const nextHoStatus =
           step.stepType === 'audit' && verdict === 'REJECT'
             ? 'returned'
             : step.stepType === 'audit' && verdict === 'APPROVE'
               ? 'passed'
               : 'submitted';
-        activeHo.rev += 1;
-        activeHo.submittedAt = recordedAt;
-        activeHo.summary = result.content.slice(0, 600);
-        activeHo.deliverablePaths = latestEvidence.changedFiles.slice(0, 50);
-        if (step.stepType === 'audit') {
-          activeHo.reviewFeedback = result.content.slice(0, 600);
+        const alreadySubmittedByRelay =
+          activeHo.toAdapter === 'file_relay' &&
+          activeHo.status === 'submitted' &&
+          nextHoStatus === 'submitted';
+        if (!alreadySubmittedByRelay) {
+          activeHo.status = nextHoStatus;
+          activeHo.rev += 1;
+          activeHo.submittedAt = activeHo.submittedAt || recordedAt;
+          if (!activeHo.submissionHash) {
+            activeHo.summary = result.content.slice(0, 600);
+          }
+          if (latestEvidence.changedFiles.length > 0 && activeHo.deliverablePaths.length === 0) {
+            activeHo.deliverablePaths = latestEvidence.changedFiles.slice(0, 50);
+          }
+          if (step.stepType === 'audit') {
+            activeHo.reviewFeedback = result.content.slice(0, 600);
+          }
+          activeHo.updatedAt = recordedAt;
+          upsertRunHandoff(hub, run, activeHo, effectiveAgent.config.relayDir);
         }
-        activeHo.updatedAt = recordedAt;
-        upsertRunHandoff(hub, run, activeHo, effectiveAgent.config.relayDir);
       }
 
       appendMessage(hub, run, {
@@ -6390,10 +6520,17 @@ export function recoverHumanGateRunsOnStartup(hub: Hub): void {
   };
 
   for (const r of runs) {
-    // P2.1-C: file_relay crash recovery — waiting_client/ready stays waiting_input honestly;
-    // claimed/working before crash has unknown external outcome -> mark failed, NEVER auto-resend!
+    // P2.1-C: file_relay crash recovery —
+    // - claimed/working before crash has unknown external outcome -> mark failed, NEVER auto-resend!
+    // - waiting_client/ready/returned (never claimed) -> resume waiting + file receipt watcher on SAME handoffId!
+    // - submitted (with saved submittedContent) -> advance once without re-waiting or re-sending!
     if (r.waitingSource === 'file_relay' && r.status === 'waiting_input') {
-      const latestHo = (r.handoffs || []).slice().reverse().find((h) => h.toAdapter === 'file_relay');
+      const latestHo =
+        (r.handoffs || [])
+          .slice()
+          .reverse()
+          .find((h) => h.toAdapter === 'file_relay' && (!r.currentStepId || h.toStepId === r.currentStepId)) ||
+        (r.handoffs || []).slice().reverse().find((h) => h.toAdapter === 'file_relay');
       if (latestHo && latestHo.status === 'working') {
         const updated = structuredClone(r);
         const curHo = (updated.handoffs || []).find((h) => h.handoffId === latestHo.handoffId);
@@ -6413,6 +6550,19 @@ export function recoverHumanGateRunsOnStartup(hub: Hub): void {
           syncRelayBoardFiles(hub.store.dataDir, updated);
         } catch {
           // Leave disk untouched if save fails
+        }
+        continue;
+      }
+      if (
+        latestHo &&
+        (['waiting_client', 'ready', 'returned'].includes(latestHo.status) ||
+          (latestHo.status === 'submitted' && latestHo.submittedContent !== undefined))
+      ) {
+        const pipeline = getRunFrozenPipeline(r);
+        const targetStepId = latestHo.toStepId || r.currentStepId;
+        const stepIdx = pipeline ? pipeline.steps.findIndex((s) => s.id === targetStepId) : -1;
+        if (pipeline && stepIdx >= 0) {
+          launchResume(structuredClone(r), pipeline, stepIdx);
         }
       }
       continue;

@@ -15,6 +15,7 @@ export interface AdapterContext {
   temporaryWriteAccess?: boolean;
   freshSession?: boolean;
   sessionId?: string;
+  handoffId?: string;
   onLog?: (stream: 'stdout' | 'stderr' | 'event' | 'info', text: string) => void;
 }
 
