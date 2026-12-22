@@ -101,6 +101,77 @@ export interface ServerInstance {
 }
 
 const MAX_BODY_BYTES = 10 * 1024 * 1024;
+const MAX_AVATAR_BYTES = 512 * 1024;
+
+function readRawBody(req: IncomingMessage, maxBytes: number): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let total = 0;
+    req.on('data', (chunk: Buffer) => {
+      total += chunk.length;
+      if (total > maxBytes) {
+        reject(new ValidationError(`文件超出大小限制（最大 ${Math.round(maxBytes / 1024)} KB）`, 400, 'avatar_too_large'));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks)));
+    req.on('error', reject);
+  });
+}
+
+function validateAvatarImageBuffer(buf: Buffer): { ext: 'png' | 'jpg' | 'webp'; mime: string } {
+  if (!buf || buf.length === 0) {
+    throw new ValidationError('头像文件内容不能为空', 400, 'avatar_empty');
+  }
+  if (buf.length > MAX_AVATAR_BYTES) {
+    throw new ValidationError('头像图片过大，仅支持 512 KB 以内的 PNG / JPEG / WebP 图片', 400, 'avatar_too_large');
+  }
+  // Strict magic-byte detection (PNG / JPEG / WebP only; rejects SVG, HTML, text, scripts)
+  if (
+    buf.length >= 24 &&
+    buf[0] === 0x89 &&
+    buf[1] === 0x50 &&
+    buf[2] === 0x4e &&
+    buf[3] === 0x47 &&
+    buf[4] === 0x0d &&
+    buf[5] === 0x0a &&
+    buf[6] === 0x1a &&
+    buf[7] === 0x0a
+  ) {
+    return { ext: 'png', mime: 'image/png' };
+  }
+  if (buf.length >= 4 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+    return { ext: 'jpg', mime: 'image/jpeg' };
+  }
+  if (
+    buf.length >= 16 &&
+    buf.subarray(0, 4).toString('ascii') === 'RIFF' &&
+    buf.subarray(8, 12).toString('ascii') === 'WEBP'
+  ) {
+    return { ext: 'webp', mime: 'image/webp' };
+  }
+  throw new ValidationError('仅支持真实 PNG / JPEG / WebP 本地图片（已校验图像文件头）', 400, 'invalid_avatar_image');
+}
+
+function safeAvatarFileBase(agentId: string): string {
+  const clean = path.basename(String(agentId || '').trim()).replace(/[^A-Za-z0-9._-]/g, '_');
+  return clean || 'agent';
+}
+
+function removeAgentAvatarFiles(dataDir: string, agentId: string): void {
+  const dir = path.join(dataDir, 'avatars');
+  const base = safeAvatarFileBase(agentId);
+  for (const ext of ['png', 'jpg', 'webp']) {
+    const p = path.join(dir, `${base}.${ext}`);
+    try {
+      if (fs.existsSync(p)) fs.unlinkSync(p);
+    } catch {
+      // Ignore cleanup race
+    }
+  }
+}
 
 function readJsonBody<T = Record<string, unknown>>(req: IncomingMessage): Promise<T> {
   return new Promise((resolve, reject) => {
@@ -586,6 +657,11 @@ export async function startServer(
         if (!js) return sendText(res, 404, 'web/app.js not found');
         return sendText(res, 200, js, 'application/javascript; charset=utf-8');
       }
+      if (method === 'GET' && pathname === '/ai-avatars.js') {
+        const js = getAssetText('web/ai-avatars.js');
+        if (!js) return sendText(res, 404, 'web/ai-avatars.js not found');
+        return sendText(res, 200, js, 'application/javascript; charset=utf-8');
+      }
       if (method === 'GET' && pathname === '/workflow-canvas.js') {
         const js = getAssetText('web/workflow-canvas.js');
         if (!js) return sendText(res, 404, 'web/workflow-canvas.js not found');
@@ -850,6 +926,83 @@ export async function startServer(
         return sendJson(res, 200, { agent: sanitizeAgentForClient(saved) });
       }
 
+      const agentAvatarMatch = pathname.match(/^\/api\/agents\/([^/]+)\/avatar$/);
+      if (agentAvatarMatch) {
+        const agentId = decodeURIComponent(agentAvatarMatch[1]);
+        const existing = hub.store.getAgent(agentId);
+        if (!existing) return sendJson(res, 404, { error: 'Agent not found' });
+
+        if (method === 'GET') {
+          if (!existing.avatarFile) {
+            return sendJson(res, 404, { error: 'No custom avatar' });
+          }
+          const safeName = path.basename(existing.avatarFile);
+          const avatarPath = path.join(hub.store.dataDir, 'avatars', safeName);
+          if (!fs.existsSync(avatarPath) || fs.lstatSync(avatarPath).isSymbolicLink()) {
+            return sendJson(res, 404, { error: 'Avatar file not found' });
+          }
+          const buf = fs.readFileSync(avatarPath);
+          const info = validateAvatarImageBuffer(buf);
+          res.writeHead(200, {
+            'Content-Type': info.mime,
+            'Cache-Control': 'no-store',
+            'X-Content-Type-Options': 'nosniff',
+          });
+          res.end(buf);
+          return;
+        }
+
+        if (method === 'POST') {
+          const contentType = String(req.headers['content-type'] || '').toLowerCase();
+          let imgBuf: Buffer;
+          if (contentType.includes('application/json')) {
+            const body = await readJsonBody<{ dataBase64?: unknown }>(req);
+            if (typeof body.dataBase64 !== 'string' || !body.dataBase64.trim()) {
+              throw new ValidationError('缺少 dataBase64 图像数据', 400, 'invalid_avatar_image');
+            }
+            const cleaned = body.dataBase64.trim().replace(/^data:[^;]+;base64,/i, '');
+            if (cleaned.length > Math.ceil((MAX_AVATAR_BYTES * 4) / 3) + 64) {
+              throw new ValidationError('头像图片过大，仅支持 512 KB 以内的 PNG / JPEG / WebP 图片', 400, 'avatar_too_large');
+            }
+            imgBuf = Buffer.from(cleaned, 'base64');
+          } else {
+            imgBuf = await readRawBody(req, MAX_AVATAR_BYTES);
+          }
+          const info = validateAvatarImageBuffer(imgBuf);
+          const avatarsDir = path.join(hub.store.dataDir, 'avatars');
+          fs.mkdirSync(avatarsDir, { recursive: true });
+          const fileName = `${safeAvatarFileBase(agentId)}.${info.ext}`;
+          const finalPath = path.join(avatarsDir, fileName);
+          const tmpPath = path.join(avatarsDir, `${fileName}.${crypto.randomBytes(4).toString('hex')}.tmp`);
+          removeAgentAvatarFiles(hub.store.dataDir, agentId);
+          fs.writeFileSync(tmpPath, imgBuf);
+          fs.renameSync(tmpPath, finalPath);
+          const updatedAt = String(Date.now());
+          const updated = hub.store.upsertAgent({
+            ...existing,
+            id: agentId,
+            avatarFile: fileName,
+            avatarUpdatedAt: updatedAt,
+          });
+          broadcastUi('state:snapshot', buildStateSnapshot(req.headers.host));
+          return sendJson(res, 200, {
+            ok: true,
+            agent: sanitizeAgentForClient(updated),
+            avatarUrl: `/api/agents/${encodeURIComponent(agentId)}/avatar?v=${updatedAt}`,
+          });
+        }
+
+        if (method === 'DELETE') {
+          removeAgentAvatarFiles(hub.store.dataDir, agentId);
+          const copy = structuredClone(existing);
+          delete copy.avatarFile;
+          delete copy.avatarUpdatedAt;
+          const updated = hub.store.upsertAgent(copy);
+          broadcastUi('state:snapshot', buildStateSnapshot(req.headers.host));
+          return sendJson(res, 200, { ok: true, agent: sanitizeAgentForClient(updated) });
+        }
+      }
+
       const agentMatch = pathname.match(/^\/api\/agents\/([^/]+)$/);
       if (agentMatch) {
         const agentId = decodeURIComponent(agentMatch[1]);
@@ -861,12 +1014,15 @@ export async function startServer(
             ...existing,
             ...body,
             id: agentId,
+            avatarFile: existing.avatarFile,
+            avatarUpdatedAt: existing.avatarUpdatedAt,
             config: resolveProtectedAgentConfig(hub, body.config ?? {}, existing),
           });
           broadcastUi('state:snapshot', buildStateSnapshot(req.headers.host));
           return sendJson(res, 200, { agent: sanitizeAgentForClient(updated) });
         }
         if (method === 'DELETE') {
+          removeAgentAvatarFiles(hub.store.dataDir, agentId);
           const deleted = hub.store.deleteAgent(agentId);
           broadcastUi('state:snapshot', buildStateSnapshot(req.headers.host));
           return sendJson(res, deleted ? 200 : 404, { ok: deleted });

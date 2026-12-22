@@ -306,11 +306,49 @@ class HeadlessBrowser {
   async goto(url) {
     await this.send('Page.navigate', { url });
     await waitUntil(
-      () => this.eval(`document.readyState === 'complete' && typeof window.appUI === 'object' && typeof window.createWorkflowCanvasController === 'function'`),
+      () =>
+        this.eval(
+          `document.readyState === 'complete' && typeof window.appUI === 'object' && typeof window.createWorkflowCanvasController === 'function' && typeof window.aiAvatars === 'object'`
+        ),
       'app scripts ready',
       15000,
       120
     );
+  }
+
+  async setViewport(width, height) {
+    await this.send('Emulation.setDeviceMetricsOverride', {
+      width,
+      height,
+      deviceScaleFactor: 1,
+      mobile: false,
+    });
+  }
+
+  async mouseMove(x, y, buttons = 0) {
+    await this.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, buttons });
+  }
+
+  async mouseDown(x, y, button = 'left') {
+    await this.send('Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button, buttons: 1, clickCount: 1 });
+  }
+
+  async mouseUp(x, y, button = 'left') {
+    await this.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button, buttons: 0, clickCount: 1 });
+  }
+
+  async wheel(x, y, deltaY) {
+    await this.send('Input.dispatchMouseEvent', { type: 'mouseWheel', x, y, deltaX: 0, deltaY });
+  }
+
+  async pressEscape() {
+    await this.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
+    await this.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
+  }
+
+  async screenshot(outPath) {
+    const { data } = await this.send('Page.captureScreenshot', { format: 'png' });
+    fs.writeFileSync(outPath, Buffer.from(data, 'base64'));
   }
 
   async reload() {
@@ -584,6 +622,7 @@ async function main() {
       assert.equal(browser.externalRequests.length, 0, `External requests detected: ${browser.externalRequests.join(', ')}`);
       const assetUrls = Array.from(browser.loadedAssets.keys());
       assert.ok(assetUrls.some((u) => new URL(u).pathname === '/app.js' && browser.loadedAssets.get(u) === 200), `app.js must load 200 (got ${assetUrls.join(', ')})`);
+      assert.ok(assetUrls.some((u) => new URL(u).pathname === '/ai-avatars.js' && browser.loadedAssets.get(u) === 200), 'ai-avatars.js must load 200');
       assert.ok(assetUrls.some((u) => new URL(u).pathname === '/workflow-canvas.js' && browser.loadedAssets.get(u) === 200), 'workflow-canvas.js must load 200');
       assert.ok(assetUrls.some((u) => new URL(u).pathname === '/styles.css' && browser.loadedAssets.get(u) === 200), 'styles.css must load 200');
 
@@ -1238,6 +1277,242 @@ export { claimRelayHandoff, submitRelayHandoff } from ${JSON.stringify(path.join
       rmDirSafe(tmpCompileDir);
       rmDirSafe(dataDir);
       rmDirSafe(wsDir);
+    }
+  });
+
+  // --------------------------------------------------------------------------
+  // Test 4: Real pointer drag & drop, anime avatars, custom local PNG/JPG/WebP upload/reset,
+  //         pointer-accurate drop, alignment helper lines, pan/wheel zoom, Escape cancel,
+  //         reduced-motion, 1366x768 layout non-overlap, & temp screenshots (outside repo)
+  // --------------------------------------------------------------------------
+  await test('Headless real pointer drag, anime & custom local avatars, snap/guides, pan/zoom, Escape cancel, reduced motion (1366x768)', async () => {
+    const dataDir = makeTempDir('comb-p21d-drag-data-');
+    const shotsDir = makeTempDir('comb-p21d-shots-');
+    const hubProc = spawnHub(dataDir);
+    const browser = new HeadlessBrowser(browserBin);
+    try {
+      const baseUrl = await waitForUrl(hubProc);
+      for (const [id, name] of [
+        ['qa-codex', 'Codex'],
+        ['qa-gemini', 'Gemini'],
+        ['qa-claude', 'Claude'],
+        ['qa-deepseek', 'DeepSeek'],
+        ['qa-custom', 'MyBot'],
+      ]) {
+        const r = await apiJson(baseUrl, '/api/agents', {
+          method: 'POST',
+          body: JSON.stringify({ id, name, role: '开发工程师', adapter: 'file_relay', config: { cliTimeoutSec: 60 } }),
+        });
+        assert.ok(r.status === 200 || r.status === 201);
+      }
+
+      // Custom local avatar API validation: reject SVG/text/oversized (400), accept real PNG/JPEG/WebP (200), persist & reset
+      const tinyPng = Buffer.from(
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+        'base64'
+      );
+      const tinyJpg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0xff, 0xd9]);
+      const tinyWebp = Buffer.concat([Buffer.from('RIFF'), Buffer.from([0x10, 0, 0, 0]), Buffer.from('WEBPVP8 '), Buffer.alloc(8)]);
+
+      const badSvg = await apiJson(baseUrl, '/api/agents/qa-codex/avatar', {
+        method: 'POST',
+        body: JSON.stringify({ dataBase64: Buffer.from('<svg><script>alert(1)</script></svg>').toString('base64') }),
+      });
+      assert.equal(badSvg.status, 400, 'SVG/script payload must be rejected 400');
+
+      const tooBig = await apiJson(baseUrl, '/api/agents/qa-codex/avatar', {
+        method: 'POST',
+        body: JSON.stringify({ dataBase64: Buffer.concat([tinyPng, Buffer.alloc(520 * 1024)]).toString('base64') }),
+      });
+      assert.equal(tooBig.status, 400, 'Oversized >512KB image must be rejected 400');
+
+      for (const [label, buf, mime] of [
+        ['png', tinyPng, 'image/png'],
+        ['jpg', tinyJpg, 'image/jpeg'],
+        ['webp', tinyWebp, 'image/webp'],
+      ]) {
+        const up = await apiJson(baseUrl, '/api/agents/qa-custom/avatar', {
+          method: 'POST',
+          body: JSON.stringify({ dataBase64: buf.toString('base64') }),
+        });
+        assert.equal(up.status, 200, `upload ${label}: ${JSON.stringify(up.data)}`);
+        const getRes = await fetch(`${baseUrl}/api/agents/qa-custom/avatar`);
+        assert.equal(getRes.status, 200);
+        assert.equal(getRes.headers.get('content-type'), mime);
+        assert.equal(getRes.headers.get('x-content-type-options'), 'nosniff');
+      }
+      // Reset custom avatar cleanly
+      const delRes = await apiJson(baseUrl, '/api/agents/qa-custom/avatar', { method: 'DELETE' });
+      assert.equal(delRes.status, 200);
+      const afterDel = await fetch(`${baseUrl}/api/agents/qa-custom/avatar`);
+      assert.equal(afterDel.status, 404, 'Deleted avatar must return 404');
+
+      // Upload real PNG for qa-claude to verify browser display + reload + reset
+      const upClaude = await apiJson(baseUrl, '/api/agents/qa-claude/avatar', {
+        method: 'POST',
+        body: JSON.stringify({ dataBase64: tinyPng.toString('base64') }),
+      });
+      assert.equal(upClaude.status, 200);
+
+      await browser.launch(baseUrl);
+      await browser.setViewport(1366, 768);
+      await browser.goto(`${baseUrl}/#/workflows`);
+      await browser.waitForSelector('#createCanvasWorkflowBtn');
+      await browser.eval(`Array.from(document.querySelectorAll('.wf-quickstart-card')).find(b => b.innerText.includes('空白画布')).click()`);
+      await browser.waitForSelector('#wfcOverlayRoot');
+      await new Promise((r) => setTimeout(r, 450));
+      await browser.screenshot(path.join(shotsDir, '01-blank-1366x768.png'));
+
+      // Check 5 distinct original anime personas & custom local PNG avatar in left sidebar
+      const personas = await browser.eval(`Array.from(document.querySelectorAll('.wfc-member-btn')).map(b => ({
+        id: b.dataset.agentId,
+        persona: b.querySelector('.ai-avatar-wrap')?.dataset.persona,
+        custom: b.querySelector('.ai-avatar-wrap')?.dataset.customAvatar,
+        src: b.querySelector('.ai-avatar-img')?.getAttribute('src') || ''
+      }))`);
+      const byId = Object.fromEntries(personas.map((x) => [x.id, x]));
+      assert.equal(byId['qa-codex'].persona, 'codex');
+      assert.equal(byId['qa-gemini'].persona, 'gemini');
+      assert.equal(byId['qa-claude'].persona, 'claude');
+      assert.equal(byId['qa-claude'].custom, '1');
+      assert.ok(byId['qa-claude'].src.startsWith('/api/agents/qa-claude/avatar'));
+      assert.equal(byId['qa-deepseek'].persona, 'deepseek');
+      assert.equal(byId['qa-custom'].persona, 'generic');
+      assert.ok(byId['qa-codex'].src.startsWith('data:image/svg+xml'));
+      assert.notEqual(byId['qa-codex'].src, byId['qa-gemini'].src);
+      assert.notEqual(byId['qa-gemini'].src, byId['qa-deepseek'].src);
+
+      // Verify right inspector starts collapsed for concise 1366x768 workspace
+      assert.equal(await browser.eval(`Boolean(document.getElementById('wfcInspector'))`), false, 'Inspector should start collapsed on blank canvas');
+
+      const getRect = (sel) =>
+        browser.eval(`(() => { const el = document.querySelector(${JSON.stringify(sel)}); if (!el) return null; const r = el.getBoundingClientRect(); return { x: r.x, y: r.y, w: r.width, h: r.height, cx: r.x + r.width/2, cy: r.y + r.height/2 }; })()`);
+
+      async function realDragMember(agentId, tx, ty, opts = {}) {
+        const m = await getRect(`.wfc-member-btn[data-agent-id="${agentId}"]`);
+        assert.ok(m, `Member button ${agentId} must exist`);
+        await browser.mouseMove(m.cx, m.cy, 0);
+        await browser.mouseDown(m.cx, m.cy);
+        const steps = 16;
+        for (let i = 1; i <= steps; i++) {
+          const px = Math.round(m.cx + ((tx - m.cx) * i) / steps);
+          const py = Math.round(m.cy + ((ty - m.cy) * i) / steps);
+          await browser.mouseMove(px, py, 1);
+        }
+        await browser.mouseMove(tx + 1, ty + 1, 1);
+        await new Promise((r) => setTimeout(r, 120));
+        const midInfo = await browser.eval(`({
+          hasGhost: Boolean(document.getElementById('wfcDragGhost')),
+          hasPreview: Boolean(document.getElementById('wfcDropPreview')),
+          hasDropTarget: Boolean(document.querySelector('#wfcStage .wfc-node.drop-target')),
+          hasHelper: Boolean(document.querySelector('#wfcStage .wfc-helper-line')),
+        })`);
+        if (opts.shot) await browser.screenshot(path.join(shotsDir, opts.shot));
+        if (opts.escape) await browser.pressEscape();
+        await browser.mouseUp(tx, ty);
+        await new Promise((r) => setTimeout(r, 250));
+        return midInfo;
+      }
+
+      // 1) Drag Codex to blank canvas center-bottom (same coordinates as Codex D-QA/drag.mjs!)
+      const wrap = await getRect('#wfcStageWrap');
+      const targetX = Math.round(wrap.x + wrap.w * 0.47);
+      const targetY = Math.round(wrap.y + wrap.h * 0.65);
+      const dragMid = await realDragMember('qa-codex', targetX, targetY, { shot: '02-drag-moving-ghost.png' });
+      assert.equal(dragMid.hasGhost, true, 'Floating drag ghost must appear while dragging');
+      assert.equal(dragMid.hasPreview, true, 'Blank-area drop preview must appear while dragging');
+      await browser.screenshot(path.join(shotsDir, '03-dropped-codex.png'));
+
+      assert.equal(await browser.eval(`document.querySelectorAll('#wfcStage .wfc-node').length`), 3, 'Should have start + end + 1 dropped node');
+      const placed = await browser.eval(`(() => {
+        const el = Array.from(document.querySelectorAll('#wfcStage .wfc-node')).find(n => !n.classList.contains('start') && !n.classList.contains('end'));
+        const r = el.getBoundingClientRect();
+        return { id: el.dataset.nodeId, text: el.innerText.trim(), cx: r.x + r.width/2, cy: r.y + r.height/2, left: parseInt(el.style.left, 10), top: parseInt(el.style.top, 10) };
+      })()`);
+      assert.match(placed.text, /Codex/i);
+      assert.ok(Math.abs(placed.cx - targetX) < 35 && Math.abs(placed.cy - targetY) < 35, `Pointer-accurate drop failed: offset dx=${Math.round(placed.cx - targetX)}, dy=${Math.round(placed.cy - targetY)}`);
+      assert.equal(placed.left % 20, 0, `Dropped x=${placed.left} must snap to 20px grid`);
+
+      // Auto-connect & wait for live validation banner to collapse so layout coords are settled
+      await browser.eval(`window.workflowCanvas.autoConnect()`);
+      await waitUntil(
+        () => browser.eval(`document.getElementById('wfcValidateBadge')?.innerText?.includes('校验通过（1 步）') && document.getElementById('wfcValidationBox')?.classList.contains('hidden')`),
+        'validation pass 1 step after autoConnect'
+      );
+      const edgesBefore = await browser.eval(`document.querySelectorAll('#wfcStage .wfc-edge').length`);
+      assert.equal(edgesBefore, 2);
+
+      // 2) Drag Gemini onto existing Codex node -> highlight + replace, preserve edges, NO "Codex" leftover
+      const nodeRect = await getRect(`.wfc-node[data-node-id="${placed.id}"]`);
+      const repMid = await realDragMember('qa-gemini', nodeRect.cx, nodeRect.cy, { shot: '04-drag-replace-hover.png' });
+      assert.equal(repMid.hasDropTarget, true, 'Hovering replaceable node must highlight drop-target');
+      assert.equal(await browser.eval(`document.querySelectorAll('#wfcStage .wfc-node').length`), 3);
+      assert.equal(await browser.eval(`document.querySelectorAll('#wfcStage .wfc-edge').length`), edgesBefore, 'Replacement must preserve all edges');
+      const afterRepText = await browser.eval(`document.querySelector('.wfc-node[data-node-id="${placed.id}"]').innerText`);
+      assert.match(afterRepText, /Gemini/i);
+      assert.ok(!/Codex/i.test(afterRepText), `Replaced node must NOT keep old member name: ${afterRepText}`);
+
+      // Undo restores Codex cleanly
+      await browser.eval(`window.workflowCanvas.undo()`);
+      const afterUndoText = await browser.eval(`document.querySelector('.wfc-node[data-node-id="${placed.id}"]').innerText`);
+      assert.match(afterUndoText, /Codex/i);
+
+      // 3) Drag Claude & cancel with Escape -> 0 ghost, 0 added nodes
+      await realDragMember('qa-claude', targetX, targetY - 90, { escape: true, shot: '05-drag-escape-cancel.png' });
+      assert.equal(await browser.eval(`document.querySelectorAll('#wfcStage .wfc-node').length`), 3, 'Escape cancel must not add node');
+      assert.equal(await browser.eval(`Boolean(document.getElementById('wfcDragGhost') || document.getElementById('wfcDropPreview'))`), false, 'No residual ghost after Escape');
+
+      // 4) Drag DeepSeek under prefers-reduced-motion: reduce -> replaces cleanly with animations disabled
+      await browser.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'reduce' }] });
+      const nodeRect2 = await getRect(`.wfc-node[data-node-id="${placed.id}"]`);
+      await realDragMember('qa-deepseek', nodeRect2.cx, nodeRect2.cy);
+      const afterDsText = await browser.eval(`document.querySelector('.wfc-node[data-node-id="${placed.id}"]').innerText`);
+      assert.match(afterDsText, /DeepSeek/i);
+      const animName = await browser.eval(`getComputedStyle(document.querySelector('.wfc-node[data-node-id="${placed.id}"]')).animationName`);
+      assert.equal(animName, 'none', 'prefers-reduced-motion must disable drop animation');
+
+      // 5) Wheel zoom + blank-area pan + drag node alignment helper lines
+      await browser.wheel(wrap.cx, wrap.cy, -120); // zoom in to 110%
+      const zoomText = await browser.eval(`document.querySelector('.wfc-float-bar').innerText`);
+      assert.ok(zoomText.includes('110%'), `Wheel zoom should change to 110%, got ${zoomText}`);
+
+      // Pan blank canvas
+      const panStartX = wrap.x + 120;
+      const panStartY = wrap.y + 80;
+      await browser.mouseMove(panStartX, panStartY);
+      await browser.mouseDown(panStartX, panStartY);
+      await browser.mouseMove(panStartX - 60, panStartY - 40, 1);
+      await browser.mouseUp(panStartX - 60, panStartY - 40);
+
+      // Drag existing node to align horizontally with __start__ (y=180) and verify helper line appears
+      const startRect = await getRect(`.wfc-node[data-node-id="__start__"]`);
+      const moveNodeRect = await getRect(`.wfc-node[data-node-id="${placed.id}"]`);
+      await browser.mouseMove(moveNodeRect.cx, moveNodeRect.cy);
+      await browser.mouseDown(moveNodeRect.cx, moveNodeRect.cy);
+      await browser.mouseMove(moveNodeRect.cx, startRect.cy, 1);
+      const helperShown = await browser.eval(`Boolean(document.querySelector('#wfcStage .wfc-helper-line'))`);
+      assert.equal(helperShown, true, 'Alignment helper line must appear when aligning with sibling node');
+      await browser.mouseUp(moveNodeRect.cx, startRect.cy);
+      assert.equal(await browser.eval(`Boolean(document.querySelector('#wfcStage .wfc-helper-line'))`), false, 'Helper lines must clear on mouseup');
+
+      // Reset Claude avatar in UI via inspector/API & screenshot final state
+      await browser.eval(`window.workflowCanvas.resetAvatar('qa-claude')`);
+      await waitUntil(() => browser.eval(`document.querySelector('.wfc-member-btn[data-agent-id="qa-claude"] .ai-avatar-wrap')?.dataset.customAvatar === '0'`), 'qa-claude avatar reset to default');
+      await browser.screenshot(path.join(shotsDir, '06-final-1366x768.png'));
+
+      assert.equal(browser.consoleErrors.length, 0, `Console errors: ${browser.consoleErrors.join('; ')}`);
+      assert.equal(browser.pageErrors.length, 0, `Page errors: ${browser.pageErrors.join('; ')}`);
+      assert.equal(browser.externalRequests.length, 0, `External requests: ${browser.externalRequests.join('; ')}`);
+      assert.equal(browser.httpErrors.length, 0, `Unexpected HTTP errors: ${browser.httpErrors.join('; ')}`);
+      console.log(`[P2.1-D] Temp screenshots saved to: ${shotsDir}`);
+    } finally {
+      await browser.close();
+      await stopHub(hubProc);
+      rmDirSafe(dataDir);
+      // Keep temp screenshots directory outside repo for optional inspection unless KEEP_P21D_SHOTS=0
+      if (process.env.KEEP_P21D_SHOTS === '0') {
+        rmDirSafe(shotsDir);
+      }
     }
   });
 

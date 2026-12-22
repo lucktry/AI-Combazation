@@ -3957,7 +3957,7 @@
                 <div class="card agent-card">
                   <div class="agent-card-head">
                     <div style="display:flex;align-items:center;gap:11px;min-width:0;">
-                      <div class="chat-avatar" style="background:${escapeHtml(agent.color || '#3b82f6')};width:40px;height:40px;font-size:13px;">${escapeHtml(agentMonogram(agent))}</div>
+                      ${window.aiAvatars ? window.aiAvatars.renderAvatarHtml(agent, { size: 42 }) : `<div class="chat-avatar" style="background:${escapeHtml(agent.color || '#3b82f6')};width:40px;height:40px;font-size:13px;">${escapeHtml(agentMonogram(agent))}</div>`}
                       <div style="min-width:0;">
                         <div style="font-weight:650;font-size:15.5px;" class="truncate">${escapeHtml(agent.name)}</div>
                         <div style="display:flex;align-items:center;gap:6px;margin-top:2px;">
@@ -4022,6 +4022,15 @@
                       ${icon('zap', 'svg-icon-sm')}<span>${isTesting ? '正在验证连接...' : '测试连接'}</span>
                     </button>
                     <button class="btn btn-secondary btn-sm" onclick="window.appUI.openAgentModal(${jsArg(agent.id)})">${icon('edit', 'svg-icon-sm')}<span>编辑配置</span></button>
+                    <label class="btn btn-secondary btn-sm" style="cursor:pointer;margin:0;" title="上传本地 PNG/JPEG/WebP 自定义头像（≤512KB）">
+                      <span>换头像</span>
+                      <input type="file" accept="image/png,image/jpeg,image/webp" style="display:none;" onchange="window.appUI.uploadAgentAvatar(${jsArg(agent.id)}, this)" />
+                    </label>
+                    ${
+                      agent.avatarFile
+                        ? `<button class="btn btn-ghost btn-sm" onclick="window.appUI.resetAgentAvatar(${jsArg(agent.id)})">恢复默认头像</button>`
+                        : ''
+                    }
                     <button class="btn btn-secondary btn-sm" onclick="window.appUI.cloneAgentAsNewRole(${jsArg(agent.id)})">${icon('plus', 'svg-icon-sm')}<span>同客户端新增角色</span></button>
                     ${
                       mappedClientId
@@ -7643,6 +7652,10 @@
             await refreshStateSilent();
             renderCurrentPage();
           },
+          onAgentsChanged: async () => {
+            await refreshStateSilent();
+            renderCurrentPage();
+          },
           onUseInHome: (savedId) => {
             this.usePipelineInHome(savedId);
           },
@@ -7654,6 +7667,44 @@
       }
       const pl = pipelineId ? state.pipelines.find((p) => p.id === pipelineId) || null : null;
       await window.workflowCanvas.open(pl, preset);
+    },
+
+    async uploadAgentAvatar(agentId, inputEl) {
+      const file = inputEl?.files?.[0];
+      if (!file) return;
+      if (file.size > 512 * 1024) {
+        showToast('头像图片不能超过 512 KB', 'error');
+        inputEl.value = '';
+        return;
+      }
+      try {
+        const buf = await file.arrayBuffer();
+        const bytes = new Uint8Array(buf);
+        let bin = '';
+        for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+        await api(`/api/agents/${encodeURIComponent(agentId)}/avatar`, {
+          method: 'POST',
+          body: JSON.stringify({ dataBase64: btoa(bin) }),
+        });
+        await refreshStateSilent();
+        renderCurrentPage();
+        showToast('已保存本地自定义头像', 'success');
+      } catch (err) {
+        showToast(err.message || '头像上传失败', 'error');
+      } finally {
+        if (inputEl) inputEl.value = '';
+      }
+    },
+
+    async resetAgentAvatar(agentId) {
+      try {
+        await api(`/api/agents/${encodeURIComponent(agentId)}/avatar`, { method: 'DELETE' });
+        await refreshStateSilent();
+        renderCurrentPage();
+        showToast('已恢复默认原创拟人头像', 'success');
+      } catch (err) {
+        showToast(err.message || '恢复默认头像失败', 'error');
+      }
     },
 
     applyAgentQuickPreset(presetId) {
@@ -9421,6 +9472,10 @@
         ],
         toast: showToast,
         onSaved: async () => {
+          await refreshStateSilent();
+          renderCurrentPage();
+        },
+        onAgentsChanged: async () => {
           await refreshStateSilent();
           renderCurrentPage();
         },

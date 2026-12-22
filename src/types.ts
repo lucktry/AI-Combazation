@@ -218,6 +218,8 @@ export interface AgentConfig {
   role: string;
   color: string;
   avatar: string;
+  avatarFile?: string;
+  avatarUpdatedAt?: string;
   adapter: AdapterType;
   systemPrompt: string;
   config: AgentAdapterConfig;

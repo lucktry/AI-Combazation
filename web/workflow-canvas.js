@@ -1,9 +1,23 @@
 /* ==========================================================================
-   AI Combazation P2.1-C — Native HTML+SVG 3-Pane Workflow Canvas Editor
+   AI Combazation P2.1-D — Native HTML+SVG 3-Pane Workflow Canvas Editor
    Zero external dependencies. Keeps legacy openPipelineEditorModal intact.
+   Supports:
+    - Original offline anime AI persona avatars + custom local PNG/JPG/WebP upload/reset
+    - Pointer-based drag & drop from sidebar (pointer-accurate drop, node replacement,
+      floating avatar ghost, Escape/invalid cancel, drop bounce, reduced motion)
+    - Blank-area panning, pointer-anchored wheel zoom (50%-200%), 20px grid snap,
+      and +-8px alignment helper lines
+    - Concise 1366x768 layout with collapsible right inspector & live HTTP 200 validation
    ========================================================================== */
 (function () {
   'use strict';
+
+  const GRID_SIZE = 20;
+  const SNAP_THRESHOLD = 8;
+  const NODE_W = 196;
+  const NODE_H = 82;
+  const ENDPOINT_W = 110;
+  const ENDPOINT_H = 50;
 
   const KIND_META = {
     start: { label: '开始', sub: '任务入口', badge: 'badge-muted', color: 'var(--text-subtle)' },
@@ -58,6 +72,25 @@
     return JSON.parse(JSON.stringify(v));
   }
 
+  function snapGrid(v) {
+    return Math.max(20, Math.round(v / GRID_SIZE) * GRID_SIZE);
+  }
+
+  function nodeDims(node) {
+    if (node && (node.kind === 'start' || node.kind === 'end')) {
+      return { w: ENDPOINT_W, h: ENDPOINT_H };
+    }
+    return { w: NODE_W, h: NODE_H };
+  }
+
+  function avatarHtml(agent, size = 32, extraClass = '') {
+    if (window.aiAvatars && typeof window.aiAvatars.renderAvatarHtml === 'function') {
+      return window.aiAvatars.renderAvatarHtml(agent, { size, className: extraClass });
+    }
+    const initials = esc(String(agent?.name || 'AI').slice(0, 2));
+    return `<span class="ai-avatar-wrap ${extraClass}" style="width:${size}px;height:${size}px;display:inline-flex;align-items:center;justify-content:center;font-weight:700;font-size:12px;">${initials}</span>`;
+  }
+
   function makeDefaultGraphFromAgents(preset, agents) {
     const dev = agents.find((a) => a.adapter === 'cli' && a.config?.cliPreset === 'dsh') || agents[0];
     const aud = agents.find((a) => a.adapter === 'cli' && a.config?.cliPreset === 'codex') || agents[1] || agents[0];
@@ -76,7 +109,7 @@
           viewport: { x: 0, y: 0, zoom: 1 },
           nodes: [
             { id: '__start__', kind: 'start', name: '开始', position: { x: 60, y: 180 } },
-            { id: '__end__', kind: 'end', name: '交付完成', position: { x: 560, y: 180 } },
+            { id: '__end__', kind: 'end', name: '交付完成', position: { x: 600, y: 180 } },
           ],
           edges: [],
         },
@@ -93,9 +126,9 @@
           viewport: { x: 0, y: 0, zoom: 1 },
           nodes: [
             { id: '__start__', kind: 'start', name: '开始', position: { x: 40, y: 160 } },
-            { id: 'dev', kind: 'work', name: '执行开发', position: { x: 210, y: 160 }, agentId: devId, bindingMode: devId ? 'fixed' : 'role', roleSlot: 'developer', promptTemplate: '请完成任务并说明改动摘要：\n{{input}}' },
-            { id: 'review', kind: 'audit', name: '复验审查', position: { x: 460, y: 160 }, agentId: relayId, bindingMode: relayId ? 'fixed' : 'role', roleSlot: 'auditor', maxRounds: 3, promptTemplate: '请审查改动并在首行输出 [VERDICT: APPROVE] 或 [VERDICT: REJECT]：\n{{prev_output}}' },
-            { id: '__end__', kind: 'end', name: '验收通过', position: { x: 720, y: 160 } },
+            { id: 'dev', kind: 'work', name: '执行开发', position: { x: 220, y: 160 }, agentId: devId, bindingMode: devId ? 'fixed' : 'role', roleSlot: 'developer', promptTemplate: '请完成任务并说明改动摘要：\n{{input}}' },
+            { id: 'review', kind: 'audit', name: '复验审查', position: { x: 480, y: 160 }, agentId: relayId, bindingMode: relayId ? 'fixed' : 'role', roleSlot: 'auditor', maxRounds: 3, promptTemplate: '请审查改动并在首行输出 [VERDICT: APPROVE] 或 [VERDICT: REJECT]：\n{{prev_output}}' },
+            { id: '__end__', kind: 'end', name: '验收通过', position: { x: 740, y: 160 } },
           ],
           edges: [
             { id: 'e0', source: '__start__', sourcePort: 'out', target: 'dev', targetPort: 'in' },
@@ -116,11 +149,11 @@
           schemaVersion: 1,
           viewport: { x: 0, y: 0, zoom: 1 },
           nodes: [
-            { id: '__start__', kind: 'start', name: '开始', position: { x: 30, y: 160 } },
-            { id: 'dev', kind: 'work', name: '开发实现', position: { x: 180, y: 160 }, agentId: devId, bindingMode: 'role', roleSlot: 'developer', promptTemplate: '需求：\n{{input}}\n{{#if last_audit}}\n退回意见：\n{{last_audit}}\n{{/if}}' },
-            { id: 'audit', kind: 'audit', name: '复验审计', position: { x: 420, y: 160 }, agentId: audId, bindingMode: 'role', roleSlot: 'auditor', maxRounds: 3, promptTemplate: '请审查改动，首行输出 [VERDICT: APPROVE] 或 [VERDICT: REJECT]：\n{{prev_output}}' },
-            { id: 'gate', kind: 'human_gate', name: '人工批准', position: { x: 660, y: 160 }, maxRounds: 3, promptTemplate: '确认成果与验收结论后批准交付' },
-            { id: '__end__', kind: 'end', name: '交付完成', position: { x: 900, y: 160 } },
+            { id: '__start__', kind: 'start', name: '开始', position: { x: 40, y: 160 } },
+            { id: 'dev', kind: 'work', name: '开发实现', position: { x: 200, y: 160 }, agentId: devId, bindingMode: 'role', roleSlot: 'developer', promptTemplate: '需求：\n{{input}}\n{{#if last_audit}}\n退回意见：\n{{last_audit}}\n{{/if}}' },
+            { id: 'audit', kind: 'audit', name: '复验审计', position: { x: 440, y: 160 }, agentId: audId, bindingMode: 'role', roleSlot: 'auditor', maxRounds: 3, promptTemplate: '请审查改动，首行输出 [VERDICT: APPROVE] 或 [VERDICT: REJECT]：\n{{prev_output}}' },
+            { id: 'gate', kind: 'human_gate', name: '人工批准', position: { x: 680, y: 160 }, maxRounds: 3, promptTemplate: '确认成果与验收结论后批准交付' },
+            { id: '__end__', kind: 'end', name: '交付完成', position: { x: 920, y: 160 } },
           ],
           edges: [
             { id: 'e0', source: '__start__', sourcePort: 'out', target: 'dev', targetPort: 'in' },
@@ -134,7 +167,7 @@
       };
     }
 
-    // Default: dev_audit (双 AI 开发与复验)
+    // Default: dev_audit
     return {
       name: '双 AI 开发与复验',
       purpose: 'code_dev',
@@ -159,17 +192,18 @@
   }
 
   function createController(opts) {
-    const { api, getAgents, getRoles, toast, onSaved, onUseInHome } = opts;
-    let ctx = null; // active canvas editor state
+    const { api, getAgents, getRoles, toast, onSaved, onUseInHome, onAgentsChanged } = opts;
+    let ctx = null;
     let validateTimer = null;
-    let dragState = null;
-    let draggingMemberId = null;
+    let dragState = null; // existing node move drag
+    let panState = null; // blank-area pan
+    let memberDrag = null; // pointer-based sidebar member drag
 
     function pushHistory() {
       if (!ctx) return;
       ctx.history = ctx.history.slice(0, ctx.historyIdx + 1);
       ctx.history.push(clone(ctx.graph));
-      if (ctx.history.length > 30) ctx.history.shift();
+      if (ctx.history.length > 40) ctx.history.shift();
       ctx.historyIdx = ctx.history.length - 1;
     }
 
@@ -204,7 +238,7 @@
           ctx.validation = { valid: false, errors: [err.message || '图校验未通过'], count: 0 };
         }
         updateValidationBadge();
-      }, 220);
+      }, 200);
     }
 
     function updateValidationBadge() {
@@ -238,6 +272,10 @@
       return ctx?.graph.edges.find((e) => e.id === id);
     }
 
+    function getAgentById(agentId) {
+      return getAgents().find((a) => a.id === agentId) || null;
+    }
+
     function uniqueNodeId(base) {
       const clean = String(base || 'node').toLowerCase().replace(/[^a-z0-9_-]/g, '').slice(0, 14) || 'node';
       let id = clean;
@@ -253,7 +291,7 @@
     }
 
     function agentName(agentId) {
-      const ag = getAgents().find((a) => a.id === agentId);
+      const ag = getAgentById(agentId);
       return ag ? ag.name : agentId || '未指派';
     }
 
@@ -276,8 +314,7 @@
     function portPos(node, side) {
       const x = Number(node.position?.x) || 0;
       const y = Number(node.position?.y) || 0;
-      const w = node.kind === 'start' || node.kind === 'end' ? 110 : 186;
-      const h = node.kind === 'start' || node.kind === 'end' ? 50 : 78;
+      const { w, h } = nodeDims(node);
       if (side === 'in') return { x, y: y + h / 2 };
       if (side === 'reject') return { x: x + w / 2, y: y + h };
       return { x: x + w, y: y + h / 2 };
@@ -288,8 +325,8 @@
       let maxY = 900;
       if (ctx?.graph?.nodes) {
         for (const n of ctx.graph.nodes) {
-          const x = (Number(n.position?.x) || 0) + 220;
-          const y = (Number(n.position?.y) || 0) + 180;
+          const x = (Number(n.position?.x) || 0) + 240;
+          const y = (Number(n.position?.y) || 0) + 200;
           if (x + 360 > maxX) maxX = x + 360;
           if (y + 260 > maxY) maxY = y + 260;
         }
@@ -299,6 +336,91 @@
         if (ctx.connecting.my + 200 > maxY) maxY = Math.ceil(ctx.connecting.my + 200);
       }
       return { w: Math.ceil(maxX), h: Math.ceil(maxY) };
+    }
+
+    // Alignment helper lines (+-8px snap against sibling nodes' centers/edges)
+    function findAlignments(rawX, rawY, w, h, excludeNodeId) {
+      let x = rawX;
+      let y = rawY;
+      let guideX = null;
+      let guideY = null;
+      if (!ctx?.graph?.nodes) return { x, y, guideX, guideY };
+      let bestDx = SNAP_THRESHOLD + 1;
+      let bestDy = SNAP_THRESHOLD + 1;
+      const cx = rawX + w / 2;
+      const cy = rawY + h / 2;
+
+      for (const n of ctx.graph.nodes) {
+        if (n.id === excludeNodeId) continue;
+        const nx = Number(n.position?.x) || 0;
+        const ny = Number(n.position?.y) || 0;
+        const nd = nodeDims(n);
+        const ncx = nx + nd.w / 2;
+        const ncy = ny + nd.h / 2;
+
+        // Vertical guide (X alignment: left-to-left or center-to-center)
+        const dLeft = Math.abs(rawX - nx);
+        if (dLeft < bestDx) {
+          bestDx = dLeft;
+          x = nx;
+          guideX = nx;
+        }
+        const dCx = Math.abs(cx - ncx);
+        if (dCx < bestDx) {
+          bestDx = dCx;
+          x = Math.round(ncx - w / 2);
+          guideX = ncx;
+        }
+
+        // Horizontal guide (Y alignment: top-to-top or center-to-center)
+        const dTop = Math.abs(rawY - ny);
+        if (dTop < bestDy) {
+          bestDy = dTop;
+          y = ny;
+          guideY = ny;
+        }
+        const dCy = Math.abs(cy - ncy);
+        if (dCy < bestDy) {
+          bestDy = dCy;
+          y = Math.round(ncy - h / 2);
+          guideY = ncy;
+        }
+      }
+      return { x: Math.max(10, x), y: Math.max(10, y), guideX, guideY };
+    }
+
+    function showHelperLines(guideX, guideY) {
+      const stage = document.getElementById('wfcStage');
+      if (!stage) return;
+      let lx = document.getElementById('wfcHelperLineY');
+      let ly = document.getElementById('wfcHelperLineX');
+      if (guideX !== null && guideX !== undefined) {
+        if (!lx) {
+          lx = document.createElement('div');
+          lx.id = 'wfcHelperLineY';
+          lx.className = 'wfc-helper-line wfc-helper-line-v';
+          stage.appendChild(lx);
+        }
+        lx.style.left = `${guideX}px`;
+      } else if (lx) {
+        lx.remove();
+      }
+      if (guideY !== null && guideY !== undefined) {
+        if (!ly) {
+          ly = document.createElement('div');
+          ly.id = 'wfcHelperLineX';
+          ly.className = 'wfc-helper-line wfc-helper-line-h';
+          stage.appendChild(ly);
+        }
+        ly.style.top = `${guideY}px`;
+      } else if (ly) {
+        ly.remove();
+      }
+    }
+
+    function clearHelperLines() {
+      document.getElementById('wfcHelperLineX')?.remove();
+      document.getElementById('wfcHelperLineY')?.remove();
     }
 
     function buildEdgesSvg() {
@@ -370,16 +492,17 @@
           <div class="wfc-insp-section">
             <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
               <strong>连线交接设置</strong>
-              <span class="badge ${isRej ? 'badge-warning' : 'badge-primary'}">${isRej ? '退回修改线' : '正向交付线'}</span>
+              <button type="button" class="btn btn-ghost btn-xs" onclick="window.workflowCanvas.toggleInspector(false)">收起</button>
             </div>
             <div class="card-subtle" style="font-size:12.5px;">
-              <div><strong>从：</strong>${esc(s?.name || edge.source)}</div>
+              <div><strong>类型：</strong><span class="badge ${isRej ? 'badge-warning' : 'badge-primary'}">${isRej ? '退回修改线' : '正向交付线'}</span></div>
+              <div style="margin-top:4px;"><strong>从：</strong>${esc(s?.name || edge.source)}</div>
               <div><strong>到：</strong>${esc(t?.name || edge.target)}</div>
             </div>
             <div class="wfc-handoff-mechanism">
               <strong>底层交接机制：共享文件协作协议</strong>
               <div class="muted" style="font-size:12px;line-height:1.5;">
-                这条连线复用与 Gemini ↔ Codex 相同的协作机制：每次任务自动建立独立 <code>协作.md</code>，Hub 唯一写入状态并校验修订号（防冲突/防重放/防伪造），默认不跨线传递密钥、环境变量或系统提示词。
+                这条连线复用与 Gemini ↔ Codex 相同的协作机制：每次任务自动建立独立 <code>协作.md</code>，Hub 唯一写入状态并校验修订号（防冲突/防重放/防伪造），默认不跨线传递密钥、环境变量、头像或系统提示词。
               </div>
             </div>
             <div class="field-group">
@@ -405,14 +528,16 @@
       if (!node) {
         return `
           <div class="wfc-insp-section">
-            <strong>快速提示</strong>
-            <div class="muted" style="font-size:12.5px;line-height:1.6;">
-              <div>1. 从左侧点击或拖入节点 / AI 成员</div>
-              <div>2. 从节点右侧圆点拖到下一节点左侧连线</div>
-              <div>3. 点击任意连线查看<strong>共享文件交接机制</strong></div>
-              <div>4. 点击「保存工作流」后即可在工作台一键运行</div>
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+              <strong>流程设置</strong>
+              <button type="button" class="btn btn-ghost btn-xs" onclick="window.workflowCanvas.toggleInspector(false)">收起</button>
             </div>
-            <div class="field-group" style="margin-top:10px;">
+            <div class="muted" style="font-size:12px;line-height:1.6;">
+              <div>1. 把左侧 AI 成员拖到画布空白处，或拖到已有节点上直接换人</div>
+              <div>2. 从节点右侧圆点拖到下一节点左侧连线（滚轮缩放，空白处拖动画布）</div>
+              <div>3. 选中节点或连线即可编辑细节，按 Esc 取消拖拽</div>
+            </div>
+            <div class="field-group" style="margin-top:6px;">
               <label class="field-label">工作流名称</label>
               <input class="input input-sm" value="${esc(ctx.name)}" oninput="window.workflowCanvas.setMeta('name', this.value)" />
             </div>
@@ -428,7 +553,10 @@
       if (node.kind === 'start' || node.kind === 'end') {
         return `
           <div class="wfc-insp-section">
-            <strong>${esc(km.label)}节点</strong>
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+              <strong>${esc(km.label)}节点</strong>
+              <button type="button" class="btn btn-ghost btn-xs" onclick="window.workflowCanvas.toggleInspector(false)">收起</button>
+            </div>
             <div class="field-group">
               <label class="field-label">名称</label>
               <input class="input input-sm" value="${esc(node.name || '')}" oninput="window.workflowCanvas.updateNode('${esc(node.id)}', 'name', this.value)" />
@@ -442,6 +570,7 @@
       const isAudit = node.kind === 'audit';
       const agents = getAgents();
       const roles = normalizedRoles();
+      const boundAgent = !isGate && node.bindingMode !== 'role' ? getAgentById(node.agentId) : null;
       const rejectEdge = ctx.graph.edges.find((e) => e.source === node.id && e.sourcePort === 'reject');
       const targetOpts = ctx.graph.nodes
         .filter((n) => n.kind !== 'start' && n.kind !== 'end' && n.id !== node.id)
@@ -451,8 +580,11 @@
       return `
         <div class="wfc-insp-section">
           <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
-            <strong>${esc(km.label)}</strong>
-            <span class="badge ${km.badge}">${esc(km.label)}</span>
+            <div style="display:flex;align-items:center;gap:6px;">
+              <strong>${esc(km.label)}</strong>
+              <span class="badge ${km.badge}">${esc(km.label)}</span>
+            </div>
+            <button type="button" class="btn btn-ghost btn-xs" onclick="window.workflowCanvas.toggleInspector(false)">收起</button>
           </div>
           <div class="field-group">
             <label class="field-label">① 这一步叫什么</label>
@@ -487,6 +619,28 @@
                   ${agents.map((a) => `<option value="${esc(a.id)}" ${node.agentId === a.id ? 'selected' : ''}>${esc(a.name)}</option>`).join('')}
                 </select>
               </div>
+              ${
+                boundAgent
+                  ? `
+                <div class="wfc-avatar-bar">
+                  ${avatarHtml(boundAgent, 36)}
+                  <div style="flex:1;min-width:0;">
+                    <div class="truncate" style="font-size:12px;font-weight:600;">${esc(boundAgent.name)}</div>
+                    <div class="subtle" style="font-size:11px;">${boundAgent.avatarFile ? '已使用本地自定义头像' : esc(window.aiAvatars?.getPersonaLabel?.(boundAgent) || '原创拟人头像')}</div>
+                  </div>
+                  <label class="btn btn-secondary btn-xs" style="cursor:pointer;margin:0;" title="上传本地 PNG/JPEG/WebP 头像（≤512KB）">
+                    换头像
+                    <input type="file" accept="image/png,image/jpeg,image/webp" style="display:none;" onchange="window.workflowCanvas.uploadAvatar('${esc(boundAgent.id)}', this)" />
+                  </label>
+                  ${
+                    boundAgent.avatarFile
+                      ? `<button type="button" class="btn btn-ghost btn-xs" onclick="window.workflowCanvas.resetAvatar('${esc(boundAgent.id)}')">恢复</button>`
+                      : ''
+                  }
+                </div>
+              `
+                  : ''
+              }
             `
             }
           `
@@ -604,34 +758,45 @@
       }
       const zoom = ctx.graph.viewport?.zoom || 1;
       const agents = getAgents();
+      const justDroppedId = ctx.lastDroppedNodeId || null;
+      ctx.lastDroppedNodeId = null;
+
       const nodesHtml = ctx.graph.nodes
         .map((n) => {
           const km = KIND_META[n.kind] || KIND_META.work;
           const sel = ctx.selectedNodeId === n.id;
           const isEndp = n.kind === 'start' || n.kind === 'end';
-          const who =
-            n.kind === 'human_gate'
-              ? '人工确认'
-              : n.bindingMode === 'role'
-                ? `角色 · ${roleLabel(n.roleSlot)}`
-                : agentName(n.agentId);
+          const isGate = n.kind === 'human_gate';
+          const ag = !isEndp && !isGate && n.bindingMode !== 'role' ? getAgentById(n.agentId) : null;
+          const who = isGate
+            ? '人工确认'
+            : n.bindingMode === 'role'
+              ? `角色 · ${roleLabel(n.roleSlot)}`
+              : agentName(n.agentId);
+          const droppedCls = justDroppedId === n.id ? ' wfc-just-dropped' : '';
           return `
             <div
-              class="wfc-node ${esc(n.kind)} ${sel ? 'selected' : ''}"
+              class="wfc-node ${esc(n.kind)} ${sel ? 'selected' : ''}${droppedCls}"
               data-node-id="${esc(n.id)}"
               style="left:${Number(n.position?.x) || 0}px;top:${Number(n.position?.y) || 0}px;"
               onmousedown="window.workflowCanvas.onNodeMouseDown(event, '${esc(n.id)}')"
               onclick="window.workflowCanvas.selectNode('${esc(n.id)}')"
-              ondragover="window.workflowCanvas.onNodeDragOver(event, '${esc(n.id)}')"
-              ondragleave="window.workflowCanvas.onNodeDragLeave(event, '${esc(n.id)}')"
-              ondrop="window.workflowCanvas.onNodeDrop(event, '${esc(n.id)}')"
             >
               ${n.kind !== 'start' ? `<div class="wfc-port wfc-port-in" data-port="in" title="拖到这里连接" onmousedown="event.stopPropagation();event.preventDefault()" onclick="event.stopPropagation()" onmouseup="window.workflowCanvas.onPortMouseUp(event, '${esc(n.id)}', 'in')"></div>` : ''}
-              <div class="wfc-node-head">
-                <span class="wfc-node-dot" style="background:${km.color};"></span>
-                <strong class="truncate">${esc(n.name || km.label)}</strong>
-              </div>
-              ${!isEndp ? `<div class="wfc-node-sub truncate">${esc(who)}</div>` : ''}
+              ${
+                isEndp
+                  ? `<div class="wfc-node-head"><span class="wfc-node-dot" style="background:${km.color};"></span><strong class="truncate">${esc(n.name || km.label)}</strong></div>`
+                  : `<div class="wfc-node-card-inner">
+                      ${!isGate ? avatarHtml(ag || { id: n.agentId || n.roleSlot, name: who }, 36, 'wfc-node-avatar') : `<span class="wfc-gate-icon" aria-hidden="true">✋</span>`}
+                      <div class="wfc-node-meta">
+                        <div class="wfc-node-head">
+                          <span class="wfc-node-dot" style="background:${km.color};"></span>
+                          <strong class="truncate">${esc(n.name || km.label)}</strong>
+                        </div>
+                        <div class="wfc-node-sub truncate">${esc(who)}</div>
+                      </div>
+                    </div>`
+              }
               ${n.kind !== 'end' ? `<div class="wfc-port wfc-port-out" data-port="${n.kind === 'audit' || n.kind === 'human_gate' ? 'approve' : 'out'}" title="从这里拖出正向连线" onmousedown="window.workflowCanvas.onPortMouseDown(event, '${esc(n.id)}', '${n.kind === 'audit' || n.kind === 'human_gate' ? 'approve' : 'out'}')" onclick="event.stopPropagation()"></div>` : ''}
               ${n.kind === 'audit' || n.kind === 'human_gate' ? `<div class="wfc-port wfc-port-rej" data-port="reject" title="从这里拖出退回连线" onmousedown="window.workflowCanvas.onPortMouseDown(event, '${esc(n.id)}', 'reject')" onclick="event.stopPropagation()"></div>` : ''}
             </div>
@@ -642,18 +807,19 @@
       const prevWrap = document.getElementById('wfcStageWrap');
       const prevScrollLeft = prevWrap ? prevWrap.scrollLeft : 0;
       const prevScrollTop = prevWrap ? prevWrap.scrollTop : 0;
+      const inspOpen = Boolean(ctx.inspectorOpen);
 
       root.innerHTML = `
         <div class="wfc-shell">
           <div class="wfc-topbar">
-            <div style="display:flex;align-items:center;gap:10px;min-width:0;flex:1;">
+            <div class="wfc-topbar-left">
               <button type="button" class="btn btn-ghost btn-sm" onclick="window.workflowCanvas.close()">← 返回</button>
-              <input id="wfcNameInput" class="input input-sm" style="width:230px;font-weight:600;" value="${esc(ctx.name)}" oninput="window.workflowCanvas.setMeta('name', this.value)" />
+              <input id="wfcNameInput" class="input input-sm wfc-name-input" value="${esc(ctx.name)}" oninput="window.workflowCanvas.setMeta('name', this.value)" />
               <span id="wfcVersionBadge" class="badge badge-muted mono">v${ctx.version || 1}</span>
               <span id="wfcValidateBadge" class="badge badge-muted">检查中...</span>
             </div>
-            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
-              <select class="select select-sm" style="width:160px;" onchange="window.workflowCanvas.applyPreset(this.value);this.value='';">
+            <div class="wfc-topbar-right">
+              <select class="select select-sm wfc-preset-select" onchange="window.workflowCanvas.applyPreset(this.value);this.value='';">
                 <option value="">换模板...</option>
                 <option value="dev_audit">写代码 + 自动找茬</option>
                 <option value="dev_audit_gate">做完让我点头再交</option>
@@ -663,15 +829,30 @@
               <button type="button" class="btn btn-secondary btn-xs" onclick="window.workflowCanvas.autoLayout()">整理排版</button>
               <button type="button" class="btn btn-secondary btn-xs" onclick="window.workflowCanvas.undo()">撤销</button>
               <button type="button" class="btn btn-secondary btn-xs" onclick="window.workflowCanvas.redo()">重做</button>
+              <button type="button" id="wfcToggleInspBtn" class="btn btn-ghost btn-xs" onclick="window.workflowCanvas.toggleInspector()" title="展开或收起右侧属性栏">${inspOpen ? '收起属性' : '属性'}</button>
               <button type="button" id="wfcSaveBtn" class="btn btn-secondary btn-sm" onclick="window.workflowCanvas.save(false)">保存工作流</button>
               ${ctx.isEdit ? `<button type="button" id="wfcSaveAsBtn" class="btn btn-secondary btn-sm" onclick="window.workflowCanvas.saveAsNew()">另存为模板</button>` : ''}
               <button type="button" id="wfcSaveAndUseBtn" class="btn btn-primary btn-sm" onclick="window.workflowCanvas.save(true)">保存并在工作台使用</button>
             </div>
           </div>
           <div id="wfcValidationBox" class="wfc-validation-err hidden"></div>
-          <div class="wfc-body">
+          <div class="wfc-body ${inspOpen ? 'inspector-open' : 'inspector-collapsed'}">
             <div class="wfc-left">
-              <div class="wfc-left-title">加一个环节（点一下自动连好）</div>
+              <div class="wfc-left-title">AI 成员（拖上画布 · 拖到卡片换人）</div>
+              <div class="wfc-members">
+                ${agents
+                  .map(
+                    (a) => `<button type="button" class="wfc-member-btn" data-agent-id="${esc(a.id)}" onmousedown="window.workflowCanvas.onMemberMouseDown(event, '${esc(a.id)}')" title="拖到画布空白处放置，拖到已有节点换人，或单击直接加入">
+                      ${avatarHtml(a, 34, 'wfc-member-avatar')}
+                      <span class="wfc-member-info">
+                        <strong class="truncate">${esc(a.name)}</strong>
+                        <span class="subtle truncate" style="font-size:11px;">${esc(a.role || '成员')} · ${esc(a.adapter === 'file_relay' ? '共享文件' : a.adapter === 'cli' ? (a.config?.cliPreset || 'cli') : a.adapter)}</span>
+                      </span>
+                    </button>`
+                  )
+                  .join('')}
+              </div>
+              <div class="wfc-left-title" style="margin-top:14px;">加一个环节（点一下自动连好）</div>
               <div class="wfc-palette">
                 ${['work', 'audit', 'human_gate', 'notify']
                   .map(
@@ -682,32 +863,28 @@
                   )
                   .join('')}
               </div>
-              <div class="wfc-left-title" style="margin-top:14px;">拖拽成员到卡片换人 · 点击直接加入</div>
-              <div class="wfc-members">
-                ${agents
-                  .map(
-                    (a) => `<button type="button" class="wfc-member-btn" draggable="true" data-agent-id="${esc(a.id)}" ondragstart="window.workflowCanvas.onMemberDragStart(event, '${esc(a.id)}')" ondragend="window.workflowCanvas.onMemberDragEnd(event)" onclick="window.workflowCanvas.addMemberNode('${esc(a.id)}')">
-                      <span class="truncate"><strong>${esc(a.name)}</strong></span>
-                      <span class="subtle" style="font-size:11px;">${esc(a.adapter === 'file_relay' ? '共享文件' : a.adapter === 'cli' ? (a.config?.cliPreset || 'cli') : a.adapter)}</span>
-                    </button>`
-                  )
-                  .join('')}
-              </div>
             </div>
-            <div class="wfc-center" id="wfcStageWrap" onmousemove="window.workflowCanvas.onStageMouseMove(event)" onmouseup="window.workflowCanvas.onStageMouseUp(event)" ondragover="window.workflowCanvas.onStageDragOver(event)" ondrop="window.workflowCanvas.onStageDrop(event)">
+            <div
+              class="wfc-center"
+              id="wfcStageWrap"
+              onmousedown="window.workflowCanvas.onStageWrapMouseDown(event)"
+              onmousemove="window.workflowCanvas.onStageMouseMove(event)"
+              onmouseup="window.workflowCanvas.onStageMouseUp(event)"
+              onwheel="window.workflowCanvas.onStageWheel(event)"
+            >
               <div class="wfc-stage" id="wfcStage" style="width:${computeStageSize().w}px;height:${computeStageSize().h}px;transform:scale(${zoom});transform-origin:0 0;">
                 ${buildEdgesSvg()}
                 ${nodesHtml}
               </div>
-              <div class="wfc-float-bar">
+              <div class="wfc-float-bar" onmousedown="event.stopPropagation()">
                 <button type="button" class="btn btn-secondary btn-xs" onclick="window.workflowCanvas.autoConnect()" title="按从左到右顺序自动串连">自动连线</button>
                 <button type="button" class="btn btn-secondary btn-xs" onclick="window.workflowCanvas.zoomBy(-0.1)">−</button>
-                <span class="subtle" style="font-size:12px;">${Math.round(zoom * 100)}%</span>
+                <span class="subtle mono" style="font-size:12px;min-width:36px;text-align:center;">${Math.round(zoom * 100)}%</span>
                 <button type="button" class="btn btn-secondary btn-xs" onclick="window.workflowCanvas.zoomBy(0.1)">+</button>
                 <button type="button" class="btn btn-secondary btn-xs" onclick="window.workflowCanvas.fitView()" title="适应画布">适应</button>
               </div>
             </div>
-            <div class="wfc-right" id="wfcInspector">${renderInspector()}</div>
+            ${inspOpen ? `<div class="wfc-right" id="wfcInspector">${renderInspector()}</div>` : ''}
           </div>
         </div>
       `;
@@ -759,6 +936,8 @@
           graph: g || makeDefaultGraphFromAgents(preset, agents).graph,
           selectedNodeId: null,
           selectedEdgeId: null,
+          inspectorOpen: false,
+          lastDroppedNodeId: null,
           validation: { valid: true, errors: [], count: 0 },
           history: [],
           historyIdx: -1,
@@ -780,6 +959,8 @@
           graph: seed.graph,
           selectedNodeId: null,
           selectedEdgeId: null,
+          inspectorOpen: false,
+          lastDroppedNodeId: null,
           validation: { valid: true, errors: [], count: 0 },
           history: [],
           historyIdx: -1,
@@ -792,10 +973,36 @@
       scheduleValidate();
     }
 
+    function cleanupMemberDragDom() {
+      document.getElementById('wfcDragGhost')?.remove();
+      document.getElementById('wfcDropPreview')?.remove();
+      clearHelperLines();
+      document.querySelectorAll('.wfc-member-btn.dragging').forEach((el) => el.classList.remove('dragging'));
+      document.querySelectorAll('.wfc-node.drop-target, .wfc-node.drop-invalid').forEach((el) => {
+        el.classList.remove('drop-target', 'drop-invalid');
+        el.removeAttribute('data-drop-hint');
+      });
+    }
+
     function close() {
+      cleanupMemberDragDom();
+      if (memberDrag) {
+        window.removeEventListener('mousemove', memberDrag.onMove);
+        window.removeEventListener('mouseup', memberDrag.onUp);
+        window.removeEventListener('keydown', memberDrag.onKey);
+        memberDrag = null;
+      }
+      dragState = null;
+      panState = null;
       ctx = null;
       const root = document.getElementById('wfcOverlayRoot');
       if (root) root.remove();
+    }
+
+    function toggleInspector(forceVal) {
+      if (!ctx) return;
+      ctx.inspectorOpen = typeof forceVal === 'boolean' ? forceVal : !ctx.inspectorOpen;
+      renderOverlay();
     }
 
     function applyPreset(preset) {
@@ -806,6 +1013,7 @@
       ctx.defaultMaxRounds = seed.defaultMaxRounds;
       ctx.selectedNodeId = null;
       ctx.selectedEdgeId = null;
+      ctx.inspectorOpen = false;
       pushHistory();
       renderOverlay();
       scheduleValidate();
@@ -816,11 +1024,12 @@
       const count = ctx.graph.nodes.filter((n) => n.kind !== 'start' && n.kind !== 'end').length;
       const agents = getAgents();
       const id = uniqueNodeId(kind === 'human_gate' ? 'gate' : kind);
+      const hasExplicitPos = extra.position && typeof extra.position.x === 'number' && typeof extra.position.y === 'number';
       const node = {
         id,
         kind,
         name: extra.name || `${KIND_META[kind]?.label || kind} ${count + 1}`,
-        position: { x: 200 + (count % 4) * 210, y: 160 },
+        position: hasExplicitPos ? { x: extra.position.x, y: extra.position.y } : { x: 200 + (count % 4) * 230, y: 160 },
         ...(kind !== 'human_gate'
           ? {
               agentId: extra.agentId || agents[0]?.id || '',
@@ -837,64 +1046,66 @@
         ...(kind === 'audit' || kind === 'human_gate' ? { maxRounds: ctx.defaultMaxRounds || 3 } : {}),
       };
 
-      // Auto-insert cleanly before __end__ and wire edges automatically!
-      const startNode = ctx.graph.nodes.find((n) => n.kind === 'start');
-      const endNode = ctx.graph.nodes.find((n) => n.kind === 'end');
-      const prevWorkNode = [...ctx.graph.nodes].reverse().find((n) => n.kind === 'work');
       ctx.graph.nodes.push(node);
 
-      if (endNode) {
-        const toEndEdges = ctx.graph.edges.filter((e) => e.target === endNode.id && e.sourcePort !== 'reject');
-        const newOutPort = kind === 'audit' || kind === 'human_gate' ? 'approve' : 'out';
-        if (toEndEdges.length > 0) {
-          for (const ed of toEndEdges) {
-            ed.target = id;
-            ed.targetPort = 'in';
+      if (!hasExplicitPos) {
+        // Click-to-add path: auto-insert cleanly before __end__ and keep tidy horizontal layout
+        const startNode = ctx.graph.nodes.find((n) => n.kind === 'start');
+        const endNode = ctx.graph.nodes.find((n) => n.kind === 'end');
+        const prevWorkNode = [...ctx.graph.nodes].reverse().find((n) => n.kind === 'work' && n.id !== id);
+        if (endNode) {
+          const toEndEdges = ctx.graph.edges.filter((e) => e.target === endNode.id && e.sourcePort !== 'reject');
+          const newOutPort = kind === 'audit' || kind === 'human_gate' ? 'approve' : 'out';
+          if (toEndEdges.length > 0) {
+            for (const ed of toEndEdges) {
+              ed.target = id;
+              ed.targetPort = 'in';
+            }
+          } else if (startNode) {
+            ctx.graph.edges.push({
+              id: uniqueEdgeId(),
+              source: startNode.id,
+              sourcePort: 'out',
+              target: id,
+              targetPort: 'in',
+            });
           }
-        } else if (startNode) {
           ctx.graph.edges.push({
             id: uniqueEdgeId(),
-            source: startNode.id,
-            sourcePort: 'out',
-            target: id,
+            source: id,
+            sourcePort: newOutPort,
+            target: endNode.id,
             targetPort: 'in',
+            label: '交接',
           });
         }
-        ctx.graph.edges.push({
-          id: uniqueEdgeId(),
-          source: id,
-          sourcePort: newOutPort,
-          target: endNode.id,
-          targetPort: 'in',
-          label: '交接',
+
+        if (kind === 'audit' && prevWorkNode && !ctx.graph.edges.some((e) => e.sourcePort === 'reject')) {
+          ctx.graph.edges.push({
+            id: uniqueEdgeId(),
+            source: id,
+            sourcePort: 'reject',
+            target: prevWorkNode.id,
+            targetPort: 'in',
+            maxRounds: Number(ctx.defaultMaxRounds) || 3,
+            label: '退回修改',
+          });
+        }
+
+        const ordered = [
+          startNode,
+          ...ctx.graph.nodes.filter((n) => n.kind !== 'start' && n.kind !== 'end'),
+          endNode,
+        ].filter(Boolean);
+        ordered.forEach((n, idx) => {
+          n.position = { x: 40 + idx * 240, y: 160 };
         });
       }
-
-      // If adding an audit node with a preceding work node and no reject loop yet, auto-add reject loop
-      if (kind === 'audit' && prevWorkNode && !ctx.graph.edges.some((e) => e.sourcePort === 'reject')) {
-        ctx.graph.edges.push({
-          id: uniqueEdgeId(),
-          source: id,
-          sourcePort: 'reject',
-          target: prevWorkNode.id,
-          targetPort: 'in',
-          maxRounds: Number(ctx.defaultMaxRounds) || 3,
-          label: '退回修改',
-        });
-      }
-
-      // Keep horizontal layout tidy automatically
-      const ordered = [
-        startNode,
-        ...ctx.graph.nodes.filter((n) => n.kind !== 'start' && n.kind !== 'end'),
-        endNode,
-      ].filter(Boolean);
-      ordered.forEach((n, idx) => {
-        n.position = { x: 40 + idx * 230, y: 160 };
-      });
 
       ctx.selectedNodeId = id;
       ctx.selectedEdgeId = null;
+      ctx.inspectorOpen = extra.openInspector !== undefined ? Boolean(extra.openInspector) : true;
+      ctx.lastDroppedNodeId = extra.animateDrop ? id : null;
       pushHistory();
       renderOverlay();
       scheduleValidate();
@@ -942,9 +1153,10 @@
             validStepIds,
           }),
         });
-        const warn = Array.isArray(res.unknownVariables) && res.unknownVariables.length
-          ? `⚠️ 未识别占位符：${res.unknownVariables.join(', ')}\n---\n`
-          : '';
+        const warn =
+          Array.isArray(res.unknownVariables) && res.unknownVariables.length
+            ? `⚠️ 未识别占位符：${res.unknownVariables.join(', ')}\n---\n`
+            : '';
         box.textContent = `${warn}${res.rendered || '（空提示词）'}`;
         box.classList.remove('hidden');
       } catch (err) {
@@ -953,11 +1165,44 @@
       }
     }
 
-    function addMemberNode(agentId) {
-      const ag = getAgents().find((a) => a.id === agentId);
+    function addMemberNode(agentId, position = null) {
+      const ag = getAgentById(agentId);
       if (!ag) return;
       const isAud = /审计|review|qa/i.test(ag.role || '');
-      addNode(isAud ? 'audit' : 'work', { name: ag.name, agentId: ag.id });
+      const taskName = isAud ? '代码复验' : '开发任务';
+      addNode(isAud ? 'audit' : 'work', {
+        name: taskName,
+        agentId: ag.id,
+        position,
+        animateDrop: Boolean(position),
+        openInspector: !position,
+      });
+    }
+
+    function replaceNodeAgent(nodeId, agentId) {
+      if (!ctx || !nodeId || !agentId) return false;
+      const n = getNode(nodeId);
+      const ag = getAgentById(agentId);
+      if (!n || !ag) return false;
+      if (['start', 'end', 'human_gate'].includes(n.kind)) {
+        toast(`「${n.name || KIND_META[n.kind]?.label}」不需要绑定 AI 成员`, 'info');
+        return false;
+      }
+      const prevName = agentName(n.agentId);
+      n.bindingMode = 'fixed';
+      n.agentId = ag.id;
+      // If node title was previously auto-named after the old member, keep it synced; preserve custom task titles!
+      if (n.name && prevName && n.name.trim() === prevName.trim()) {
+        n.name = ag.name;
+      }
+      ctx.selectedNodeId = n.id;
+      ctx.selectedEdgeId = null;
+      ctx.lastDroppedNodeId = n.id;
+      pushHistory();
+      renderOverlay();
+      scheduleValidate();
+      toast(`已将「${n.name || KIND_META[n.kind]?.label}」替换为「${ag.name}」`, 'success');
+      return true;
     }
 
     function deleteNode(id) {
@@ -986,6 +1231,7 @@
       if (dragState?.moved) return;
       ctx.selectedNodeId = id;
       ctx.selectedEdgeId = null;
+      ctx.inspectorOpen = true;
       renderOverlay();
     }
 
@@ -993,6 +1239,7 @@
       if (!ctx) return;
       ctx.selectedEdgeId = id;
       ctx.selectedNodeId = null;
+      ctx.inspectorOpen = true;
       renderOverlay();
     }
 
@@ -1093,7 +1340,7 @@
       const middle = ctx.graph.nodes.filter((n) => n.kind !== 'start' && n.kind !== 'end');
       const ordered = [start, ...middle, end].filter(Boolean);
       ordered.forEach((n, idx) => {
-        n.position = { x: 40 + idx * 230, y: 160 };
+        n.position = { x: 40 + idx * 240, y: 160 };
       });
       pushHistory();
       renderOverlay();
@@ -1114,7 +1361,7 @@
         let maxX = 400;
         let maxY = 260;
         for (const n of ctx.graph.nodes) {
-          maxX = Math.max(maxX, (Number(n.position?.x) || 0) + 230);
+          maxX = Math.max(maxX, (Number(n.position?.x) || 0) + 240);
           maxY = Math.max(maxY, (Number(n.position?.y) || 0) + 140);
         }
         const scaleX = (wrap.clientWidth - 40) / maxX;
@@ -1147,95 +1394,270 @@
       scheduleValidate();
     }
 
-    function clearMemberDropStyles() {
-      document.querySelectorAll('.wfc-node.drop-target, .wfc-node.drop-invalid').forEach((el) => {
-        el.classList.remove('drop-target', 'drop-invalid');
-      });
-    }
-
-    function onMemberDragStart(ev, agentId) {
-      draggingMemberId = agentId;
-      try {
-        ev.dataTransfer?.setData('text/plain', agentId);
-        if (ev.dataTransfer) ev.dataTransfer.effectAllowed = 'copy';
-      } catch {}
-      ev.currentTarget?.classList?.add('dragging');
-    }
-
-    function onMemberDragEnd(ev) {
-      draggingMemberId = null;
-      ev.currentTarget?.classList?.remove('dragging');
-      clearMemberDropStyles();
-    }
-
-    function hasMemberDragData(ev) {
-      if (draggingMemberId) return true;
-      const types = ev.dataTransfer?.types;
-      return Boolean(types && Array.from(types).includes('text/plain'));
-    }
-
-    function onNodeDragOver(ev, nodeId) {
-      if (!hasMemberDragData(ev)) return;
-      ev.stopPropagation();
-      const n = getNode(nodeId);
-      if (n && !['start', 'end', 'human_gate'].includes(n.kind)) {
-        ev.preventDefault();
-        if (ev.dataTransfer) ev.dataTransfer.dropEffect = 'copy';
-        ev.currentTarget?.classList?.remove('drop-invalid');
-        ev.currentTarget?.classList?.add('drop-target');
-      } else {
-        ev.currentTarget?.classList?.remove('drop-target');
-        ev.currentTarget?.classList?.add('drop-invalid');
-      }
-    }
-
-    function onNodeDragLeave(ev) {
-      if (ev.relatedTarget && ev.currentTarget?.contains(ev.relatedTarget)) return;
-      ev.currentTarget?.classList?.remove('drop-target', 'drop-invalid');
-    }
-
-    function onNodeDrop(ev, nodeId) {
-      ev.preventDefault();
-      ev.stopPropagation();
-      ev.currentTarget?.classList?.remove('drop-target', 'drop-invalid');
-      clearMemberDropStyles();
-      const agentId = draggingMemberId || ev.dataTransfer?.getData('text/plain') || '';
-      draggingMemberId = null;
-      if (!ctx || !agentId) return;
-      const n = getNode(nodeId);
-      const ag = getAgents().find((a) => a.id === agentId);
-      if (!n || !ag) return;
-      if (['start', 'end', 'human_gate'].includes(n.kind)) {
-        toast(`「${n.name || KIND_META[n.kind]?.label}」不需要绑定 AI 成员`, 'info');
+    async function uploadAvatar(agentId, inputEl) {
+      const file = inputEl?.files?.[0];
+      if (!file) return;
+      if (file.size > 512 * 1024) {
+        toast('头像图片不能超过 512 KB', 'error');
+        inputEl.value = '';
         return;
       }
-      n.bindingMode = 'fixed';
-      n.agentId = ag.id;
-      ctx.selectedNodeId = n.id;
-      ctx.selectedEdgeId = null;
-      pushHistory();
+      try {
+        const buf = await file.arrayBuffer();
+        const bytes = new Uint8Array(buf);
+        let bin = '';
+        for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+        const dataBase64 = btoa(bin);
+        await api(`/api/agents/${encodeURIComponent(agentId)}/avatar`, {
+          method: 'POST',
+          body: JSON.stringify({ dataBase64 }),
+        });
+        if (onAgentsChanged) await onAgentsChanged();
+        renderOverlay();
+        toast('已更新成员本地自定义头像', 'success');
+      } catch (err) {
+        toast(err.message || '头像上传失败', 'error');
+      } finally {
+        if (inputEl) inputEl.value = '';
+      }
+    }
+
+    async function resetAvatar(agentId) {
+      try {
+        await api(`/api/agents/${encodeURIComponent(agentId)}/avatar`, { method: 'DELETE' });
+        if (onAgentsChanged) await onAgentsChanged();
+        renderOverlay();
+        toast('已恢复默认原创拟人头像', 'success');
+      } catch (err) {
+        toast(err.message || '恢复默认头像失败', 'error');
+      }
+    }
+
+    // ----------------------------------------------------------------------
+    // Pointer-based Sidebar Member Drag (pointer-accurate drop, replace, Esc cancel)
+    // ----------------------------------------------------------------------
+    function findNodeUnderPoint(clientX, clientY) {
+      const els = document.querySelectorAll('#wfcStage .wfc-node');
+      for (const el of els) {
+        const r = el.getBoundingClientRect();
+        if (clientX >= r.left && clientX <= r.right && clientY >= r.top && clientY <= r.bottom) {
+          return { el, id: el.dataset.nodeId, node: getNode(el.dataset.nodeId) };
+        }
+      }
+      return null;
+    }
+
+    function ensureDragGhost(ag) {
+      let ghost = document.getElementById('wfcDragGhost');
+      if (!ghost) {
+        ghost = document.createElement('div');
+        ghost.id = 'wfcDragGhost';
+        ghost.className = 'wfc-drag-ghost';
+        ghost.innerHTML = `${avatarHtml(ag, 38, 'wfc-ghost-avatar')}<div class="wfc-ghost-meta"><strong>${esc(ag.name)}</strong><span>${esc(ag.role || 'AI 成员')}</span></div>`;
+        document.body.appendChild(ghost);
+      }
+      return ghost;
+    }
+
+    function showDropPreview(ag, x, y) {
+      const stage = document.getElementById('wfcStage');
+      if (!stage) return;
+      let prev = document.getElementById('wfcDropPreview');
+      if (!prev) {
+        prev = document.createElement('div');
+        prev.id = 'wfcDropPreview';
+        prev.className = 'wfc-drop-preview';
+        prev.innerHTML = `${avatarHtml(ag, 34)}<div class="wfc-node-meta"><strong>松手放置于此</strong><span class="subtle">${esc(ag.name)}</span></div>`;
+        stage.appendChild(prev);
+      }
+      prev.style.left = `${x}px`;
+      prev.style.top = `${y}px`;
+    }
+
+    function hideDropPreview() {
+      document.getElementById('wfcDropPreview')?.remove();
+    }
+
+    function onMemberMouseDown(ev, agentId) {
+      if (ev.button !== 0 || !ctx) return;
+      const ag = getAgentById(agentId);
+      if (!ag) return;
+      ev.preventDefault();
+      const sourceBtn = ev.currentTarget;
+
+      const state = {
+        agentId,
+        ag,
+        sourceBtn,
+        startX: ev.clientX,
+        startY: ev.clientY,
+        active: false,
+        cancelled: false,
+        hoverNodeId: null,
+        hoverReplaceable: false,
+        dropPos: null,
+      };
+
+      const onMove = (moveEv) => {
+        if (state.cancelled) return;
+        const dx = moveEv.clientX - state.startX;
+        const dy = moveEv.clientY - state.startY;
+        if (!state.active && Math.hypot(dx, dy) < 4) return;
+        if (!state.active) {
+          state.active = true;
+          sourceBtn?.classList?.add('dragging');
+        }
+        const ghost = ensureDragGhost(ag);
+        ghost.style.left = `${moveEv.clientX}px`;
+        ghost.style.top = `${moveEv.clientY}px`;
+
+        // Clear prior hover highlights
+        document.querySelectorAll('#wfcStage .wfc-node.drop-target, #wfcStage .wfc-node.drop-invalid').forEach((el) => {
+          el.classList.remove('drop-target', 'drop-invalid');
+          el.removeAttribute('data-drop-hint');
+        });
+        state.hoverNodeId = null;
+        state.hoverReplaceable = false;
+        state.dropPos = null;
+
+        const wrap = document.getElementById('wfcStageWrap');
+        const stage = document.getElementById('wfcStage');
+        const wrapRect = wrap?.getBoundingClientRect();
+        const inCanvas =
+          wrapRect &&
+          moveEv.clientX >= wrapRect.left &&
+          moveEv.clientX <= wrapRect.right &&
+          moveEv.clientY >= wrapRect.top &&
+          moveEv.clientY <= wrapRect.bottom;
+
+        if (!inCanvas || !stage) {
+          hideDropPreview();
+          clearHelperLines();
+          return;
+        }
+
+        const hit = findNodeUnderPoint(moveEv.clientX, moveEv.clientY);
+        if (hit && hit.node) {
+          hideDropPreview();
+          clearHelperLines();
+          state.hoverNodeId = hit.id;
+          if (!['start', 'end', 'human_gate'].includes(hit.node.kind)) {
+            state.hoverReplaceable = true;
+            hit.el.classList.add('drop-target');
+            hit.el.setAttribute('data-drop-hint', `替换为 ${ag.name}`);
+          } else {
+            hit.el.classList.add('drop-invalid');
+            hit.el.setAttribute('data-drop-hint', '不可绑定 AI');
+          }
+          return;
+        }
+
+        const zoom = ctx.graph.viewport?.zoom || 1;
+        const stageRect = stage.getBoundingClientRect();
+        const sx = (moveEv.clientX - stageRect.left) / zoom;
+        const sy = (moveEv.clientY - stageRect.top) / zoom;
+        const rawX = snapGrid(sx - NODE_W / 2);
+        const rawY = snapGrid(sy - NODE_H / 2);
+        const aligned = findAlignments(rawX, rawY, NODE_W, NODE_H, null);
+        state.dropPos = { x: aligned.x, y: aligned.y };
+        showDropPreview(ag, aligned.x, aligned.y);
+        showHelperLines(aligned.guideX, aligned.guideY);
+      };
+
+      const onKey = (keyEv) => {
+        if (keyEv.key === 'Escape') {
+          state.cancelled = true;
+          cleanupMemberDragDom();
+        }
+      };
+
+      const onUp = () => {
+        window.removeEventListener('mousemove', onMove);
+        window.removeEventListener('mouseup', onUp);
+        window.removeEventListener('keydown', onKey);
+        memberDrag = null;
+        cleanupMemberDragDom();
+
+        if (state.cancelled) return;
+        if (!state.active) {
+          // Click alternative: auto-add + auto-wire + tidy layout
+          addMemberNode(agentId, null);
+          return;
+        }
+        if (state.hoverNodeId) {
+          if (state.hoverReplaceable) {
+            replaceNodeAgent(state.hoverNodeId, agentId);
+          }
+          return;
+        }
+        if (state.dropPos) {
+          addMemberNode(agentId, state.dropPos);
+        }
+      };
+
+      state.onMove = onMove;
+      state.onUp = onUp;
+      state.onKey = onKey;
+      memberDrag = state;
+      window.addEventListener('mousemove', onMove);
+      window.addEventListener('mouseup', onUp);
+      window.addEventListener('keydown', onKey);
+    }
+
+    // ----------------------------------------------------------------------
+    // Canvas Pan, Wheel Zoom, Node Drag (with Grid Snap + Helper Lines), Port Connect
+    // ----------------------------------------------------------------------
+    function onStageWrapMouseDown(ev) {
+      if (ev.button !== 0 || !ctx) return;
+      if (
+        ev.target.closest?.('.wfc-node') ||
+        ev.target.closest?.('.wfc-port') ||
+        ev.target.closest?.('.wfc-edge') ||
+        ev.target.closest?.('.wfc-float-bar')
+      ) {
+        return;
+      }
+      const wrap = document.getElementById('wfcStageWrap');
+      if (!wrap) return;
+      panState = {
+        sx: ev.clientX,
+        sy: ev.clientY,
+        sl: wrap.scrollLeft,
+        st: wrap.scrollTop,
+      };
+      wrap.classList.add('is-panning');
+    }
+
+    function onStageWheel(ev) {
+      if (!ctx) return;
+      ev.preventDefault();
+      const wrap = document.getElementById('wfcStageWrap');
+      if (!wrap) return;
+      const oldZoom = ctx.graph.viewport?.zoom || 1;
+      const delta = ev.deltaY < 0 ? 0.1 : -0.1;
+      const nextZoom = Math.min(2.0, Math.max(0.5, Number((oldZoom + delta).toFixed(2))));
+      if (nextZoom === oldZoom) return;
+
+      const wrapRect = wrap.getBoundingClientRect();
+      const ptrX = ev.clientX - wrapRect.left;
+      const ptrY = ev.clientY - wrapRect.top;
+      const stageX = (wrap.scrollLeft + ptrX) / oldZoom;
+      const stageY = (wrap.scrollTop + ptrY) / oldZoom;
+
+      ctx.graph.viewport = ctx.graph.viewport || { x: 0, y: 0, zoom: 1 };
+      ctx.graph.viewport.zoom = nextZoom;
       renderOverlay();
-      scheduleValidate();
-      toast(`已指派「${ag.name}」负责「${n.name || KIND_META[n.kind]?.label}」`, 'success');
-    }
-
-    function onStageDragOver(ev) {
-      if (!hasMemberDragData(ev)) return;
-      ev.preventDefault();
-      if (ev.dataTransfer) ev.dataTransfer.dropEffect = 'copy';
-    }
-
-    function onStageDrop(ev) {
-      ev.preventDefault();
-      clearMemberDropStyles();
-      const agentId = draggingMemberId || ev.dataTransfer?.getData('text/plain') || '';
-      draggingMemberId = null;
-      if (!ctx || !agentId) return;
-      addMemberNode(agentId);
+      const nextWrap = document.getElementById('wfcStageWrap');
+      if (nextWrap) {
+        nextWrap.scrollLeft = Math.max(0, Math.round(stageX * nextZoom - ptrX));
+        nextWrap.scrollTop = Math.max(0, Math.round(stageY * nextZoom - ptrY));
+      }
     }
 
     function onNodeMouseDown(ev, id) {
+      if (ev.button !== 0) return;
       if (ev.target.classList?.contains('wfc-port')) return;
+      ev.stopPropagation();
       const n = getNode(id);
       if (!n) return;
       dragState = {
@@ -1292,6 +1714,14 @@
 
     function onStageMouseMove(ev) {
       if (!ctx) return;
+      if (panState) {
+        const wrap = document.getElementById('wfcStageWrap');
+        if (wrap) {
+          wrap.scrollLeft = Math.max(0, panState.sl - (ev.clientX - panState.sx));
+          wrap.scrollTop = Math.max(0, panState.st - (ev.clientY - panState.sy));
+        }
+        return;
+      }
       const zoom = ctx.graph.viewport?.zoom || 1;
       if (dragState) {
         const dx = (ev.clientX - dragState.sx) / zoom;
@@ -1299,12 +1729,17 @@
         if (Math.abs(dx) > 3 || Math.abs(dy) > 3) dragState.moved = true;
         const n = getNode(dragState.id);
         if (n) {
-          n.position = {
-            x: Math.max(10, Math.round(dragState.ox + dx)),
-            y: Math.max(10, Math.round(dragState.oy + dy)),
-          };
+          const dims = nodeDims(n);
+          const snappedX = snapGrid(dragState.ox + dx);
+          const snappedY = snapGrid(dragState.oy + dy);
+          const aligned = findAlignments(snappedX, snappedY, dims.w, dims.h, n.id);
+          n.position = { x: aligned.x, y: aligned.y };
+          showHelperLines(aligned.guideX, aligned.guideY);
           const el = document.querySelector(`[data-node-id="${CSS.escape(dragState.id)}"]`);
-          if (el) { el.style.left = `${n.position.x}px`; el.style.top = `${n.position.y}px`; }
+          if (el) {
+            el.style.left = `${n.position.x}px`;
+            el.style.top = `${n.position.y}px`;
+          }
           const stage = document.getElementById('wfcStage');
           if (stage) {
             const sz = computeStageSize();
@@ -1330,7 +1765,12 @@
     }
 
     function onStageMouseUp() {
+      if (panState) {
+        document.getElementById('wfcStageWrap')?.classList.remove('is-panning');
+        panState = null;
+      }
       if (dragState) {
+        clearHelperLines();
         if (dragState.moved) pushHistory();
         dragState = null;
       }
@@ -1389,9 +1829,11 @@
     return {
       open,
       close,
+      toggleInspector,
       applyPreset,
       addNode,
       addMemberNode,
+      replaceNodeAgent,
       applyQuickTask,
       insertPlaceholder,
       previewPrompt,
@@ -1410,13 +1852,11 @@
       fitView,
       undo,
       redo,
-      onMemberDragStart,
-      onMemberDragEnd,
-      onNodeDragOver,
-      onNodeDragLeave,
-      onNodeDrop,
-      onStageDragOver,
-      onStageDrop,
+      uploadAvatar,
+      resetAvatar,
+      onMemberMouseDown,
+      onStageWrapMouseDown,
+      onStageWheel,
       onNodeMouseDown,
       onPortMouseDown,
       onPortMouseUp,
