@@ -17,6 +17,12 @@ import {
   saveGateBaseline,
   verifyGateArtifactBasis,
 } from './gate-artifact';
+import {
+  createHandoffId,
+  getRunRelayBoardPath,
+  syncRelayBoardFiles,
+  upsertRunHandoff,
+} from './handoff-relay';
 import type { Hub } from './hub';
 import {
   assertTakeoverWriteCapable,
@@ -1978,6 +1984,9 @@ export function startPipelineRun(
     runOrigin: params.runOrigin || 'fresh',
     baselineSnapshotId: createdBaseline?.ok ? createdBaseline.manifest.baselineId : undefined,
     baselineDigest: createdBaseline?.ok ? createdBaseline.manifest.fileDigest : undefined,
+    humanGateHistory: undefined,
+    handoffs: [],
+    relayBoardPath: getRunRelayBoardPath(hub.store.dataDir, runId),
     stateRevision: 0,
     checkpoints: [],
     finalFixByAuditor,
@@ -2025,6 +2034,11 @@ export function startPipelineRun(
 
   const abortController = new AbortController();
   hub.store.saveRun(run);
+  try {
+    syncRelayBoardFiles(hub.store.dataDir, run);
+  } catch {
+    // Secondary view write should not block run creation
+  }
   hub.emit('run:updated', structuredClone(run));
 
   const completion = executePipeline(
@@ -2462,6 +2476,39 @@ async function executePipeline(
         startedAt: new Date().toISOString(),
       };
       run.nodeExecutions.push(nodeExec);
+
+      // P2.1-C: Unified edge handoff record across ALL channels (shared-file 协作.md single source of truth)
+      const prevStepId = currentActualPrevStepId || 'init';
+      const prevStepMeta = pipeline.steps.find((s) => s.id === prevStepId);
+      const stepHandoffId = createHandoffId();
+      const stepHandoffRev = 0;
+      const handoffEdgeKind: 'forward' | 'reject' =
+        currentEntryTransition === 'loop_back' ? 'reject' : 'forward';
+      const handoffRecord = {
+        handoffId: stepHandoffId,
+        runId: run.id,
+        executionScopeId: run.executionScopeId || run.id,
+        pipelineVersion: run.pipelineVersion || run.pipelineSnapshot?.pipelineVersion || 1,
+        edgeKind: handoffEdgeKind,
+        fromStepId: prevStepId,
+        fromStepName: prevStepMeta?.name || (prevStepId === 'init' ? '任务发起' : prevStepId),
+        fromAgentId: prevSenderId || run.initiatorAgentId || 'human',
+        toStepId: step.id,
+        toStepName: step.name,
+        toAgentId: effectiveAgent.id,
+        toAdapter: effectiveAgent.adapter,
+        round: run.round,
+        attempt: attemptNum,
+        rev: stepHandoffRev,
+        status: effectiveAgent.adapter === 'file_relay' ? ('waiting_client' as const) : ('working' as const),
+        summary: handoffEdgeKind === 'reject' ? '审计或人工退回，交由目标节点返工修改' : `交付至「${step.name}」执行`,
+        deliverablePaths: latestEvidence.changedFiles.slice(0, 50),
+        reviewFeedback: handoffEdgeKind === 'reject' ? prevOutput.slice(0, 600) : undefined,
+        claimedBy: effectiveAgent.adapter === 'file_relay' ? undefined : effectiveAgent.id,
+        claimedAt: effectiveAgent.adapter === 'file_relay' ? undefined : new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      };
+      upsertRunHandoff(hub, run, handoffRecord, effectiveAgent.config.relayDir);
       syncAndSaveRun(hub, run);
 
       const initiatorObj = hub.store.getAgent(run.initiatorAgentId);
@@ -2773,6 +2820,26 @@ async function executePipeline(
         sourceRunId: run.id,
         recordedAt,
       });
+
+      // P2.1-C: Mark this step's handoff record submitted/passed/returned on unified relay board
+      const activeHo = (run.handoffs || []).find((h) => h.handoffId === stepHandoffId);
+      if (activeHo) {
+        activeHo.status =
+          step.stepType === 'audit' && verdict === 'REJECT'
+            ? 'returned'
+            : step.stepType === 'audit' && verdict === 'APPROVE'
+              ? 'passed'
+              : 'submitted';
+        activeHo.rev += 1;
+        activeHo.submittedAt = recordedAt;
+        activeHo.summary = result.content.slice(0, 600);
+        activeHo.deliverablePaths = latestEvidence.changedFiles.slice(0, 50);
+        if (step.stepType === 'audit') {
+          activeHo.reviewFeedback = result.content.slice(0, 600);
+        }
+        activeHo.updatedAt = recordedAt;
+        upsertRunHandoff(hub, run, activeHo, effectiveAgent.config.relayDir);
+      }
 
       appendMessage(hub, run, {
         runId: run.id,
@@ -4314,6 +4381,8 @@ export function retryRun(
           ? createdRetryBaseline.manifest.fileDigest
           : undefined,
       humanGateHistory: isContinueStage && orig.humanGateHistory ? structuredClone(orig.humanGateHistory) : undefined,
+      handoffs: isContinueStage && orig.handoffs ? structuredClone(orig.handoffs) : [],
+      relayBoardPath: getRunRelayBoardPath(hub.store.dataDir, newRunId),
       stateRevision: 0,
       checkpoints: [],
       finalFixByAuditor: orig.finalFixByAuditor ?? snap.policy.finalFixByAuditor,
@@ -6321,6 +6390,34 @@ export function recoverHumanGateRunsOnStartup(hub: Hub): void {
   };
 
   for (const r of runs) {
+    // P2.1-C: file_relay crash recovery — waiting_client/ready stays waiting_input honestly;
+    // claimed/working before crash has unknown external outcome -> mark failed, NEVER auto-resend!
+    if (r.waitingSource === 'file_relay' && r.status === 'waiting_input') {
+      const latestHo = (r.handoffs || []).slice().reverse().find((h) => h.toAdapter === 'file_relay');
+      if (latestHo && latestHo.status === 'working') {
+        const updated = structuredClone(r);
+        const curHo = (updated.handoffs || []).find((h) => h.handoffId === latestHo.handoffId);
+        if (curHo) {
+          curHo.status = 'blocked';
+          curHo.updatedAt = now;
+        }
+        updated.waitingSource = undefined;
+        updated.status = 'failed';
+        updated.error =
+          'interrupted_unknown_outcome: 共享文件接力任务在已签收处理中时发生重启，结果未知，已禁止自动重发，请人工核对协作板。';
+        updated.delivery = buildDeliverySummary(hub, updated);
+        updated.stateRevision = (r.stateRevision ?? 0) + 1;
+        updated.updatedAt = now;
+        try {
+          hub.store.saveRun(updated);
+          syncRelayBoardFiles(hub.store.dataDir, updated);
+        } catch {
+          // Leave disk untouched if save fails
+        }
+      }
+      continue;
+    }
+
     // Window #7: External call was dispatched before process crashed -> outcome unknown, NEVER auto-resend!
     const hasRunningNodeExec = (r.nodeExecutions || []).some((e) => e.status === 'running');
     const hasDispatchedInFlight =

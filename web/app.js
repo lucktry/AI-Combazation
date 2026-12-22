@@ -211,6 +211,7 @@
     modelFilter: 'all', // 'all' | 'favorite' | 'chat'
     agentForm: null,
     pipelineEditor: null,
+    selectedHandoffId: null,
 
     // Home Composer Drafts (auto-saved to localStorage, never clobbered by background WS events)
     draft: {
@@ -2888,6 +2889,86 @@
             : ''
         }
 
+        <!-- P2.1-C: UNIFIED EDGE HANDOFF STRIP (shared-file protocol) -->
+        ${
+          Array.isArray(run.handoffs) && run.handoffs.length > 0
+            ? (() => {
+                const statusBadge = {
+                  waiting_client: 'badge-warning',
+                  ready: 'badge-warning',
+                  working: 'badge-primary',
+                  submitted: 'badge-primary',
+                  passed: 'badge-success',
+                  returned: 'badge-warning',
+                  blocked: 'badge-error',
+                  quota_exhausted: 'badge-error',
+                  failed: 'badge-error',
+                };
+                const statusText = {
+                  waiting_client: '待接单',
+                  ready: '已就绪',
+                  working: '处理中',
+                  submitted: '已回传',
+                  passed: '已通过',
+                  returned: '已退回',
+                  blocked: '已阻塞',
+                  quota_exhausted: '额度耗尽',
+                  failed: '失败',
+                };
+                const selHo = state.selectedHandoffId
+                  ? run.handoffs.find((h) => h.handoffId === state.selectedHandoffId)
+                  : null;
+                return `
+                  <div class="card handoff-strip-card" data-handoff-strip="true">
+                    <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+                      <strong style="font-size:12.5px;">连线交接记录（共享文件接力协议 · 共 ${run.handoffs.length} 次）</strong>
+                      ${
+                        run.relayBoardPath
+                          ? `<button type="button" class="btn btn-ghost btn-xs" onclick="window.appUI.copyText(${jsArg(run.relayBoardPath)}, '已复制协作板路径')">${icon('copy', 'svg-icon-sm')}<span>复制 协作.md 路径</span></button>`
+                          : ''
+                      }
+                    </div>
+                    <div class="handoff-strip-row">
+                      ${run.handoffs
+                        .slice(-12)
+                        .map((ho) => {
+                          const fromLabel = ho.fromStepId === '__start__' ? '开始' : ho.fromStepId || '上游';
+                          const toLabel = ho.toStepId === '__end__' ? '结束' : ho.toStepId || ho.toAgentId || '下游';
+                          const isReject = ho.edgeKind === 'reject' || ho.status === 'returned';
+                          const isSel = selHo && selHo.handoffId === ho.handoffId;
+                          return `
+                            <button type="button" class="handoff-chip ${isReject ? 'reject' : ''}" style="${isSel ? 'border-color:var(--primary);' : ''}" onclick="window.appUI.toggleHandoffDetail(${jsArg(ho.handoffId)})">
+                              <span>${escapeHtml(fromLabel)} → ${escapeHtml(toLabel)}</span>
+                              <span class="subtle">r${ho.rev ?? 1}</span>
+                              <span class="badge ${statusBadge[ho.status] || 'badge-muted'}" style="font-size:10.5px;">${escapeHtml(statusText[ho.status] || ho.status)}</span>
+                            </button>
+                          `;
+                        })
+                        .join('')}
+                    </div>
+                    ${
+                      selHo
+                        ? `
+                      <div class="card-subtle" style="font-size:12px;display:flex;flex-direction:column;gap:4px;">
+                        <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;">
+                          <span class="mono"><strong>${escapeHtml(selHo.handoffId)}</strong> · rev ${selHo.rev ?? 1} · 第 ${selHo.round || run.round || 1} 轮</span>
+                          <span>目标成员：<strong>${escapeHtml(getAgent(selHo.toAgentId)?.name || selHo.toAgentId || '未指定')}</strong></span>
+                          <span>最近联系：${escapeHtml(selHo.lastContactAt ? formatRelativeTime(selHo.lastContactAt) : '尚未联系')}</span>
+                        </div>
+                        ${selHo.deliverableDigest ? `<div class="mono subtle">摘要：${escapeHtml(selHo.deliverableDigest)}</div>` : ''}
+                        ${Array.isArray(selHo.deliverablePaths) && selHo.deliverablePaths.length > 0 ? `<div class="muted">交付物：${escapeHtml(selHo.deliverablePaths.join('、'))}</div>` : ''}
+                        ${selHo.reviewFeedback ? `<div class="muted">交接/复验意见：${escapeHtml(selHo.reviewFeedback.slice(0, 300))}</div>` : ''}
+                        ${selHo.boardFilePath || run.relayBoardPath ? `<div class="mono subtle truncate" title="${escapeHtml(selHo.boardFilePath || run.relayBoardPath)}">协作板：${escapeHtml(selHo.boardFilePath || run.relayBoardPath)}</div>` : ''}
+                      </div>
+                    `
+                        : ''
+                    }
+                  </div>
+                `;
+              })()
+            : ''
+        }
+
         <!-- HUMAN GATE APPROVAL CARD (P2.1-B2: strictly waitingSource === 'human_gate') -->
         ${
           run.status === 'waiting_input' && run.waitingSource === 'human_gate' && run.humanGate
@@ -2986,8 +3067,48 @@
               : ''
         }
 
+        <!-- P2.1-C: FILE RELAY WAITING CARD (strictly waitingSource === 'file_relay') -->
+        ${
+          run.status === 'waiting_input' && run.waitingSource === 'file_relay'
+            ? (() => {
+                const activeHo = [...(run.handoffs || [])]
+                  .reverse()
+                  .find((h) => ['waiting_client', 'ready', 'working', 'returned'].includes(h.status));
+                const targetId = activeHo?.toAgentId || currentAgentId;
+                const targetAgent = targetId ? getAgent(targetId) : null;
+                const boardPath = activeHo?.boardFilePath || run.relayBoardPath || '';
+                const hoStatusLabel =
+                  activeHo?.status === 'working'
+                    ? '处理中'
+                    : activeHo?.status === 'returned'
+                      ? '已退回待重做'
+                      : '等待外部 AI 接单';
+                return `
+                  <div class="card file-relay-card" data-file-relay-card="true" data-handoff-id="${escapeHtml(activeHo?.handoffId || '')}">
+                    <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+                      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                        <span class="badge badge-primary">${escapeHtml(hoStatusLabel)}</span>
+                        <strong>共享文件接力：${escapeHtml(targetAgent?.name || targetId || '外部 AI 成员')}</strong>
+                        ${activeHo ? `<span class="mono subtle" style="font-size:11.5px;">${escapeHtml(activeHo.handoffId)} · rev ${activeHo.rev ?? 1}</span>` : ''}
+                      </div>
+                      <span class="muted" style="font-size:12px;">最近联系：${escapeHtml(activeHo?.lastContactAt ? formatRelativeTime(activeHo.lastContactAt) : '尚未联系')}</span>
+                    </div>
+                    <div class="muted" style="font-size:12.5px;">外部客户端可通过 <code>--relay-cli</code>、REST API 或原子写入 <code>receipts/receipt-${escapeHtml(activeHo?.handoffId || '<id>')}.json</code> 接单并回传；离线不代表额度耗尽。</div>
+                    ${boardPath ? `<div class="mono subtle truncate" style="font-size:11.5px;" title="${escapeHtml(boardPath)}">协作板路径：${escapeHtml(boardPath)}</div>` : ''}
+                    <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                      ${targetId ? `<button type="button" class="btn btn-primary btn-xs" onclick="window.appUI.copyRelayGuide(${jsArg(targetId)})">${icon('copy', 'svg-icon-sm')}<span>复制接入引导</span></button>` : ''}
+                      ${boardPath ? `<button type="button" class="btn btn-secondary btn-xs" onclick="window.appUI.copyText(${jsArg(boardPath)}, '已复制协作板路径')">复制 协作.md 路径</button>` : ''}
+                      <button type="button" class="btn btn-secondary btn-xs" style="color:var(--error);" onclick="window.appUI.runControl(${jsArg(run.id)}, 'abort')">中止任务</button>
+                    </div>
+                  </div>
+                `;
+              })()
+            : ''
+        }
+
         <!-- PENDING MANUAL / BRIDGE / CLIPBOARD TASK CARD (Preserves all 6+1 adapters) -->
         ${pendingForRun
+          .filter((t) => !(t.adapter === 'file_relay' && run.waitingSource === 'file_relay'))
           .map((t) => {
             const target = getAgent(t.agentId);
             return `
@@ -3763,11 +3884,13 @@
     if (adapter === 'cli') {
       if (preset === 'dsh') return '原生 CLI (DeepSeek Harness)';
       if (preset === 'codex') return '原生 CLI (Codex)';
+      if (preset === 'claude') return 'Claude Code 终端';
       return '自定义 CLI';
     }
     const map = {
-      mcp: 'MCP 协议 (Antigravity)',
+      mcp: 'MCP 协议（Antigravity / Claude Code / 外部客户端）',
       api: 'HTTP API',
+      file_relay: '共享文件接力 (协作.md)',
       web_bridge: '浏览器桥接',
       clipboard_relay: '剪贴板中继',
       folder_bridge: '文件夹桥接',
@@ -4231,6 +4354,7 @@
             ${
               isCustomCard && !pl.isBuiltin
                 ? `
+              <button class="btn btn-secondary btn-xs" onclick="window.appUI.openCanvasEditor(${jsArg(pl.id)})">画布编辑</button>
               <button class="btn btn-secondary btn-xs" onclick="window.appUI.openPipelineEditorModal(${jsArg(pl.id)})">编辑</button>
               <button class="btn btn-ghost btn-xs" style="color:var(--error);" onclick="window.appUI.deleteCustomPipeline(${jsArg(pl.id)})">删除</button>
             `
@@ -4267,17 +4391,22 @@
             <h2 class="page-h2">工作流管理</h2>
             <p class="page-desc">复制内置模板或创建自定义工作流，自由指定 AI 成员、节点模型、双花括号提示词与返工轮次，并可在工作台直接运行。</p>
           </div>
-          <button id="createWorkflowBtn" class="btn btn-primary btn-sm" onclick="window.appUI.openPipelineEditorModal()">
-            ${icon('plus', 'svg-icon-sm')}<span>新建自定义工作流</span>
-          </button>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            <button id="createCanvasWorkflowBtn" class="btn btn-primary btn-sm" onclick="window.appUI.openCanvasEditor(null, 'dev_audit')">
+              ${icon('workflow', 'svg-icon-sm')}<span>新建画布工作流</span>
+            </button>
+            <button id="createWorkflowBtn" class="btn btn-secondary btn-sm" onclick="window.appUI.openPipelineEditorModal()">
+              ${icon('plus', 'svg-icon-sm')}<span>表单新建</span>
+            </button>
+          </div>
         </div>
 
         <div class="card-subtle" style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;">
           <div>
-            <strong>P2.0 自定义工作流引擎已启用 · P2.1 拖拽画布即将推出</strong>
-            <div class="muted" style="font-size:13px;">当前可定制任意多步顺序/循环工作流并真实调度执行；节点拖拽连线画布（P2.1）将在下一阶段开放。</div>
+            <strong>P2.1-C 可视化画布工作流已启用 · 连线即共享文件交接</strong>
+            <div class="muted" style="font-size:13px;">支持三栏拖拽连线、四种开箱即用预设与实时图编译校验；每条连线均遵循 协作.md 接力协议，点击连线可查看交接机制与退回轮次。</div>
           </div>
-          <span class="badge badge-success">P2.0 已就绪</span>
+          <span class="badge badge-success">P2.1-C 已就绪</span>
         </div>
 
         <div class="wf-section-title">
@@ -4741,6 +4870,7 @@
   }
 
   const API_PROVIDER_PRESETS = [
+    { id: 'preset:anthropic', name: 'Anthropic Claude API (BYOK)', apiFormat: 'anthropic', apiBaseUrl: 'https://api.anthropic.com' },
     { id: 'preset:openai', name: 'OpenAI 官方', apiFormat: 'openai', apiBaseUrl: 'https://api.openai.com/v1' },
     { id: 'preset:deepseek', name: 'DeepSeek 官方 API', apiFormat: 'openai', apiBaseUrl: 'https://api.deepseek.com/v1' },
     { id: 'preset:gemini', name: 'Google Gemini API', apiFormat: 'gemini', apiBaseUrl: 'https://generativelanguage.googleapis.com/v1beta' },
@@ -4775,6 +4905,10 @@
       const g = groups.find((x) => x.provider === 'codex');
       return g || null;
     }
+    if (f.adapter === 'cli' && f.cliPreset === 'claude') {
+      const g = groups.find((x) => x.provider === 'claude');
+      return g || null;
+    }
     if (f.adapter === 'cli' && f.cliPreset === 'dsh') {
       const prov = (f.dshProvider || 'deepseek-account').toLowerCase();
       const g = groups.find((x) => x.provider.toLowerCase() === prov);
@@ -4787,6 +4921,10 @@
       }
       if (f.apiFormat === 'gemini') {
         const g = groups.find((x) => x.provider === 'gemini-api');
+        if (g) return g;
+      }
+      if (f.apiFormat === 'anthropic') {
+        const g = groups.find((x) => x.provider === 'anthropic');
         if (g) return g;
       }
       const host = safeOriginHost(f.apiBaseUrl).toLowerCase();
@@ -4808,6 +4946,7 @@
       : seed.cliPreset || (adapter === 'cli' ? 'codex' : 'generic');
     const codexClient = state.detectedClients.find((c) => c.id === 'codex');
     const dshClient = state.detectedClients.find((c) => c.id === 'deepseek-harness');
+    const claudeClient = state.detectedClients.find((c) => c.id === 'claude_cli');
 
     const initialModel = existing
       ? cfg.cliModel || cfg.model || ''
@@ -4835,8 +4974,13 @@
           ? codexClient?.executablePath || ''
           : cliPreset === 'dsh'
             ? dshClient?.entryPath || ''
-            : '',
+            : cliPreset === 'claude'
+              ? claudeClient?.executablePath || ''
+              : '',
       codexSandbox: existing ? cfg.codexSandbox || 'read-only' : seed.codexSandbox || 'read-only',
+      claudePermissionMode: existing ? cfg.claudePermissionMode || 'default' : seed.claudePermissionMode || 'default',
+      relayDir: existing ? cfg.relayDir || '' : seed.relayDir || '',
+      activeQuickPreset: seed.quickPreset || '',
       apiFormat: existing ? cfg.apiFormat || 'openai' : seed.apiFormat || 'openai',
       apiProviderId: existing ? cfg.apiProviderId || '' : seed.apiProviderId || '',
       apiBaseUrl: initialBaseUrl,
@@ -4933,6 +5077,8 @@
     const presetRoles = ['统筹师', '架构师', '开发工程师', '代码审计员', '测试工程师', '产品经理'];
     const codexClient = state.detectedClients.find((c) => c.id === 'codex');
     const dshClient = state.detectedClients.find((c) => c.id === 'deepseek-harness');
+    const claudeClient = state.detectedClients.find((c) => c.id === 'claude_cli');
+    const claudeDesktop = state.detectedClients.find((c) => c.id === 'claude_desktop');
     const agClient = state.detectedClients.find((c) => c.id === 'antigravity');
     const dshProviders =
       state.modelsOverview.dshProviders?.length > 0
@@ -4985,13 +5131,22 @@
     // Channel-specific config section (hides all irrelevant fields!)
     let channelSectionHtml = '';
     if (f.adapter === 'cli') {
-      const activeClient = f.cliPreset === 'codex' ? codexClient : f.cliPreset === 'dsh' ? dshClient : null;
+      const activeClient =
+        f.cliPreset === 'codex'
+          ? codexClient
+          : f.cliPreset === 'dsh'
+            ? dshClient
+            : f.cliPreset === 'claude'
+              ? claudeClient
+              : null;
       const detectedPath =
         f.cliPreset === 'codex'
           ? codexClient?.executablePath || ''
           : f.cliPreset === 'dsh'
             ? dshClient?.entryPath || ''
-            : '';
+            : f.cliPreset === 'claude'
+              ? claudeClient?.executablePath || ''
+              : '';
       const authDotCls = activeClient?.installed
         ? activeClient.authStatus === 'authenticated'
           ? 'dot-success'
@@ -5000,9 +5155,13 @@
       const authText = activeClient
         ? activeClient.installed
           ? activeClient.authStatus === 'authenticated'
-            ? `已检测到登录信息（${activeClient.authMethod || '本机客户端授权'}）`
-            : '已安装客户端，尚未检测到登录态'
-          : '未检测到本机安装，请先安装对应客户端'
+            ? `已检测到本机客户端（${activeClient.authMethod || '官方客户端授权'}）`
+            : f.cliPreset === 'claude'
+              ? '已安装 Claude Code CLI（不读取登录凭据，由客户端自行管理授权）'
+              : '已安装客户端，尚未检测到登录态'
+          : f.cliPreset === 'claude'
+            ? '未检测到 claude CLI（可先安装 @anthropic-ai/claude-code 或改用 Claude API / MCP）'
+            : '未检测到本机安装，请先安装对应客户端'
         : '本地自定义命令行通道';
 
       channelSectionHtml = `
@@ -5012,6 +5171,7 @@
             <select class="select select-sm" onchange="window.appUI.updateAgentForm('cliPreset', this.value, true)">
               <option value="codex" ${f.cliPreset === 'codex' ? 'selected' : ''}>OpenAI Codex (codex)</option>
               <option value="dsh" ${f.cliPreset === 'dsh' ? 'selected' : ''}>DeepSeek Harness (dsh)</option>
+              <option value="claude" ${f.cliPreset === 'claude' ? 'selected' : ''}>Claude Code 终端 (claude)</option>
               <option value="generic" ${f.cliPreset === 'generic' ? 'selected' : ''}>自定义命令行 CLI</option>
             </select>
           </div>
@@ -5041,7 +5201,18 @@
               </select>
             </div>
           `
-                : `
+                : f.cliPreset === 'claude'
+                  ? `
+            <div class="field-group">
+              <label class="field-label">Claude Code 权限模式</label>
+              <select class="select select-sm" onchange="window.appUI.updateAgentForm('claudePermissionMode', this.value, false)">
+                <option value="plan" ${f.claudePermissionMode === 'plan' ? 'selected' : ''}>只读计划审查 (plan)</option>
+                <option value="default" ${f.claudePermissionMode === 'default' ? 'selected' : ''}>默认受控模式 (default)</option>
+                <option value="acceptEdits" ${f.claudePermissionMode === 'acceptEdits' ? 'selected' : ''}>自动接受编辑 (acceptEdits)</option>
+              </select>
+            </div>
+          `
+                  : `
             <div class="field-group">
               <label class="field-label">可执行命令</label>
               <input class="input input-sm mono" value="${escapeHtml(f.cliPath)}" placeholder="例如：claude / gemini / node" oninput="window.appUI.updateAgentForm('cliPath', this.value, false)" />
@@ -5051,7 +5222,7 @@
         </div>
 
         ${
-          f.cliPreset === 'codex' || f.cliPreset === 'dsh'
+          f.cliPreset === 'codex' || f.cliPreset === 'dsh' || f.cliPreset === 'claude'
             ? `
           <div class="detect-status-bar">
             <div style="min-width:0;flex:1;">
@@ -5061,8 +5232,13 @@
                 ${activeClient?.version ? `<span class="mono subtle">${escapeHtml(activeClient.version)}</span>` : ''}
               </div>
               <div class="mono muted truncate" style="font-size:11.5px;margin-top:3px;" title="${escapeHtml(f.cliPath || detectedPath || '自动检测')}">
-                可执行路径：${escapeHtml(f.cliPath || detectedPath || '自动检测路径')}
+                可执行路径：${escapeHtml(f.cliPath || detectedPath || '未检测到（可在高级设置手动填写路径）')}
               </div>
+              ${
+                f.cliPreset === 'claude' && !activeClient?.installed && claudeDesktop?.installed
+                  ? `<div class="muted" style="font-size:11.5px;margin-top:3px;">检测到已安装 Claude 桌面版，但未检测到独立 <code>claude</code> 终端 CLI；也可切换到「Claude 桌面版 (MCP)」或「Claude API」接入。</div>`
+                  : ''
+              }
             </div>
             <button class="btn btn-secondary btn-xs" onclick="window.appUI.redetectInAgentModal()">${icon('refresh', 'svg-icon-sm')}<span>重新检测</span></button>
           </div>
@@ -5088,6 +5264,7 @@
             <label class="field-label">API 协议</label>
             <select class="select select-sm" onchange="window.appUI.updateAgentForm('apiFormat', this.value, true)">
               <option value="openai" ${f.apiFormat === 'openai' ? 'selected' : ''}>OpenAI Compatible</option>
+              <option value="anthropic" ${f.apiFormat === 'anthropic' ? 'selected' : ''}>Anthropic Claude API</option>
               <option value="gemini" ${f.apiFormat === 'gemini' ? 'selected' : ''}>Google Gemini API</option>
               <option value="ollama" ${f.apiFormat === 'ollama' ? 'selected' : ''}>Ollama 本地 API</option>
             </select>
@@ -5096,14 +5273,14 @@
 
         <div class="field-group">
           <label class="field-label">Base URL（自动规范化，不会重复拼接 /v1 或 /models）</label>
-          <input class="input input-sm mono" value="${escapeHtml(f.apiBaseUrl)}" placeholder="https://api.openai.com/v1" oninput="window.appUI.updateAgentForm('apiBaseUrl', this.value, false)" />
+          <input class="input input-sm mono" value="${escapeHtml(f.apiBaseUrl)}" placeholder="${f.apiFormat === 'anthropic' ? 'https://api.anthropic.com' : 'https://api.openai.com/v1'}" oninput="window.appUI.updateAgentForm('apiBaseUrl', this.value, false)" />
         </div>
 
         ${
           f.apiFormat !== 'ollama'
             ? `
           <div class="field-group">
-            <label class="field-label">API Key（后端安全保存，前端脱敏展示）</label>
+            <label class="field-label">API Key（BYOK 自备密钥，后端安全保存，前端脱敏展示）</label>
             <input type="password" class="input input-sm mono" value="${escapeHtml(f.apiKey)}" placeholder="${
               baseUrlChanged
                 ? 'Base URL 已变更，请重新填写新服务商 API Key'
@@ -5128,10 +5305,26 @@
         <div class="detect-status-bar">
           <div>
             <div style="display:flex;align-items:center;gap:7px;">
-              <span class="dot ${agClient?.installed ? 'dot-success' : 'dot-warning'}"></span>
-              <strong>Antigravity MCP 通道（模型由外部客户端控制）</strong>
+              <span class="dot ${agClient?.installed || claudeDesktop?.installed ? 'dot-success' : 'dot-warning'}"></span>
+              <strong>通用 MCP 通道（模型由外部客户端控制）</strong>
             </div>
-            <div class="muted" style="font-size:12px;margin-top:3px;">MCP 模式下实际推理模型由 Antigravity IDE 当前会话决定，Hub 仅展示公开模型信息，不提供强制模型切换。</div>
+            <div class="muted" style="font-size:12px;margin-top:3px;">支持 Antigravity、Claude Code Desktop 及任意兼容 MCP 的外部客户端。实际推理模型由外部客户端当前会话决定，Hub 如实显示“外部客户端控制”，不读取客户端登录凭据。</div>
+          </div>
+        </div>
+      `;
+    } else if (f.adapter === 'file_relay') {
+      channelSectionHtml = `
+        <div class="detect-status-bar" style="flex-direction:column;align-items:stretch;gap:8px;">
+          <div>
+            <div style="display:flex;align-items:center;gap:7px;justify-content:space-between;flex-wrap:wrap;">
+              <strong>共享文件接力通道（协作.md 协议）</strong>
+              ${f.isEdit && f.id ? `<button type="button" class="btn btn-secondary btn-xs" onclick="window.appUI.copyRelayGuide(${jsArg(f.id)})">${icon('copy', 'svg-icon-sm')}<span>复制 --relay-cli 接入引导</span></button>` : ''}
+            </div>
+            <div class="muted" style="font-size:12px;margin-top:3px;">每次任务自动生成独立目录（<code>协作.md</code> / <code>state.json</code> / <code>receipts/</code>），支持任何外部 AI 通过 <code>--relay-cli</code>、REST API 或原子写入回执文件接单、认领、退回与提交。离线不等于额度耗尽。</div>
+          </div>
+          <div class="field-group">
+            <label class="field-label">自定义接力目录（可选，留空使用默认 dataDir/relays）</label>
+            <input class="input input-sm mono" value="${escapeHtml(f.relayDir || '')}" placeholder="留空自动使用独立任务目录" oninput="window.appUI.updateAgentForm('relayDir', this.value, false)" />
           </div>
         </div>
       `;
@@ -5148,23 +5341,55 @@
         ? 'Codex CLI (app-server)'
         : f.adapter === 'cli' && f.cliPreset === 'dsh'
           ? `DeepSeek Harness (${f.dshProvider})`
-          : f.adapter === 'api'
-            ? safeOriginHost(f.apiBaseUrl) || '目标服务商'
-            : adapterChannelLabel(f.adapter);
+          : f.adapter === 'cli' && f.cliPreset === 'claude'
+            ? 'Claude Code 预设目录'
+            : f.adapter === 'api'
+              ? safeOriginHost(f.apiBaseUrl) || '目标服务商'
+              : adapterChannelLabel(f.adapter);
+
+    const quickPresetCardsHtml = !f.isEdit
+      ? `
+        <div>
+          <div class="field-label" style="margin-bottom:6px;">快速选择接入方式</div>
+          <div class="client-quick-grid">
+            ${[
+              { id: 'codex_cli', title: 'Codex 终端', sub: codexClient?.installed ? '已检测 · 本机授权' : 'CLI 通道' },
+              { id: 'dsh_cli', title: 'DeepSeek 终端', sub: dshClient?.installed ? '已检测 · Harness' : 'CLI 通道' },
+              { id: 'claude_cli', title: 'Claude Code 终端', sub: claudeClient?.installed ? '已检测 CLI' : '未装 CLI 可选右侧' },
+              { id: 'claude_mcp', title: 'Claude 桌面版 (MCP)', sub: claudeDesktop?.installed ? '已检测 · 外部控制' : '通用 MCP 接入' },
+              { id: 'claude_api', title: 'Claude API', sub: 'BYOK 自备 Key' },
+              { id: 'openai_api', title: 'OpenAI / DeepSeek API', sub: '兼容协议 · BYOK' },
+              { id: 'file_relay', title: '共享文件接力', sub: '协作.md 通用协议' },
+              { id: 'custom_cli', title: '自定义 CLI / 桥接', sub: '任意本地命令' },
+            ]
+              .map(
+                (card) => `
+                <button type="button" class="client-quick-card ${f.activeQuickPreset === card.id ? 'active' : ''}" onclick="window.appUI.applyAgentQuickPreset(${jsArg(card.id)})">
+                  <strong>${escapeHtml(card.title)}</strong>
+                  <small>${escapeHtml(card.sub)}</small>
+                </button>`
+              )
+              .join('')}
+          </div>
+        </div>
+      `
+      : '';
 
     const bodyHtml = `
       <div style="display:flex;flex-direction:column;gap:12px;">
+        ${quickPresetCardsHtml}
         <div class="form-row-2">
           <div class="field-group">
             <label class="field-label">成员名称</label>
-            <input class="input input-sm" value="${escapeHtml(f.name)}" placeholder="例如：GPT 代码审计官 / DeepSeek 架构师" oninput="window.appUI.updateAgentForm('name', this.value, false)" />
+            <input class="input input-sm" value="${escapeHtml(f.name)}" placeholder="例如：Claude 架构师 / GPT 代码审计官" oninput="window.appUI.updateAgentForm('name', this.value, false)" />
           </div>
           <div class="field-group">
             <label class="field-label">接入方式</label>
             <select class="select select-sm" onchange="window.appUI.updateAgentForm('adapter', this.value, true)">
-              <option value="cli" ${f.adapter === 'cli' ? 'selected' : ''}>原生 CLI（Codex / DeepSeek Harness）</option>
-              <option value="api" ${f.adapter === 'api' ? 'selected' : ''}>REST API（OpenAI / DeepSeek / Gemini / Ollama）</option>
-              <option value="mcp" ${f.adapter === 'mcp' ? 'selected' : ''}>MCP 协议（Antigravity）</option>
+              <option value="cli" ${f.adapter === 'cli' ? 'selected' : ''}>原生 CLI（Codex / DeepSeek / Claude Code）</option>
+              <option value="api" ${f.adapter === 'api' ? 'selected' : ''}>REST API（Claude / OpenAI / DeepSeek / Gemini / Ollama）</option>
+              <option value="mcp" ${f.adapter === 'mcp' ? 'selected' : ''}>MCP 协议（Antigravity / Claude Code / 外部客户端）</option>
+              <option value="file_relay" ${f.adapter === 'file_relay' ? 'selected' : ''}>共享文件接力（协作.md）</option>
               <option value="web_bridge" ${f.adapter === 'web_bridge' ? 'selected' : ''}>浏览器桥接</option>
               <option value="folder_bridge" ${f.adapter === 'folder_bridge' ? 'selected' : ''}>文件夹桥接</option>
               <option value="clipboard_relay" ${f.adapter === 'clipboard_relay' ? 'selected' : ''}>剪贴板中继</option>
@@ -7360,6 +7585,113 @@
       await this.refreshSingleProvider('api', '', p.id);
     },
 
+    // --- P2.1-C: Visual Canvas, Shared-File Handoff Detail, Quick Presets ---
+    toggleHandoffDetail(handoffId) {
+      state.selectedHandoffId = state.selectedHandoffId === handoffId ? null : handoffId;
+      renderCurrentPage();
+    },
+
+    async openCanvasEditor(pipelineId = null, preset = 'dev_audit') {
+      if (!window.workflowCanvas && typeof window.createWorkflowCanvasController === 'function') {
+        window.workflowCanvas = window.createWorkflowCanvasController({
+          api,
+          getAgents: () => state.agents,
+          getRoles: () => ['developer', 'auditor', 'architect', 'coordinator', 'reviewer'],
+          toast: showToast,
+          onSaved: async () => {
+            await refreshStateSilent();
+            renderCurrentPage();
+          },
+          onUseInHome: (savedId) => {
+            this.usePipelineInHome(savedId);
+          },
+        });
+      }
+      if (!window.workflowCanvas) {
+        showToast('画布控制器未加载，请刷新页面后重试', 'error');
+        return;
+      }
+      const pl = pipelineId ? state.pipelines.find((p) => p.id === pipelineId) || null : null;
+      await window.workflowCanvas.open(pl, preset);
+    },
+
+    applyAgentQuickPreset(presetId) {
+      const f = state.agentForm;
+      if (!f || f.isEdit) return;
+      const codexC = state.detectedClients.find((c) => c.id === 'codex');
+      const dshC = state.detectedClients.find((c) => c.id === 'deepseek-harness');
+      const claudeC = state.detectedClients.find((c) => c.id === 'claude_cli');
+      f.activeQuickPreset = presetId;
+      f.model = '';
+      f.modelDisplayName = '';
+      f.modelSource = '';
+      f.reasoningEffort = '';
+      f.effortNotice = '';
+      f.discoveryResult = null;
+      f.models = [];
+      f.apiProviderId = '';
+      f.selectedProviderPreset = '';
+      if (presetId === 'codex_cli') {
+        f.adapter = 'cli'; f.cliPreset = 'codex'; f.cliPath = codexC?.executablePath || '';
+        if (!f.name) f.name = 'Codex 成员';
+      } else if (presetId === 'dsh_cli') {
+        f.adapter = 'cli'; f.cliPreset = 'dsh'; f.cliPath = dshC?.entryPath || '';
+        if (!f.name) f.name = 'DeepSeek 成员';
+      } else if (presetId === 'claude_cli') {
+        f.adapter = 'cli'; f.cliPreset = 'claude'; f.cliPath = claudeC?.executablePath || '';
+        f.claudePermissionMode = 'default';
+        if (!f.name) f.name = 'Claude Code 终端';
+      } else if (presetId === 'claude_mcp') {
+        f.adapter = 'mcp'; f.cliPreset = 'generic'; f.id = f.id || 'claude-code-local';
+        if (!f.name) f.name = 'Claude 桌面版 (MCP)';
+      } else if (presetId === 'claude_api') {
+        f.adapter = 'api'; f.apiFormat = 'anthropic'; f.apiBaseUrl = 'https://api.anthropic.com';
+        f.selectedProviderPreset = 'preset:anthropic';
+        if (!f.name) f.name = 'Claude API 成员';
+      } else if (presetId === 'openai_api') {
+        f.adapter = 'api'; f.apiFormat = 'openai'; f.apiBaseUrl = 'https://api.openai.com/v1';
+        f.selectedProviderPreset = 'preset:openai';
+        if (!f.name) f.name = 'OpenAI 兼容 API';
+      } else if (presetId === 'file_relay') {
+        f.adapter = 'file_relay'; f.cliPreset = 'generic';
+        if (!f.name) f.name = '外部接力成员';
+      } else if (presetId === 'custom_cli') {
+        f.adapter = 'cli'; f.cliPreset = 'generic'; f.cliPath = '';
+        if (!f.name) f.name = '自定义 CLI 成员';
+      }
+      const cached = findCachedModelsForForm(f);
+      if (cached) {
+        f.models = cached.models || [];
+        f.discoveryResult = {
+          ok: true,
+          source: cached.source,
+          sourceLabel: cached.sourceLabel,
+          controlMode: cached.controlMode,
+          fetchedAt: cached.fetchedAt,
+          fromCache: true,
+          warning: cached.warning,
+          provider: cached.provider,
+          providerLabel: cached.providerLabel,
+        };
+      }
+      renderAgentModal();
+    },
+
+    async copyRelayGuide(agentId) {
+      try {
+        const res = await api(`/api/agents/${encodeURIComponent(agentId)}/relay-guide`);
+        const text = res.copyText || res.commands?.wait || res.summary || '';
+        if (!text) {
+          showToast('暂无可复制的接入引导', 'warning');
+          return;
+        }
+        await navigator.clipboard.writeText(text);
+        showToast('已复制共享文件接力接入引导（--relay-cli）', 'success');
+      } catch (err) {
+        showToast(`获取接入引导失败：${err.message}`, 'error');
+      }
+    },
+
     // --- Interactive Add / Edit AI Member Form Handlers ---
     renderAgentModalOnly() {
       renderAgentModal();
@@ -7380,12 +7712,15 @@
         if (key === 'cliPreset') {
           const codexC = state.detectedClients.find((c) => c.id === 'codex');
           const dshC = state.detectedClients.find((c) => c.id === 'deepseek-harness');
+          const claudeC = state.detectedClients.find((c) => c.id === 'claude_cli');
           f.cliPath =
             value === 'codex'
               ? codexC?.executablePath || ''
               : value === 'dsh'
                 ? dshC?.entryPath || ''
-                : '';
+                : value === 'claude'
+                  ? claudeC?.executablePath || ''
+                  : '';
         }
         const cached = findCachedModelsForForm(f);
         if (cached) {
@@ -7475,8 +7810,10 @@
         if (f) {
           const codexC = state.detectedClients.find((c) => c.id === 'codex');
           const dshC = state.detectedClients.find((c) => c.id === 'deepseek-harness');
+          const claudeC = state.detectedClients.find((c) => c.id === 'claude_cli');
           if (f.cliPreset === 'codex' && codexC?.executablePath) f.cliPath = codexC.executablePath;
           if (f.cliPreset === 'dsh' && dshC?.entryPath) f.cliPath = dshC.entryPath;
+          if (f.cliPreset === 'claude' && claudeC?.executablePath) f.cliPath = claudeC.executablePath;
           renderAgentModal();
         }
         showToast('已重新检测本机客户端路径与登录状态', 'success');
@@ -7675,6 +8012,10 @@
           config.dshReasoningEffort = f.reasoningEffort || undefined;
           config.reasoningEffort = f.reasoningEffort || undefined;
           if (f.cliPath?.trim()) config.dshBinPath = f.cliPath.trim();
+        } else if (f.cliPreset === 'claude') {
+          config.claudePermissionMode = f.claudePermissionMode || 'default';
+          if (f.cliPath?.trim()) config.cliCommand = f.cliPath.trim();
+          config.reasoningEffort = f.reasoningEffort || undefined;
         } else {
           if (f.cliPath?.trim()) config.cliCommand = f.cliPath.trim();
           if (f.customDiscoveryCommand?.trim()) config.customDiscoveryCommand = f.customDiscoveryCommand.trim();
@@ -7687,6 +8028,9 @@
         config.apiKey = (f.apiKey || '').trim() || undefined;
         config.model = modelVal || undefined;
         config.reasoningEffort = f.reasoningEffort || undefined;
+      } else if (f.adapter === 'file_relay') {
+        config.model = modelVal || undefined;
+        if (f.relayDir?.trim()) config.relayDir = f.relayDir.trim();
       } else {
         config.model = modelVal || undefined;
       }
@@ -8989,6 +9333,21 @@
   async function boot() {
     initStaticIconsAndListeners();
     applyTheme(state.themePref, false);
+    if (typeof window.createWorkflowCanvasController === 'function') {
+      window.workflowCanvas = window.createWorkflowCanvasController({
+        api,
+        getAgents: () => state.agents,
+        getRoles: () => ['developer', 'auditor', 'architect', 'coordinator', 'reviewer'],
+        toast: showToast,
+        onSaved: async () => {
+          await refreshStateSilent();
+          renderCurrentPage();
+        },
+        onUseInHome: (savedId) => {
+          window.appUI.usePipelineInHome(savedId);
+        },
+      });
+    }
 
     // Restore route on refresh (or default to #/home)
     if (!location.hash) {

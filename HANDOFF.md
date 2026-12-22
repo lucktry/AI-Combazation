@@ -15,8 +15,10 @@
    git status; git log --oneline -n 5
    ```
 3. **当前所处卡点说明**：
-   - **P2.1-A 已通过（`4bb00f7`）；P2.1-B1 已通过 Codex 正式验收（`f81081c`，`PASSED B1-f448c5ec-5`）；P2.1-B2 设计已批准（`a891e57`），Stage 2 实现、崩溃恢复与旧编辑器无损保存均已完成，Codex B2 五份脚本 `34/34`（`gate 8/8`、`edges 8/8`、`crash 10/10`、`resume 3/3`、`editor 5/5`）、`B2-01..B2-28` 全 20 组、语料库 `104+21+40`、Scenarios `0–35` + EXE 冒烟/单实例全部通过**（`feat/v2-p2-1`，V2 EXE 大小 `95,145,472` 字节，SHA-256 `3D74C753C957C04CA9736C322A7F3114E60D9E360FF880903D9FDD627715B417`）。
-   - **暂勿直接开工 P2.1-C、P2.1.1 或创建稳定标签/公开发布**，等待 Codex 通过 `AI-Combazation-协作.md` 完成 B2 独立验收后再推进 **P2.1-C → P2.1-D → P2.1.1 → Release-Gate**。
+   - **P2.1-A (`4bb00f7`)、P2.1-B1 (`f81081c`)、P2.1-B2 (`c899bf0`, `PASSED B2-37b5d689-21 code`) 均已通过 Codex 正式验收；P2.1-C 已完成本地实现与全量隔离验证**（`feat/v2-p2-1`，V2 EXE 大小 `95,281,664` 字节 / 90.87 MB，SHA-256 `794DCFAD32591AF7E20E95898D3F19E737E1B5B452CD57BAAE169294185090E8`）。
+   - P2.1-C 验证汇总：`tests/p21c-relay-canvas-claude.test.mjs` **5/5**、`workflow-graph-corpus` **104+21+40**、`human-gate-b2` **20/20 组**、`integration.test.mjs` **Scenarios 0–35 + Bonus + EXE 冒烟/单实例**、Codex 只读回归脚本 **38/38**（`gate 8/8`、`edges 8/8`、`crash 10/10`、`resume 3/3`、`editor 5/5`、`claude-mcp 4/4`）、密钥扫描 **0 匹配**、隔离浏览器 QA（8 快速卡 + Claude Code 诚实检测、三栏画布 + 连线交接卡片 + 保存刷新持久化、`file_relay` 专属等待卡片与 `human_gate` 隔离、0 控制台/HTTP 错误）全部通过。
+   - **尚未验证的范围**：Claude Code CLI、Anthropic API 与 `file_relay` 均通过模拟可执行脚本 / 本地模拟 HTTP / 模拟客户端验证；真实 Claude 账号终端/桌面版/API、Linux 构建与付费远端模型调用尚未运行。
+   - **Codex 额度已耗尽**：当前不再向 `AI-Combazation-协作.md` 提验或轮询。后续按 **P2.1-D → 真机/跨平台校验 → Release-Gate** 推进，暂不创建稳定标签或公开发布。
 
 ---
 
@@ -35,7 +37,11 @@
 | [src/diagnostics.ts](file:///I:/Antigravity/Antigravity%20Project/AI%20Combazation/src/diagnostics.ts) | `evaluateAgentReadOnlyCapability`、`evaluateAgentWriteCapability`、`resolveAgentDisplay`（优先读取 `lastFailure` 精确归因）、`classifyRunError`、`getStageLabelChinese` |
 | [src/store.ts](file:///I:/Antigravity/Antigravity%20Project/AI%20Combazation/src/store.ts) | 本地 JSON 持久化、`config.v2.bak-*.json` 自动备份与 v2→v3 幂等迁移、`createDefaultRoleAssignments`、`runs/` 持久化、回收站与软删除 |
 | [src/hub.ts](file:///I:/Antigravity/Antigravity%20Project/AI%20Combazation/src/hub.ts) | 运行状态锁、工作区写入控制、暂停/恢复 Promise 队列、日志追加与事件广播 |
-| [src/adapters/cli.ts](file:///I:/Antigravity/Antigravity%20Project/AI%20Combazation/src/adapters/cli.ts) | DSH（通过临时 `--patch` YAML 传模型/Provider/推理等级）、Codex（`--sandbox read-only`/`workspace-write` 与 `-m` / `model_reasoning_effort`）、Custom CLI（环境变量 `AI_COMBAZATION_MODEL` / `AI_COMBAZATION_REASONING_EFFORT`） |
+| [src/handoff-relay.ts](file:///I:/Antigravity/Antigravity%20Project/AI%20Combazation/src/handoff-relay.ts) | **P2.1-C 核心**：共享文件接力协议（每任务 `<dataDir>/relays/<runId>/` 下 `协作.md`、`state.json`、`receipts/`、`rejected/`）、原子写入与密钥拦截脱敏、`heartbeatRelayAgent`、`claimRelayHandoff`、`submitRelayHandoff`、`ingestReceiptFileIfReady`、`buildRelayConnectGuide` |
+| [src/adapters/file-relay.ts](file:///I:/Antigravity/Antigravity%20Project/AI%20Combazation/src/adapters/file-relay.ts) | **P2.1-C 核心**：`file_relay` 一等外部通道适配器（置 `waitingSource: 'file_relay'`、轮询原子回执、支持 `--relay-cli` 与 REST 接单） |
+| [src/adapters/cli.ts](file:///I:/Antigravity/Antigravity%20Project/AI%20Combazation/src/adapters/cli.ts) | DSH、Codex、Claude Code（`cliPreset: 'claude'`，支持 Windows `.cmd/.bat` 通过 `cmd.exe /d /s /c` 启动、`--permission-mode`、环境脱敏）与 Custom CLI |
+| [src/adapters/api.ts](file:///I:/Antigravity/Antigravity%20Project/AI%20Combazation/src/adapters/api.ts) | OpenAI Compatible、Gemini、Ollama 与 **Anthropic Claude API**（`apiFormat: 'anthropic'`, `/v1/messages`, `x-api-key`, BYOK 与报错脱敏） |
+| [web/workflow-canvas.js](file:///I:/Antigravity/Antigravity%20Project/AI%20Combazation/web/workflow-canvas.js) | **P2.1-C 核心**：零依赖原生 HTML+SVG 三栏可视化画布编辑器（4 种开箱预设、拖拽连线、实时图编译、点击连线查看共享文件交接机制、右侧渐进式披露检查器；完整保留旧版 `openPipelineEditorModal` 锚点） |
 | [src/model-discovery/index.ts](file:///I:/Antigravity/Antigravity%20Project/AI%20Combazation/src/model-discovery/index.ts) | 统一模型发现入口、缓存隔离读写与凭证保护（Codex / DSH / OpenAI Compatible / Gemini / Ollama / Generic） |
 | [web/app.js](file:///I:/Antigravity/Antigravity%20Project/AI%20Combazation/web/app.js) | 三栏桌面应用逻辑；P2.1 将在此配合 [web/index.html](file:///I:/Antigravity/Antigravity%20Project/AI%20Combazation/web/index.html) 与 [web/styles.css](file:///I:/Antigravity/Antigravity%20Project/AI%20Combazation/web/styles.css) 扩展工作流拖拽画布与图编译器（如拆分新脚本如 `web/workflow-editor.js`，需同步确认 `scripts/embed-assets.mjs` 与 `src/assets.ts` / `src/server.ts` 一并嵌入与路由放行） |
 

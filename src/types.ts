@@ -3,11 +3,12 @@ export type AdapterType =
   | 'web_bridge'
   | 'clipboard_relay'
   | 'folder_bridge'
+  | 'file_relay'
   | 'cli'
   | 'api'
   | 'desktop_ui';
 
-export type CliPreset = 'generic' | 'dsh' | 'codex';
+export type CliPreset = 'generic' | 'dsh' | 'codex' | 'claude';
 export type CodexSandboxMode = 'read-only' | 'workspace-write' | 'danger-full-access';
 
 export type CollabMode =
@@ -167,7 +168,7 @@ export interface FinalizationRoundRecord {
 
 export interface AgentAdapterConfig {
   // API adapter
-  apiFormat?: 'openai' | 'gemini' | 'ollama';
+  apiFormat?: 'openai' | 'gemini' | 'ollama' | 'anthropic';
   apiBaseUrl?: string;
   apiKey?: string;
   hasApiKey?: boolean;
@@ -198,9 +199,11 @@ export interface AgentAdapterConfig {
   cliSessionId?: string;
   cliReuseSession?: boolean;
   cliUseJsonEvents?: boolean;
+  claudePermissionMode?: 'plan' | 'default' | 'acceptEdits';
 
-  // Folder bridge adapter
+  // Folder bridge / shared-file relay adapter
   folderDir?: string;
+  relayDir?: string;
 
   // Clipboard relay adapter
   clipboardAutoForward?: boolean;
@@ -222,7 +225,48 @@ export interface AgentConfig {
 
 export type StepType = 'work' | 'audit' | 'notify' | 'human_gate';
 
-export type WaitingSource = 'human_gate' | 'manual_bridge' | 'clipboard_relay';
+export type WaitingSource = 'human_gate' | 'file_relay' | 'manual_bridge' | 'clipboard_relay';
+
+export type HandoffStatus =
+  | 'waiting_client'
+  | 'ready'
+  | 'working'
+  | 'submitted'
+  | 'returned'
+  | 'passed'
+  | 'blocked'
+  | 'aborted'
+  | 'quota_exhausted';
+
+export interface HandoffRecord {
+  handoffId: string;
+  runId: string;
+  executionScopeId: string;
+  pipelineVersion: number;
+  edgeId?: string;
+  edgeKind: 'forward' | 'reject';
+  fromStepId: string;
+  fromStepName: string;
+  fromAgentId: string;
+  toStepId: string;
+  toStepName: string;
+  toAgentId: string;
+  toAdapter: AdapterType | 'human_gate';
+  round: number;
+  attempt: number;
+  rev: number;
+  status: HandoffStatus;
+  summary: string;
+  deliverablePaths: string[];
+  deliverableDigest?: string;
+  reviewFeedback?: string;
+  claimedBy?: string;
+  claimedAt?: string;
+  submittedAt?: string;
+  lastContactAt?: string;
+  boardFilePath?: string;
+  updatedAt: string;
+}
 
 export type HumanGateStatus =
   | 'pending'
@@ -726,6 +770,8 @@ export interface RunRecord {
   baselineDigest?: string;
   humanGate?: HumanGateState;
   humanGateHistory?: HumanGateState[];
+  handoffs?: HandoffRecord[];
+  relayBoardPath?: string;
   stateRevision?: number;
   errorInfo?: ClassifiedError;
   pipelineId: string;
@@ -808,7 +854,12 @@ export interface AgentRuntimeStatus {
   readOnlyLabel?: string;
 }
 
-export type DetectedClientId = 'deepseek-harness' | 'codex' | 'antigravity';
+export type DetectedClientId =
+  | 'deepseek-harness'
+  | 'codex'
+  | 'antigravity'
+  | 'claude_cli'
+  | 'claude_desktop';
 
 export interface DetectedClientInfo {
   id: DetectedClientId;

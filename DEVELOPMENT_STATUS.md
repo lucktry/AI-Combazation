@@ -1,6 +1,6 @@
 # AI Combazation 开发状态报告（DEVELOPMENT_STATUS）
 
-> 更新时间：2026-12-22 | 当前分支：`feat/v2-p2-1` | 所属基线：P2.0.4 (`fea9f96`) → P2.1-A (`4bb00f7`, ✅ 已验收) → Release-Gate 文档 (`684faea`) → P2.1-B1 (`f81081c`, ✅ 已验收) → P2.1-B2 设计 (`a891e57`, ✅ 已批准) → P2.1-B2 实现及编辑器无损保存修复（提交等待 Codex 终验）
+> 更新时间：2026-12-22 | 当前分支：`feat/v2-p2-1` | 所属基线：P2.0.4 (`fea9f96`) → P2.1-A (`4bb00f7`, ✅ 已验收) → Release-Gate 文档 (`684faea`) → P2.1-B1 (`f81081c`, ✅ 已验收) → P2.1-B2 (`c899bf0`, ✅ 已验收 `PASSED B2-37b5d689-21 code`) → **P2.1-C 已完成本地实现与全量验证（待真机外部客户端及 Codex 后续复验）**
 
 ---
 
@@ -12,11 +12,12 @@
 | **P2.1-A 功能提交** | `9f90a8f` → `4bb00f7`（✅ 已通过 Codex 独立验收） |
 | **Release-Gate 安全规划提交** | `684faea5ece2c76402d7715026a1feed4fc68094` (`docs(security): add pre-release BYOK credential security and release isolation gate`) |
 | **P2.1-B1 验收基线** | `f81081c` (✅ Codex 正式通过 `PASSED B1-f448c5ec-5`，137/137 独立核验) |
-| **P2.1-B2 设计与代码提交** | `40e7c6e` → `a891e57`（✅ 设计批准）→ `a89fc9b`（核心状态机/验证器/API）→ `af92ff4`（最小审批卡片 UI）→ `6253ba8`（锁/重放/retryRun 加固 + `B2-01..B2-26` + Scenario 35） |
-| **稳定前提基线** | `29db5ac` / `fea9f96`（P2.0.4）、`4bb00f7`（P2.1-A）、`f81081c`（P2.1-B1） |
+| **P2.1-B2 设计与代码提交** | `a891e57` → `a89fc9b` → `af92ff4` → `6253ba8` → `25edff2` → `c899bf0`（✅ Codex 正式通过 `PASSED B2-37b5d689-21 code`，161/161 独立核验） |
+| **P2.1-C 共享文件接力、画布编辑器与 Claude 接入** | 当前本地提交（✅ `p21c 5/5`、`corpus 104+21+40`、`B2 20/20`、`integration 0–35 + Bonus + EXE smoke`、Codex 只读回归 `38/38`、密钥扫描 `0`、隔离浏览器 QA 全通过） |
+| **稳定前提基线** | `29db5ac` / `fea9f96`（P2.0.4）、`4bb00f7`（P2.1-A）、`f81081c`（P2.1-B1）、`c899bf0`（P2.1-B2） |
 | **前期里程碑标签** | `v1.0.0` (`1f1db90`)、`v2.0-p1.6.2` (`2839c11`)（P2.0.2–P2.1 暂未创建稳定标签或公开发布，待 Release-Gate 与全阶段验收） |
 | **V2 单文件产物** | `dist/ai-combazation-v2.exe` |
-| **产物大小 / SHA-256** | `95,145,472` 字节（90.74 MB） / `3D74C753C957C04CA9736C322A7F3114E60D9E360FF880903D9FDD627715B417` |
+| **产物大小 / SHA-256** | `95,281,664` 字节（90.87 MB） / `794DCFAD32591AF7E20E95898D3F19E737E1B5B452CD57BAAE169294185090E8` |
 | **本机 Hub 运行状态** | 未改动默认 `18765` Hub、试用 `18800` Hub 与宿主 `--mcp-stdio` 进程；全部测试与浏览器验收均在独立 `--port` / `--data-dir` 隔离运行 |
 
 ---
@@ -38,7 +39,8 @@
 | **P2.0.4 执行状态与恢复上下文隔离** | `29db5ac` / `fea9f96` (✅ Codex 已验收放行) | 节点进入原子化持久化（`commitStepEntry` + `stepPhase`）、`executionScopeId` / `runOrigin` 隔离上下文与游标一致性校验 |
 | **P2.1-A 角色自由分配与厂商解耦** | `4bb00f7` (✅ **Codex 正式验收通过**) | 独立统筹师/架构师自由分配、互换与兼任；四级解析（`单步覆盖→任务→模板→项目→全局`）；内置圆桌主角色键优先与失效阻断；克隆失效 fail-fast 400；严格只读与传统模拟审计区分；冻结空提示词/未指定模型/未指定推理强度/真实能力；准备阶段失败精确归因（`lastFailure`）与换人弹窗修复；原子写删校验 v2→v3 备份防覆盖 |
 | **P2.1-B1 双向工作流图编译器（含 5h 加固）** | `f81081c` (✅ **Codex 正式验收通过 `PASSED B1-f448c5ec-5`**) | 平铺 `WorkflowGraph` 与确定性编译/反编译（[src/workflow-graph.ts](file:///I:/Antigravity/Antigravity%20Project/AI%20Combazation/src/workflow-graph.ts)）；旧编辑器 `steps` 保存保留 `viewport`/自定义 `start`/`end`/连线 ID 与自定义标签；纯预算 `PUT` 单源同步与冲突 400；规范化前原始枚举/类型严格校验；双输入冲突统一（敏感/长文本 diff 脱敏）；语料库与 Scenarios 0–34 全通过 |
-| **P2.1-B2 人工确认与崩溃恢复（`human_gate`）** | `a89fc9b` → `af92ff4` → `6253ba8` (**✅ B2 18/18 组 + Scenarios 0–35 + 20 份 Codex 历史脚本 127/127 + 隔离浏览器 QA 全通过，待 Codex 独立复验**) | 无成员 `human_gate` 解锁与共享预算校验；[src/gate-artifact.ts](file:///I:/Antigravity/Antigravity%20Project/AI%20Combazation/src/gate-artifact.ts) 全量流式 SHA-256 校验（含 `dist/`、防越界符号链接、`baselines/` 独立目录）；`store.saveRun` 落盘优先与 `fsync`；`activeGateWorkers` 单飞 + 严格 `ownerToken` 锁保护；11 级决策优先级与 `revoke`；窗口 #1..#7 重启恢复（#6 原子 `verifiedBeforeDispatch`、#7 `interrupted_unknown_outcome` 禁止自动重发）；收尾终审通过继续推进下游；最小前端审批卡片与非门禁 `waiting_input` 隔离 |
+| **P2.1-B2 人工确认与崩溃恢复（`human_gate`）** | `c899bf0` (✅ **Codex 正式验收通过 `PASSED B2-37b5d689-21 code`**) | 无成员 `human_gate` 解锁与共享预算校验；[src/gate-artifact.ts](file:///I:/Antigravity/Antigravity%20Project/AI%20Combazation/src/gate-artifact.ts) 全量流式 SHA-256 校验（含 `dist/`、防越界符号链接、`baselines/` 独立目录）；`store.saveRun` 落盘优先与 `fsync`；`activeGateWorkers` 单飞 + 严格 `ownerToken` 锁保护；11 级决策优先级与 `revoke`；窗口 #1..#8 重启恢复；旧编辑器 `human_gate` 无损保存 |
+| **P2.1-C 共享文件接力、三栏可视化画布与 Claude 接入** | 本地提交 (**✅ 全部自动化与隔离浏览器验证通过；真机 Claude / Linux / 付费模型未实测**) | 产品化共享文件接力协议（[src/handoff-relay.ts](file:///I:/Antigravity/Antigravity%20Project/AI%20Combazation/src/handoff-relay.ts)、`file_relay` 适配器、`--relay-cli`、REST `/api/relays*`、原子回执与 `.tmp`/`rejected/` 隔离、重启 `interrupted_unknown_outcome` 保护、任务详情连线交接条与专属 `file_relay` 等待卡片）；原生三栏 HTML+SVG 画布 [web/workflow-canvas.js](file:///I:/Antigravity/Antigravity%20Project/AI%20Combazation/web/workflow-canvas.js)（4 种预设、拖拽连线、实时 `compile-graph`、点击连线查看交接机制、右侧渐进式披露检查器）；Claude Code CLI（`cliPreset: 'claude'`，已修复 Windows `.cmd/.bat` 启动 `EINVAL`）、Claude API（`apiFormat: 'anthropic'`, BYOK）、Claude 桌面版检测与通用 MCP 去品牌化（`外部客户端控制`）、添加成员 8 张快速接入卡片 |
 
 ---
 

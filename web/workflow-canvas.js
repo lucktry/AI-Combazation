@@ -1,0 +1,1019 @@
+/* ==========================================================================
+   AI Combazation P2.1-C — Native HTML+SVG 3-Pane Workflow Canvas Editor
+   Zero external dependencies. Keeps legacy openPipelineEditorModal intact.
+   ========================================================================== */
+(function () {
+  'use strict';
+
+  const KIND_META = {
+    start: { label: '开始', badge: 'badge-muted', color: 'var(--text-subtle)' },
+    work: { label: 'AI 执行', badge: 'badge-primary', color: 'var(--primary)' },
+    audit: { label: '复验审计', badge: 'badge-purple', color: 'var(--purple)' },
+    human_gate: { label: '人工确认', badge: 'badge-warning', color: 'var(--warning)' },
+    notify: { label: '汇总通知', badge: 'badge-success', color: 'var(--success)' },
+    end: { label: '结束', badge: 'badge-muted', color: 'var(--text-subtle)' },
+  };
+
+  function esc(v) {
+    return String(v ?? '')
+      .replaceAll('&', '&amp;')
+      .replaceAll('<', '&lt;')
+      .replaceAll('>', '&gt;')
+      .replaceAll('"', '&quot;')
+      .replaceAll("'", '&#39;');
+  }
+
+  function clone(v) {
+    return JSON.parse(JSON.stringify(v));
+  }
+
+  function makeDefaultGraphFromAgents(preset, agents) {
+    const dev = agents.find((a) => a.adapter === 'cli' && a.config?.cliPreset === 'dsh') || agents[0];
+    const aud = agents.find((a) => a.adapter === 'cli' && a.config?.cliPreset === 'codex') || agents[1] || agents[0];
+    const relay = agents.find((a) => a.adapter === 'file_relay') || aud || dev;
+    const devId = dev?.id || '';
+    const audId = aud?.id || devId;
+    const relayId = relay?.id || devId;
+
+    if (preset === 'blank') {
+      return {
+        name: '空白画布工作流',
+        purpose: 'custom',
+        defaultMaxRounds: 3,
+        graph: {
+          schemaVersion: 1,
+          viewport: { x: 0, y: 0, zoom: 1 },
+          nodes: [
+            { id: '__start__', kind: 'start', name: '开始', position: { x: 60, y: 180 } },
+            { id: '__end__', kind: 'end', name: '交付完成', position: { x: 560, y: 180 } },
+          ],
+          edges: [],
+        },
+      };
+    }
+
+    if (preset === 'file_relay_pair') {
+      return {
+        name: '跨客户端共享文件接力',
+        purpose: 'custom',
+        defaultMaxRounds: 3,
+        graph: {
+          schemaVersion: 1,
+          viewport: { x: 0, y: 0, zoom: 1 },
+          nodes: [
+            { id: '__start__', kind: 'start', name: '开始', position: { x: 40, y: 160 } },
+            { id: 'dev', kind: 'work', name: '执行开发', position: { x: 210, y: 160 }, agentId: devId, bindingMode: devId ? 'fixed' : 'role', roleSlot: 'developer', promptTemplate: '请完成任务并说明改动摘要：\n{{input}}' },
+            { id: 'review', kind: 'audit', name: '复验审查', position: { x: 460, y: 160 }, agentId: relayId, bindingMode: relayId ? 'fixed' : 'role', roleSlot: 'auditor', maxRounds: 3, promptTemplate: '请审查改动并在首行输出 [VERDICT: APPROVE] 或 [VERDICT: REJECT]：\n{{prev_output}}' },
+            { id: '__end__', kind: 'end', name: '验收通过', position: { x: 720, y: 160 } },
+          ],
+          edges: [
+            { id: 'e0', source: '__start__', sourcePort: 'out', target: 'dev', targetPort: 'in' },
+            { id: 'e1', source: 'dev', sourcePort: 'out', target: 'review', targetPort: 'in', label: '共享文件交接' },
+            { id: 'e2', source: 'review', sourcePort: 'approve', target: '__end__', targetPort: 'in', label: '通过' },
+            { id: 'e3', source: 'review', sourcePort: 'reject', target: 'dev', targetPort: 'in', maxRounds: 3, label: '退回修改' },
+          ],
+        },
+      };
+    }
+
+    if (preset === 'dev_audit_gate') {
+      return {
+        name: '开发 → 复验 → 人工确认 → 交付',
+        purpose: 'code_dev',
+        defaultMaxRounds: 3,
+        graph: {
+          schemaVersion: 1,
+          viewport: { x: 0, y: 0, zoom: 1 },
+          nodes: [
+            { id: '__start__', kind: 'start', name: '开始', position: { x: 30, y: 160 } },
+            { id: 'dev', kind: 'work', name: '开发实现', position: { x: 180, y: 160 }, agentId: devId, bindingMode: 'role', roleSlot: 'developer', promptTemplate: '需求：\n{{input}}\n{{#if last_audit}}\n退回意见：\n{{last_audit}}\n{{/if}}' },
+            { id: 'audit', kind: 'audit', name: '复验审计', position: { x: 420, y: 160 }, agentId: audId, bindingMode: 'role', roleSlot: 'auditor', maxRounds: 3, promptTemplate: '请审查改动，首行输出 [VERDICT: APPROVE] 或 [VERDICT: REJECT]：\n{{prev_output}}' },
+            { id: 'gate', kind: 'human_gate', name: '人工批准', position: { x: 660, y: 160 }, maxRounds: 3, promptTemplate: '确认成果与验收结论后批准交付' },
+            { id: '__end__', kind: 'end', name: '交付完成', position: { x: 900, y: 160 } },
+          ],
+          edges: [
+            { id: 'e0', source: '__start__', sourcePort: 'out', target: 'dev', targetPort: 'in' },
+            { id: 'e1', source: 'dev', sourcePort: 'out', target: 'audit', targetPort: 'in', label: '交付审查' },
+            { id: 'e2', source: 'audit', sourcePort: 'approve', target: 'gate', targetPort: 'in', label: '提交人工' },
+            { id: 'e3', source: 'audit', sourcePort: 'reject', target: 'dev', targetPort: 'in', maxRounds: 3, label: '退回修改' },
+            { id: 'e4', source: 'gate', sourcePort: 'approve', target: '__end__', targetPort: 'in', label: '批准交付' },
+            { id: 'e5', source: 'gate', sourcePort: 'reject', target: 'dev', targetPort: 'in', maxRounds: 3, label: '人工退回' },
+          ],
+        },
+      };
+    }
+
+    // Default: dev_audit (双 AI 开发与复验)
+    return {
+      name: '双 AI 开发与复验',
+      purpose: 'code_dev',
+      defaultMaxRounds: 3,
+      graph: {
+        schemaVersion: 1,
+        viewport: { x: 0, y: 0, zoom: 1 },
+        nodes: [
+          { id: '__start__', kind: 'start', name: '开始', position: { x: 40, y: 160 } },
+          { id: 'dev', kind: 'work', name: '开发实现', position: { x: 220, y: 160 }, agentId: devId, bindingMode: 'role', roleSlot: 'developer', promptTemplate: '需求：\n{{input}}\n{{#if last_audit}}\n返工意见：\n{{last_audit}}\n{{/if}}' },
+          { id: 'audit', kind: 'audit', name: '复验审计', position: { x: 480, y: 160 }, agentId: audId, bindingMode: 'role', roleSlot: 'auditor', maxRounds: 3, promptTemplate: '请审查以下改动，首行必须输出 [VERDICT: APPROVE] 或 [VERDICT: REJECT]：\n{{prev_output}}' },
+          { id: '__end__', kind: 'end', name: '通过交付', position: { x: 740, y: 160 } },
+        ],
+        edges: [
+          { id: 'e0', source: '__start__', sourcePort: 'out', target: 'dev', targetPort: 'in' },
+          { id: 'e1', source: 'dev', sourcePort: 'out', target: 'audit', targetPort: 'in', label: '交付复验' },
+          { id: 'e2', source: 'audit', sourcePort: 'approve', target: '__end__', targetPort: 'in', label: '通过' },
+          { id: 'e3', source: 'audit', sourcePort: 'reject', target: 'dev', targetPort: 'in', maxRounds: 3, label: '退回修改' },
+        ],
+      },
+    };
+  }
+
+  function createController(opts) {
+    const { api, getAgents, getRoles, toast, onSaved, onUseInHome } = opts;
+    let ctx = null; // active canvas editor state
+    let validateTimer = null;
+    let dragState = null;
+
+    function pushHistory() {
+      if (!ctx) return;
+      ctx.history = ctx.history.slice(0, ctx.historyIdx + 1);
+      ctx.history.push(clone(ctx.graph));
+      if (ctx.history.length > 30) ctx.history.shift();
+      ctx.historyIdx = ctx.history.length - 1;
+    }
+
+    function scheduleValidate() {
+      clearTimeout(validateTimer);
+      validateTimer = setTimeout(async () => {
+        if (!ctx) return;
+        try {
+          const res = await api('/api/pipelines/compile-graph', {
+            method: 'POST',
+            body: JSON.stringify({
+              graph: ctx.graph,
+              defaultMaxRounds: Number(ctx.defaultMaxRounds) || 3,
+              validateAgents: false,
+            }),
+          });
+          ctx.validation = { valid: true, errors: [], count: res.steps?.length || 0 };
+        } catch (err) {
+          ctx.validation = { valid: false, errors: [err.message || '图校验未通过'], count: 0 };
+        }
+        updateValidationBadge();
+      }, 220);
+    }
+
+    function updateValidationBadge() {
+      const el = document.getElementById('wfcValidateBadge');
+      if (!el || !ctx) return;
+      if (ctx.validation?.valid) {
+        el.className = 'badge badge-success';
+        el.textContent = `校验通过（${ctx.validation.count} 步）`;
+        el.title = '图结构与轮次规则合法，所连即所跑';
+      } else {
+        el.className = 'badge badge-error';
+        el.textContent = `待修正`;
+        el.title = (ctx.validation?.errors || []).join('\n') || '连线或节点配置不完整';
+      }
+      const errBox = document.getElementById('wfcValidationBox');
+      if (errBox) {
+        if (!ctx.validation?.valid && ctx.validation?.errors?.length) {
+          errBox.textContent = ctx.validation.errors.join('；');
+          errBox.classList.remove('hidden');
+        } else {
+          errBox.classList.add('hidden');
+        }
+      }
+    }
+
+    function getNode(id) {
+      return ctx?.graph.nodes.find((n) => n.id === id);
+    }
+
+    function getEdge(id) {
+      return ctx?.graph.edges.find((e) => e.id === id);
+    }
+
+    function uniqueNodeId(base) {
+      const clean = String(base || 'node').toLowerCase().replace(/[^a-z0-9_-]/g, '').slice(0, 14) || 'node';
+      let id = clean;
+      let i = 1;
+      while (getNode(id)) id = `${clean}_${i++}`;
+      return id;
+    }
+
+    function uniqueEdgeId() {
+      let i = ctx.graph.edges.length + 1;
+      while (ctx.graph.edges.some((e) => e.id === `e_${i}`)) i += 1;
+      return `e_${i}`;
+    }
+
+    function agentName(agentId) {
+      const ag = getAgents().find((a) => a.id === agentId);
+      return ag ? ag.name : agentId || '未指派';
+    }
+
+    function roleLabel(roleSlot) {
+      const r = (getRoles() || []).find((x) => x.id === roleSlot);
+      return r ? r.label : roleSlot || '默认角色';
+    }
+
+    function portPos(node, side) {
+      const x = Number(node.position?.x) || 0;
+      const y = Number(node.position?.y) || 0;
+      const w = node.kind === 'start' || node.kind === 'end' ? 110 : 186;
+      const h = node.kind === 'start' || node.kind === 'end' ? 50 : 78;
+      if (side === 'in') return { x, y: y + h / 2 };
+      if (side === 'reject') return { x: x + w / 2, y: y + h };
+      return { x: x + w, y: y + h / 2 };
+    }
+
+    function buildEdgesSvg() {
+      if (!ctx) return '';
+      const paths = [];
+      for (const e of ctx.graph.edges) {
+        const s = getNode(e.source);
+        const t = getNode(e.target);
+        if (!s || !t) continue;
+        const isRej = e.sourcePort === 'reject';
+        const p1 = portPos(s, isRej ? 'reject' : 'out');
+        const p2 = portPos(t, 'in');
+        let d = '';
+        let lx = (p1.x + p2.x) / 2;
+        let ly = (p1.y + p2.y) / 2 - 8;
+        if (isRej) {
+          const drop = Math.max(p1.y, p2.y) + 74;
+          d = `M ${p1.x} ${p1.y} C ${p1.x} ${drop}, ${p2.x - 40} ${drop}, ${p2.x} ${p2.y}`;
+          lx = (p1.x + p2.x) / 2;
+          ly = drop - 10;
+        } else {
+          const dx = Math.max(50, Math.abs(p2.x - p1.x) * 0.45);
+          d = `M ${p1.x} ${p1.y} C ${p1.x + dx} ${p1.y}, ${p2.x - dx} ${p2.y}, ${p2.x} ${p2.y}`;
+        }
+        const selected = ctx.selectedEdgeId === e.id;
+        const lbl = e.label || (isRej ? `退回 · ≤${e.maxRounds || ctx.defaultMaxRounds || 3}轮` : '交接');
+        paths.push(`
+          <g class="wfc-edge ${isRej ? 'reject' : 'forward'} ${selected ? 'selected' : ''}" data-edge-id="${esc(e.id)}" onclick="window.workflowCanvas.selectEdge('${esc(e.id)}')">
+            <path class="wfc-edge-hit" d="${d}" />
+            <path class="wfc-edge-line" d="${d}" marker-end="url(#${isRej ? 'wfc-arrow-rej' : 'wfc-arrow-fwd'})" />
+            <rect class="wfc-edge-lbl-bg" x="${lx - 42}" y="${ly - 10}" width="84" height="20" rx="10" />
+            <text class="wfc-edge-lbl" x="${lx}" y="${ly + 4}" text-anchor="middle">${esc(lbl.slice(0, 12))}</text>
+          </g>
+        `);
+      }
+      if (ctx.connecting) {
+        const s = getNode(ctx.connecting.source);
+        if (s) {
+          const p1 = portPos(s, ctx.connecting.sourcePort === 'reject' ? 'reject' : 'out');
+          const p2 = { x: ctx.connecting.mx, y: ctx.connecting.my };
+          paths.push(`<path class="wfc-edge-temp" d="M ${p1.x} ${p1.y} L ${p2.x} ${p2.y}" />`);
+        }
+      }
+      return `
+        <svg class="wfc-svg" width="1600" height="900">
+          <defs>
+            <marker id="wfc-arrow-fwd" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+              <path d="M 0 0 L 10 5 L 0 10 z" fill="var(--primary)" />
+            </marker>
+            <marker id="wfc-arrow-rej" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+              <path d="M 0 0 L 10 5 L 0 10 z" fill="var(--warning)" />
+            </marker>
+          </defs>
+          ${paths.join('')}
+        </svg>
+      `;
+    }
+
+    function renderInspector() {
+      if (!ctx) return '';
+      if (ctx.selectedEdgeId) {
+        const edge = getEdge(ctx.selectedEdgeId);
+        if (!edge) return '<div class="muted">请选择节点或连线查看设置。</div>';
+        const s = getNode(edge.source);
+        const t = getNode(edge.target);
+        const isRej = edge.sourcePort === 'reject';
+        return `
+          <div class="wfc-insp-section">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+              <strong>连线交接设置</strong>
+              <span class="badge ${isRej ? 'badge-warning' : 'badge-primary'}">${isRej ? '退回修改线' : '正向交付线'}</span>
+            </div>
+            <div class="card-subtle" style="font-size:12.5px;">
+              <div><strong>从：</strong>${esc(s?.name || edge.source)}</div>
+              <div><strong>到：</strong>${esc(t?.name || edge.target)}</div>
+            </div>
+            <div class="wfc-handoff-mechanism">
+              <strong>底层交接机制：共享文件协作协议</strong>
+              <div class="muted" style="font-size:12px;line-height:1.5;">
+                这条连线复用与 Gemini ↔ Codex 相同的协作机制：每次任务自动建立独立 <code>协作.md</code>，Hub 唯一写入状态并校验修订号（防冲突/防重放/防伪造），默认不跨线传递密钥、环境变量或系统提示词。
+              </div>
+            </div>
+            <div class="field-group">
+              <label class="field-label">连线标签</label>
+              <input class="input input-sm" value="${esc(edge.label || '')}" placeholder="${isRej ? '退回修改' : '交付下一步'}" oninput="window.workflowCanvas.updateEdge('${esc(edge.id)}', 'label', this.value)" />
+            </div>
+            ${
+              isRej
+                ? `
+              <div class="field-group">
+                <label class="field-label">共享总轮次上限（1–10）</label>
+                <input type="number" class="input input-sm" min="1" max="10" value="${edge.maxRounds || ctx.defaultMaxRounds || 3}" onchange="window.workflowCanvas.updateBudget(this.value)" />
+              </div>
+            `
+                : ''
+            }
+            <button type="button" class="btn btn-secondary btn-sm" style="color:var(--error);" onclick="window.workflowCanvas.deleteEdge('${esc(edge.id)}')">删除这条连线</button>
+          </div>
+        `;
+      }
+
+      const node = getNode(ctx.selectedNodeId);
+      if (!node) {
+        return `
+          <div class="wfc-insp-section">
+            <strong>快速提示</strong>
+            <div class="muted" style="font-size:12.5px;line-height:1.6;">
+              <div>1. 从左侧点击或拖入节点 / AI 成员</div>
+              <div>2. 从节点右侧圆点拖到下一节点左侧连线</div>
+              <div>3. 点击任意连线查看<strong>共享文件交接机制</strong></div>
+              <div>4. 点击「保存工作流」后即可在工作台一键运行</div>
+            </div>
+            <div class="field-group" style="margin-top:10px;">
+              <label class="field-label">工作流名称</label>
+              <input class="input input-sm" value="${esc(ctx.name)}" oninput="window.workflowCanvas.setMeta('name', this.value)" />
+            </div>
+            <div class="field-group">
+              <label class="field-label">总轮次上限（1–10）</label>
+              <input type="number" class="input input-sm" min="1" max="10" value="${ctx.defaultMaxRounds || 3}" onchange="window.workflowCanvas.updateBudget(this.value)" />
+            </div>
+          </div>
+        `;
+      }
+
+      const km = KIND_META[node.kind] || KIND_META.work;
+      if (node.kind === 'start' || node.kind === 'end') {
+        return `
+          <div class="wfc-insp-section">
+            <strong>${esc(km.label)}节点</strong>
+            <div class="field-group">
+              <label class="field-label">名称</label>
+              <input class="input input-sm" value="${esc(node.name || '')}" oninput="window.workflowCanvas.updateNode('${esc(node.id)}', 'name', this.value)" />
+            </div>
+            <div class="muted" style="font-size:12px;">入口/终点节点不可删除。</div>
+          </div>
+        `;
+      }
+
+      const isGate = node.kind === 'human_gate';
+      const isAudit = node.kind === 'audit';
+      const agents = getAgents();
+      const roles = getRoles() || [];
+      const rejectEdge = ctx.graph.edges.find((e) => e.source === node.id && e.sourcePort === 'reject');
+      const targetOpts = ctx.graph.nodes
+        .filter((n) => n.kind !== 'start' && n.kind !== 'end' && n.id !== node.id)
+        .map((n) => `<option value="${esc(n.id)}" ${rejectEdge?.target === n.id ? 'selected' : ''}>${esc(n.name || n.id)}</option>`)
+        .join('');
+
+      return `
+        <div class="wfc-insp-section">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+            <strong>${esc(km.label)}设置</strong>
+            <span class="badge ${km.badge}">${esc(km.label)}</span>
+          </div>
+          <div class="field-group">
+            <label class="field-label">节点名称</label>
+            <input class="input input-sm" value="${esc(node.name || '')}" oninput="window.workflowCanvas.updateNode('${esc(node.id)}', 'name', this.value)" />
+          </div>
+          ${
+            !isGate
+              ? `
+            <div class="field-group">
+              <label class="field-label">谁来做</label>
+              <select class="select select-sm" onchange="window.workflowCanvas.updateNode('${esc(node.id)}', 'bindingMode', this.value, true)">
+                <option value="role" ${node.bindingMode === 'role' ? 'selected' : ''}>按角色默认分配</option>
+                <option value="fixed" ${node.bindingMode === 'fixed' || !node.bindingMode ? 'selected' : ''}>指定固定 AI 成员</option>
+              </select>
+            </div>
+            ${
+              node.bindingMode === 'role'
+                ? `
+              <div class="field-group">
+                <label class="field-label">角色槽位</label>
+                <select class="select select-sm" onchange="window.workflowCanvas.updateNode('${esc(node.id)}', 'roleSlot', this.value)">
+                  ${roles.map((r) => `<option value="${esc(r.id)}" ${(node.roleSlot || 'developer') === r.id ? 'selected' : ''}>${esc(r.label)}</option>`).join('')}
+                </select>
+              </div>
+            `
+                : `
+              <div class="field-group">
+                <label class="field-label">AI 成员</label>
+                <select class="select select-sm" onchange="window.workflowCanvas.updateNode('${esc(node.id)}', 'agentId', this.value)">
+                  ${agents.map((a) => `<option value="${esc(a.id)}" ${node.agentId === a.id ? 'selected' : ''}>${esc(a.name)}</option>`).join('')}
+                </select>
+              </div>
+            `
+            }
+          `
+              : `<div class="muted" style="font-size:12px;">人工确认节点不绑定 AI 成员；运行至此将释放目录锁等待您批准、退回或中止。</div>`
+          }
+          <div class="field-group">
+            <label class="field-label">${isGate ? '审批说明（可选）' : '做什么'}</label>
+            <textarea class="textarea" rows="3" placeholder="${isGate ? '提醒自己重点检查的内容...' : '简述该节点要完成的工作...'}" oninput="window.workflowCanvas.updateNode('${esc(node.id)}', 'promptTemplate', this.value)">${esc(node.promptTemplate || '')}</textarea>
+          </div>
+          ${
+            isAudit || isGate
+              ? `
+            <div class="field-group">
+              <label class="field-label">不通过时退回谁</label>
+              <select class="select select-sm" onchange="window.workflowCanvas.setRejectTarget('${esc(node.id)}', this.value)">
+                <option value="">不自动退回</option>
+                ${targetOpts}
+              </select>
+            </div>
+            <div class="field-group">
+              <label class="field-label">共享总轮次上限（1–10）</label>
+              <input type="number" class="input input-sm" min="1" max="10" value="${node.maxRounds || ctx.defaultMaxRounds || 3}" onchange="window.workflowCanvas.updateBudget(this.value)" />
+            </div>
+          `
+              : ''
+          }
+          <details class="wfc-advanced">
+            <summary>高级设置</summary>
+            <div style="display:flex;flex-direction:column;gap:8px;margin-top:8px;">
+              <div class="field-group">
+                <label class="field-label">节点 ID（稳定标识）</label>
+                <input class="input input-sm mono" value="${esc(node.id)}" disabled />
+              </div>
+              ${
+                !isGate
+                  ? `
+                <div class="field-group">
+                  <label class="field-label">模型覆盖（可选）</label>
+                  <input class="input input-sm mono" value="${esc(node.modelOverride || '')}" placeholder="留空沿用成员默认" oninput="window.workflowCanvas.updateNode('${esc(node.id)}', 'modelOverride', this.value || undefined)" />
+                </div>
+                <div class="field-group">
+                  <label class="field-label">单步超时（秒）</label>
+                  <input type="number" class="input input-sm" min="10" max="3600" value="${node.timeoutSec ?? ''}" placeholder="留空沿用默认" oninput="window.workflowCanvas.updateNode('${esc(node.id)}', 'timeoutSec', this.value ? Number(this.value) : undefined)" />
+                </div>
+                <label style="display:flex;align-items:center;gap:6px;font-size:12px;">
+                  <input type="checkbox" ${node.strictReadOnly ? 'checked' : ''} onchange="window.workflowCanvas.updateNode('${esc(node.id)}', 'strictReadOnly', this.checked || undefined)" />
+                  <span>强制只读保护</span>
+                </label>
+              `
+                  : ''
+              }
+            </div>
+          </details>
+          <button type="button" class="btn btn-secondary btn-sm" style="color:var(--error);" onclick="window.workflowCanvas.deleteNode('${esc(node.id)}')">删除此节点</button>
+        </div>
+      `;
+    }
+
+    function renderOverlay() {
+      const root = document.getElementById('wfcOverlayRoot');
+      if (!root) return;
+      if (!ctx) {
+        root.remove();
+        return;
+      }
+      const zoom = ctx.graph.viewport?.zoom || 1;
+      const agents = getAgents();
+      const nodesHtml = ctx.graph.nodes
+        .map((n) => {
+          const km = KIND_META[n.kind] || KIND_META.work;
+          const sel = ctx.selectedNodeId === n.id;
+          const isEndp = n.kind === 'start' || n.kind === 'end';
+          const who =
+            n.kind === 'human_gate'
+              ? '人工确认'
+              : n.bindingMode === 'role'
+                ? `角色 · ${roleLabel(n.roleSlot)}`
+                : agentName(n.agentId);
+          return `
+            <div
+              class="wfc-node ${esc(n.kind)} ${sel ? 'selected' : ''}"
+              data-node-id="${esc(n.id)}"
+              style="left:${Number(n.position?.x) || 0}px;top:${Number(n.position?.y) || 0}px;"
+              onmousedown="window.workflowCanvas.onNodeMouseDown(event, '${esc(n.id)}')"
+              onclick="window.workflowCanvas.selectNode('${esc(n.id)}')"
+            >
+              ${n.kind !== 'start' ? `<div class="wfc-port wfc-port-in" data-port="in" title="拖到这里连接" onmouseup="window.workflowCanvas.onPortMouseUp(event, '${esc(n.id)}', 'in')"></div>` : ''}
+              <div class="wfc-node-head">
+                <span class="wfc-node-dot" style="background:${km.color};"></span>
+                <strong class="truncate">${esc(n.name || km.label)}</strong>
+              </div>
+              ${!isEndp ? `<div class="wfc-node-sub truncate">${esc(who)}</div>` : ''}
+              ${n.kind !== 'end' ? `<div class="wfc-port wfc-port-out" data-port="${n.kind === 'audit' || n.kind === 'human_gate' ? 'approve' : 'out'}" title="从这里拖出正向连线" onmousedown="window.workflowCanvas.onPortMouseDown(event, '${esc(n.id)}', '${n.kind === 'audit' || n.kind === 'human_gate' ? 'approve' : 'out'}')"></div>` : ''}
+              ${n.kind === 'audit' || n.kind === 'human_gate' ? `<div class="wfc-port wfc-port-rej" data-port="reject" title="从这里拖出退回连线" onmousedown="window.workflowCanvas.onPortMouseDown(event, '${esc(n.id)}', 'reject')"></div>` : ''}
+            </div>
+          `;
+        })
+        .join('');
+
+      root.innerHTML = `
+        <div class="wfc-shell">
+          <div class="wfc-topbar">
+            <div style="display:flex;align-items:center;gap:10px;min-width:0;flex:1;">
+              <button type="button" class="btn btn-ghost btn-sm" onclick="window.workflowCanvas.close()">← 返回</button>
+              <input class="input input-sm" style="width:230px;font-weight:600;" value="${esc(ctx.name)}" oninput="window.workflowCanvas.setMeta('name', this.value)" />
+              <span id="wfcValidateBadge" class="badge badge-muted">校验中...</span>
+            </div>
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+              <select class="select select-sm" style="width:160px;" onchange="window.workflowCanvas.applyPreset(this.value);this.value='';">
+                <option value="">切换预设模板...</option>
+                <option value="dev_audit">双 AI 开发与复验</option>
+                <option value="dev_audit_gate">开发 → 复验 → 人工批准</option>
+                <option value="file_relay_pair">跨客户端共享文件接力</option>
+                <option value="blank">空白画布</option>
+              </select>
+              <button type="button" class="btn btn-secondary btn-xs" onclick="window.workflowCanvas.autoConnect()" title="按从左到右顺序自动串连">自动连线</button>
+              <button type="button" class="btn btn-secondary btn-xs" onclick="window.workflowCanvas.autoLayout()">自动排列</button>
+              <button type="button" class="btn btn-secondary btn-xs" onclick="window.workflowCanvas.undo()">撤销</button>
+              <button type="button" class="btn btn-secondary btn-xs" onclick="window.workflowCanvas.redo()">重做</button>
+              <button type="button" class="btn btn-secondary btn-xs" onclick="window.workflowCanvas.zoomBy(-0.1)">−</button>
+              <span class="subtle" style="font-size:12px;">${Math.round(zoom * 100)}%</span>
+              <button type="button" class="btn btn-secondary btn-xs" onclick="window.workflowCanvas.zoomBy(0.1)">+</button>
+              <button type="button" id="wfcSaveBtn" class="btn btn-secondary btn-sm" onclick="window.workflowCanvas.save(false)">保存工作流</button>
+              <button type="button" class="btn btn-primary btn-sm" onclick="window.workflowCanvas.save(true)">保存并运行</button>
+            </div>
+          </div>
+          <div id="wfcValidationBox" class="wfc-validation-err hidden"></div>
+          <div class="wfc-body">
+            <div class="wfc-left">
+              <div class="wfc-left-title">添加节点</div>
+              <div class="wfc-palette">
+                <button type="button" class="wfc-palette-btn" onclick="window.workflowCanvas.addNode('work')">+ AI 执行</button>
+                <button type="button" class="wfc-palette-btn" onclick="window.workflowCanvas.addNode('audit')">+ 复验审计</button>
+                <button type="button" class="wfc-palette-btn" onclick="window.workflowCanvas.addNode('human_gate')">+ 人工确认</button>
+                <button type="button" class="wfc-palette-btn" onclick="window.workflowCanvas.addNode('notify')">+ 汇总通知</button>
+              </div>
+              <div class="wfc-left-title" style="margin-top:14px;">团队成员（点击加入画布）</div>
+              <div class="wfc-members">
+                ${agents
+                  .map(
+                    (a) => `<button type="button" class="wfc-member-btn" onclick="window.workflowCanvas.addMemberNode('${esc(a.id)}')">
+                      <span class="truncate"><strong>${esc(a.name)}</strong></span>
+                      <span class="subtle" style="font-size:11px;">${esc(a.adapter === 'file_relay' ? '共享文件' : a.adapter === 'cli' ? (a.config?.cliPreset || 'cli') : a.adapter)}</span>
+                    </button>`
+                  )
+                  .join('')}
+              </div>
+            </div>
+            <div class="wfc-center" id="wfcStageWrap" onmousemove="window.workflowCanvas.onStageMouseMove(event)" onmouseup="window.workflowCanvas.onStageMouseUp(event)">
+              <div class="wfc-stage" id="wfcStage" style="transform:scale(${zoom});transform-origin:0 0;">
+                ${buildEdgesSvg()}
+                ${nodesHtml}
+              </div>
+            </div>
+            <div class="wfc-right" id="wfcInspector">${renderInspector()}</div>
+          </div>
+        </div>
+      `;
+      updateValidationBadge();
+    }
+
+    function ensureRoot() {
+      let root = document.getElementById('wfcOverlayRoot');
+      if (!root) {
+        root = document.createElement('div');
+        root.id = 'wfcOverlayRoot';
+        root.className = 'wfc-overlay';
+        document.body.appendChild(root);
+      }
+      return root;
+    }
+
+    async function open(pipeline = null, preset = 'dev_audit') {
+      const agents = getAgents();
+      if (pipeline && pipeline.id) {
+        let g = pipeline.graph ? clone(pipeline.graph) : null;
+        if (!g && Array.isArray(pipeline.steps)) {
+          try {
+            const dec = await api('/api/pipelines/decompile-graph', {
+              method: 'POST',
+              body: JSON.stringify({ steps: pipeline.steps, defaultMaxRounds: pipeline.defaultMaxRounds || 3 }),
+            });
+            g = dec.graph;
+          } catch {
+            g = makeDefaultGraphFromAgents(preset, agents).graph;
+          }
+        }
+        ctx = {
+          isEdit: true,
+          id: pipeline.id,
+          name: pipeline.name || '自定义工作流',
+          description: pipeline.description || '',
+          purpose: pipeline.purpose || 'custom',
+          expectedRevision: pipeline.revision || 1,
+          defaultMaxRounds: pipeline.defaultMaxRounds || 3,
+          defaultAutoFinalFix: Boolean(pipeline.defaultAutoFinalFix),
+          defaultMaxFinalFixRounds: pipeline.defaultMaxFinalFixRounds ?? 0,
+          graph: g || makeDefaultGraphFromAgents(preset, agents).graph,
+          selectedNodeId: null,
+          selectedEdgeId: null,
+          validation: { valid: true, errors: [], count: 0 },
+          history: [],
+          historyIdx: -1,
+          connecting: null,
+        };
+      } else {
+        const seed = makeDefaultGraphFromAgents(preset, agents);
+        ctx = {
+          isEdit: false,
+          id: `canvas-wf-${Date.now().toString(36)}`,
+          name: seed.name,
+          description: '通过可视化画布创建（连线复用共享文件交接协议）',
+          purpose: seed.purpose,
+          expectedRevision: null,
+          defaultMaxRounds: seed.defaultMaxRounds,
+          defaultAutoFinalFix: false,
+          defaultMaxFinalFixRounds: 0,
+          graph: seed.graph,
+          selectedNodeId: null,
+          selectedEdgeId: null,
+          validation: { valid: true, errors: [], count: 0 },
+          history: [],
+          historyIdx: -1,
+          connecting: null,
+        };
+      }
+      pushHistory();
+      ensureRoot();
+      renderOverlay();
+      scheduleValidate();
+    }
+
+    function close() {
+      ctx = null;
+      const root = document.getElementById('wfcOverlayRoot');
+      if (root) root.remove();
+    }
+
+    function applyPreset(preset) {
+      if (!ctx || !preset) return;
+      const seed = makeDefaultGraphFromAgents(preset, getAgents());
+      ctx.graph = seed.graph;
+      if (!ctx.isEdit) ctx.name = seed.name;
+      ctx.defaultMaxRounds = seed.defaultMaxRounds;
+      ctx.selectedNodeId = null;
+      ctx.selectedEdgeId = null;
+      pushHistory();
+      renderOverlay();
+      scheduleValidate();
+    }
+
+    function addNode(kind, extra = {}) {
+      if (!ctx) return;
+      const count = ctx.graph.nodes.filter((n) => n.kind !== 'start' && n.kind !== 'end').length;
+      const agents = getAgents();
+      const id = uniqueNodeId(kind === 'human_gate' ? 'gate' : kind);
+      const node = {
+        id,
+        kind,
+        name: extra.name || `${KIND_META[kind]?.label || kind} ${count + 1}`,
+        position: { x: 200 + (count % 4) * 210, y: 120 + Math.floor(count / 4) * 120 },
+        ...(kind !== 'human_gate'
+          ? {
+              agentId: extra.agentId || agents[0]?.id || '',
+              bindingMode: extra.agentId ? 'fixed' : 'role',
+              roleSlot: kind === 'audit' ? 'auditor' : 'developer',
+              promptTemplate: kind === 'audit' ? '请审查改动，首行输出 [VERDICT: APPROVE] 或 [VERDICT: REJECT]：\n{{prev_output}}' : '{{input}}',
+            }
+          : { promptTemplate: '' }),
+        ...(kind === 'audit' || kind === 'human_gate' ? { maxRounds: ctx.defaultMaxRounds || 3 } : {}),
+      };
+      ctx.graph.nodes.push(node);
+      ctx.selectedNodeId = id;
+      ctx.selectedEdgeId = null;
+      pushHistory();
+      renderOverlay();
+      scheduleValidate();
+    }
+
+    function addMemberNode(agentId) {
+      const ag = getAgents().find((a) => a.id === agentId);
+      if (!ag) return;
+      const isAud = /审计|review|qa/i.test(ag.role || '');
+      addNode(isAud ? 'audit' : 'work', { name: ag.name, agentId: ag.id });
+    }
+
+    function deleteNode(id) {
+      if (!ctx) return;
+      const n = getNode(id);
+      if (!n || n.kind === 'start' || n.kind === 'end') return;
+      ctx.graph.nodes = ctx.graph.nodes.filter((x) => x.id !== id);
+      ctx.graph.edges = ctx.graph.edges.filter((e) => e.source !== id && e.target !== id);
+      ctx.selectedNodeId = null;
+      pushHistory();
+      renderOverlay();
+      scheduleValidate();
+    }
+
+    function deleteEdge(id) {
+      if (!ctx) return;
+      ctx.graph.edges = ctx.graph.edges.filter((e) => e.id !== id);
+      ctx.selectedEdgeId = null;
+      pushHistory();
+      renderOverlay();
+      scheduleValidate();
+    }
+
+    function selectNode(id) {
+      if (!ctx) return;
+      if (dragState?.moved) return;
+      ctx.selectedNodeId = id;
+      ctx.selectedEdgeId = null;
+      renderOverlay();
+    }
+
+    function selectEdge(id) {
+      if (!ctx) return;
+      ctx.selectedEdgeId = id;
+      ctx.selectedNodeId = null;
+      renderOverlay();
+    }
+
+    function setMeta(k, v) {
+      if (!ctx) return;
+      ctx[k] = v;
+    }
+
+    function updateNode(id, key, val, rerender = false) {
+      const n = getNode(id);
+      if (!n) return;
+      if (val === undefined) delete n[key];
+      else n[key] = val;
+      if (key === 'bindingMode' && val === 'role' && !n.roleSlot) {
+        n.roleSlot = n.kind === 'audit' ? 'auditor' : 'developer';
+      }
+      if (rerender) renderOverlay();
+      else {
+        const el = document.querySelector(`[data-node-id="${CSS.escape(id)}"] .wfc-node-head strong`);
+        if (key === 'name' && el) el.textContent = val || '';
+      }
+      scheduleValidate();
+    }
+
+    function updateEdge(id, key, val) {
+      const e = getEdge(id);
+      if (!e) return;
+      e[key] = val;
+      scheduleValidate();
+    }
+
+    function setRejectTarget(nodeId, targetId) {
+      if (!ctx) return;
+      ctx.graph.edges = ctx.graph.edges.filter((e) => !(e.source === nodeId && e.sourcePort === 'reject'));
+      if (targetId) {
+        ctx.graph.edges.push({
+          id: uniqueEdgeId(),
+          source: nodeId,
+          sourcePort: 'reject',
+          target: targetId,
+          targetPort: 'in',
+          maxRounds: Number(ctx.defaultMaxRounds) || 3,
+          label: '退回修改',
+        });
+      }
+      pushHistory();
+      renderOverlay();
+      scheduleValidate();
+    }
+
+    function updateBudget(raw) {
+      if (!ctx) return;
+      const n = Math.min(10, Math.max(1, Math.trunc(Number(raw) || 3)));
+      ctx.defaultMaxRounds = n;
+      for (const nd of ctx.graph.nodes) {
+        if (nd.kind === 'audit' || nd.kind === 'human_gate') nd.maxRounds = n;
+      }
+      for (const ed of ctx.graph.edges) {
+        if (ed.sourcePort === 'reject') ed.maxRounds = n;
+      }
+      pushHistory();
+      renderOverlay();
+      scheduleValidate();
+    }
+
+    function autoConnect() {
+      if (!ctx) return;
+      const start = ctx.graph.nodes.find((n) => n.kind === 'start');
+      const end = ctx.graph.nodes.find((n) => n.kind === 'end');
+      const middle = ctx.graph.nodes
+        .filter((n) => n.kind !== 'start' && n.kind !== 'end')
+        .sort((a, b) => (a.position?.x || 0) - (b.position?.x || 0));
+      const seq = [start, ...middle, end].filter(Boolean);
+      const rejects = ctx.graph.edges.filter((e) => e.sourcePort === 'reject');
+      const nextEdges = [];
+      for (let i = 0; i < seq.length - 1; i++) {
+        const s = seq[i];
+        const t = seq[i + 1];
+        nextEdges.push({
+          id: `e_auto_${i}`,
+          source: s.id,
+          sourcePort: s.kind === 'audit' || s.kind === 'human_gate' ? 'approve' : 'out',
+          target: t.id,
+          targetPort: 'in',
+          label: i === 0 ? '' : '交接',
+        });
+      }
+      ctx.graph.edges = [...nextEdges, ...rejects];
+      pushHistory();
+      renderOverlay();
+      scheduleValidate();
+    }
+
+    function autoLayout() {
+      if (!ctx) return;
+      const start = ctx.graph.nodes.find((n) => n.kind === 'start');
+      const end = ctx.graph.nodes.find((n) => n.kind === 'end');
+      const middle = ctx.graph.nodes.filter((n) => n.kind !== 'start' && n.kind !== 'end');
+      const ordered = [start, ...middle, end].filter(Boolean);
+      ordered.forEach((n, idx) => {
+        n.position = { x: 40 + idx * 230, y: 160 };
+      });
+      pushHistory();
+      renderOverlay();
+    }
+
+    function zoomBy(delta) {
+      if (!ctx) return;
+      ctx.graph.viewport = ctx.graph.viewport || { x: 0, y: 0, zoom: 1 };
+      ctx.graph.viewport.zoom = Math.min(1.8, Math.max(0.5, Number((ctx.graph.viewport.zoom + delta).toFixed(2))));
+      renderOverlay();
+    }
+
+    function undo() {
+      if (!ctx || ctx.historyIdx <= 0) return;
+      ctx.historyIdx -= 1;
+      ctx.graph = clone(ctx.history[ctx.historyIdx]);
+      renderOverlay();
+      scheduleValidate();
+    }
+
+    function redo() {
+      if (!ctx || ctx.historyIdx >= ctx.history.length - 1) return;
+      ctx.historyIdx += 1;
+      ctx.graph = clone(ctx.history[ctx.historyIdx]);
+      renderOverlay();
+      scheduleValidate();
+    }
+
+    function onNodeMouseDown(ev, id) {
+      if (ev.target.classList?.contains('wfc-port')) return;
+      const n = getNode(id);
+      if (!n) return;
+      dragState = {
+        id,
+        sx: ev.clientX,
+        sy: ev.clientY,
+        ox: Number(n.position?.x) || 0,
+        oy: Number(n.position?.y) || 0,
+        moved: false,
+      };
+    }
+
+    function onPortMouseDown(ev, source, sourcePort) {
+      ev.stopPropagation();
+      if (!ctx) return;
+      const stage = document.getElementById('wfcStage');
+      const rect = stage?.getBoundingClientRect();
+      const zoom = ctx.graph.viewport?.zoom || 1;
+      ctx.connecting = {
+        source,
+        sourcePort,
+        mx: rect ? (ev.clientX - rect.left) / zoom : 0,
+        my: rect ? (ev.clientY - rect.top) / zoom : 0,
+      };
+      renderOverlay();
+    }
+
+    function onPortMouseUp(ev, target, targetPort) {
+      ev.stopPropagation();
+      if (!ctx?.connecting) return;
+      const { source, sourcePort } = ctx.connecting;
+      ctx.connecting = null;
+      if (source !== target) {
+        if (sourcePort === 'reject') {
+          ctx.graph.edges = ctx.graph.edges.filter((e) => !(e.source === source && e.sourcePort === 'reject'));
+        } else {
+          ctx.graph.edges = ctx.graph.edges.filter((e) => !(e.source === source && e.sourcePort !== 'reject'));
+        }
+        ctx.graph.edges.push({
+          id: uniqueEdgeId(),
+          source,
+          sourcePort,
+          target,
+          targetPort,
+          ...(sourcePort === 'reject' ? { maxRounds: Number(ctx.defaultMaxRounds) || 3, label: '退回修改' } : { label: '交接' }),
+        });
+        pushHistory();
+      }
+      renderOverlay();
+      scheduleValidate();
+    }
+
+    function onStageMouseMove(ev) {
+      if (!ctx) return;
+      const zoom = ctx.graph.viewport?.zoom || 1;
+      if (dragState) {
+        const dx = (ev.clientX - dragState.sx) / zoom;
+        const dy = (ev.clientY - dragState.sy) / zoom;
+        if (Math.abs(dx) > 3 || Math.abs(dy) > 3) dragState.moved = true;
+        const n = getNode(dragState.id);
+        if (n) {
+          n.position = {
+            x: Math.max(10, Math.round(dragState.ox + dx)),
+            y: Math.max(10, Math.round(dragState.oy + dy)),
+          };
+          const el = document.querySelector(`[data-node-id="${CSS.escape(dragState.id)}"]`);
+          if (el) { el.style.left = `${n.position.x}px`; el.style.top = `${n.position.y}px`; }
+          const svg = document.querySelector('#wfcStage svg.wfc-svg');
+          if (svg) svg.outerHTML = buildEdgesSvg();
+        }
+      } else if (ctx.connecting) {
+        const stage = document.getElementById('wfcStage');
+        const rect = stage?.getBoundingClientRect();
+        if (rect) {
+          ctx.connecting.mx = (ev.clientX - rect.left) / zoom;
+          ctx.connecting.my = (ev.clientY - rect.top) / zoom;
+          const svg = document.querySelector('#wfcStage svg.wfc-svg');
+          if (svg) svg.outerHTML = buildEdgesSvg();
+        }
+      }
+    }
+
+    function onStageMouseUp() {
+      if (dragState) {
+        if (dragState.moved) pushHistory();
+        dragState = null;
+      }
+      if (ctx?.connecting) {
+        ctx.connecting = null;
+        renderOverlay();
+      }
+    }
+
+    async function save(runAfter) {
+      if (!ctx) return;
+      const btn = document.getElementById('wfcSaveBtn');
+      if (btn) btn.disabled = true;
+      try {
+        const payload = {
+          id: ctx.id,
+          name: (ctx.name || '').trim() || '画布工作流',
+          description: ctx.description,
+          purpose: ctx.purpose,
+          defaultMaxRounds: Number(ctx.defaultMaxRounds) || 3,
+          defaultAutoFinalFix: Boolean(ctx.defaultAutoFinalFix),
+          defaultMaxFinalFixRounds: Number(ctx.defaultMaxFinalFixRounds) || 0,
+          expectedRevision: ctx.isEdit ? ctx.expectedRevision : undefined,
+          graph: ctx.graph,
+        };
+        const res = ctx.isEdit
+          ? await api(`/api/pipelines/${encodeURIComponent(ctx.id)}`, { method: 'PUT', body: JSON.stringify(payload) })
+          : await api('/api/pipelines', { method: 'POST', body: JSON.stringify(payload) });
+        const saved = res.pipeline;
+        toast(`已保存画布工作流「${saved.name}」（v${saved.version || 1}）`, 'success');
+        close();
+        if (onSaved) await onSaved(saved);
+        if (runAfter && onUseInHome) onUseInHome(saved.id);
+      } catch (err) {
+        toast(err.message || '保存画布工作流失败', 'error');
+        ctx.validation = { valid: false, errors: [err.message || '保存失败'], count: 0 };
+        updateValidationBadge();
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    }
+
+    return {
+      open,
+      close,
+      applyPreset,
+      addNode,
+      addMemberNode,
+      deleteNode,
+      deleteEdge,
+      selectNode,
+      selectEdge,
+      setMeta,
+      updateNode,
+      updateEdge,
+      setRejectTarget,
+      updateBudget,
+      autoConnect,
+      autoLayout,
+      zoomBy,
+      undo,
+      redo,
+      onNodeMouseDown,
+      onPortMouseDown,
+      onPortMouseUp,
+      onStageMouseMove,
+      onStageMouseUp,
+      save,
+    };
+  }
+
+  window.createWorkflowCanvasController = createController;
+})();

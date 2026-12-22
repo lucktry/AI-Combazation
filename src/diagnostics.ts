@@ -22,6 +22,13 @@ export function evaluateAgentReadOnlyCapability(agent: AgentConfig): {
       canEnforceReadOnly: true,
     };
   }
+  if (agent.adapter === 'cli' && agent.config.cliPreset === 'claude') {
+    return {
+      capability: 'sandbox',
+      label: 'Claude Code Plan 只读模式 (--permission-mode plan)',
+      canEnforceReadOnly: true,
+    };
+  }
   if (
     agent.adapter === 'api' ||
     agent.adapter === 'web_bridge' ||

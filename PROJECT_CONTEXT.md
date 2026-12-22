@@ -8,7 +8,7 @@
 - **项目统筹 / 需求拆解**：Antigravity（通过 MCP Server 与 Hub 双向通信）
 - **开发实现**：DeepSeek Harness CLI（`dsh --profile headless --json -`，通过 Node.js 直接执行 `bin.js`）
 - **只读代码审计与接管收尾**：OpenAI Codex CLI（`codex exec -`，审计阶段强制 `--sandbox read-only`，仅在接管收尾时按本次修复作用域临时授写权限）
-- **扩展成员**：REST API（OpenAI Compatible / DeepSeek / Gemini / Ollama）、自定义 CLI、Browser Bridge、Folder Bridge、Clipboard Relay 及预留的 Desktop UI 通道
+- **扩展成员**：**Claude Code CLI (`cliPreset: 'claude'`)**、**Anthropic Claude API (`apiFormat: 'anthropic'`, BYOK)**、**共享文件接力 (`file_relay` / `协作.md` 协议)**、REST API（OpenAI Compatible / DeepSeek / Gemini / Ollama）、自定义 CLI、Browser Bridge、Folder Bridge、Clipboard Relay 及预留的 Desktop UI 通道
 
 核心产品原则：
 > **简单的功能一步完成，复杂的功能按需展开，专业的功能随时可用。**
@@ -51,7 +51,7 @@ Gemini、Claude、Codex、DeepSeek 及本地模型均为平台中可自由替换
 |---|---|
 | **后端语言** | TypeScript (`^5.8.2`)，编译目标 Node.js 24 (`target: node24`) |
 | **运行时与唯一第三方依赖** | Node.js 原生 `http`/`crypto`/`fs`/`child_process` + `ws` (`^8.18.0`) |
-| **前端界面** | 零外部构建框架的原生 HTML / CSS / Vanilla JS（`web/index.html`、`web/styles.css`、`web/app.js`），通过 `scripts/embed-assets.mjs` 内嵌至 `src/generated/assets.ts` |
+| **前端界面** | 零外部构建框架的原生 HTML / CSS / Vanilla JS（`web/index.html`、`web/styles.css`、`web/workflow-canvas.js`、`web/app.js`），通过 `scripts/embed-assets.mjs` 内嵌至 `src/generated/assets.ts` |
 | **图标与主题** | 统一 Lucide SVG 图标、支持 Deep Dark / Light / Follow System 三套主题、简洁模式（默认）与专业模式切换 |
 | **单文件打包链路** | `scripts/embed-assets.mjs` → `esbuild` 打包为 `dist/bundle.cjs` → Node.js 24 SEA (`--experimental-sea-config`) → `postject` 注入生成单文件可执行程序（`dist/ai-combazation-v2.exe`） |
 | **MCP 接入** | 内置 Streamable HTTP (`/mcp`) 与 `--mcp-stdio`（本地 CLI 代理到运行中的 Hub） |
@@ -78,6 +78,7 @@ AI Combazation/
 │   ├── role-resolution.ts       # P2.1-A 四级角色与成员解析器（task→workflow→project→global、只读/写入门禁、接管与总结成员解析）
 │   ├── gate-artifact.ts         # P2.1-B2 人工门禁 fail-closed 工作区完整性校验器与独立 baselines/ 目录管理
 │   ├── workflow-graph.ts        # P2.1-B1/B2 双向工作流图编译器（WorkflowGraph<->PipelineStep[] 无损往返、human_gate 解锁、共享预算校验、敏感字段脱敏 diff）
+│   ├── handoff-relay.ts         # P2.1-C 共享文件接力协议（协作.md、state.json、receipts/、rejected/、密钥拦截脱敏、--relay-cli 引导）
 │   ├── store.ts                 # 本地 JSON 持久化存储（config.json、v2→v3 备份迁移、projects、runs/*.json、回收站软删除与兼容迁移）
 │   ├── orchestrator.ts          # 协作编排核心引擎（startPipelineRun、executePipeline、门禁校验、审计官接管收尾、retryRun、pause/resume/control）
 │   ├── pipeline-engine.ts       # P2.0 工作流引擎（目的推导、能力计算、静态校验、按节点冻结快照、双花括号模板渲染）

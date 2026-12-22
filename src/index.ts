@@ -12,6 +12,14 @@ interface CliArgs {
   dataDir?: string;
   noOpen: boolean;
   mcpStdio: boolean;
+  relayCli?: string;
+  runId?: string;
+  handoffId?: string;
+  rev?: number;
+  note?: string;
+  verdict?: string;
+  relayStatus?: string;
+  timeoutSec?: number;
   hubUrl: string;
   agentId: string;
   autoStartHub: boolean;
@@ -55,6 +63,40 @@ function parseArgs(argv: string[]): CliArgs {
       }
       case '--mcp-stdio': {
         args.mcpStdio = true;
+        break;
+      }
+      case '--relay-cli': {
+        args.relayCli = argv[++i] || 'status';
+        break;
+      }
+      case '--run': {
+        args.runId = argv[++i];
+        break;
+      }
+      case '--handoff': {
+        args.handoffId = argv[++i];
+        break;
+      }
+      case '--rev': {
+        const rv = Number(argv[++i]);
+        if (!Number.isNaN(rv)) args.rev = rv;
+        break;
+      }
+      case '--note': {
+        args.note = argv[++i];
+        break;
+      }
+      case '--verdict': {
+        args.verdict = argv[++i];
+        break;
+      }
+      case '--status': {
+        args.relayStatus = argv[++i];
+        break;
+      }
+      case '--timeout': {
+        const ts = Number(argv[++i]);
+        if (!Number.isNaN(ts) && ts > 0) args.timeoutSec = ts;
         break;
       }
       case '--hub': {
@@ -161,6 +203,11 @@ async function main(): Promise<void> {
     return;
   }
 
+  if (args.relayCli) {
+    await runRelayCli(args);
+    return;
+  }
+
   if (args.mcpStdio) {
     await runMcpStdioProxy({
       hubUrl: args.hubUrl,
@@ -239,6 +286,91 @@ async function main(): Promise<void> {
 
   process.on('SIGINT', () => void shutdown());
   process.on('SIGTERM', () => void shutdown());
+}
+
+async function runRelayCli(args: CliArgs): Promise<void> {
+  const base = args.hubUrl.replace(/\/+$/, '');
+  const cmd = args.relayCli || 'status';
+  const reqJson = async (urlPath: string, method = 'GET', body?: unknown) => {
+    const res = await fetch(`${base}${urlPath}`, {
+      method,
+      headers: body ? { 'Content-Type': 'application/json' } : undefined,
+      body: body ? JSON.stringify(body) : undefined,
+    });
+    const text = await res.text();
+    let data: unknown = text;
+    try {
+      data = JSON.parse(text);
+    } catch {
+      // Keep raw text
+    }
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status}: ${typeof data === 'string' ? data : JSON.stringify(data)}`);
+    }
+    return data;
+  };
+
+  if (cmd === 'status') {
+    const q = args.agentId ? `?agentId=${encodeURIComponent(args.agentId)}` : '';
+    const data = await reqJson(`/api/relays${q}`);
+    console.log(JSON.stringify(data, null, 2));
+    return;
+  }
+  if (cmd === 'wait') {
+    const limitMs = Math.min(600, Math.max(1, args.timeoutSec || 60)) * 1000;
+    const deadline = Date.now() + limitMs;
+    const q = args.agentId ? `?agentId=${encodeURIComponent(args.agentId)}` : '';
+    while (Date.now() < deadline) {
+      const data = (await reqJson(`/api/relays${q}`)) as { items?: Array<{ handoff?: { status?: string } }> };
+      const ready = (data.items || []).filter((x) =>
+        ['waiting_client', 'ready', 'returned'].includes(x.handoff?.status || '')
+      );
+      if (ready.length > 0) {
+        console.log(JSON.stringify({ ok: true, items: ready }, null, 2));
+        return;
+      }
+      await new Promise((r) => setTimeout(r, 1500));
+    }
+    console.log(JSON.stringify({ ok: true, timeout: true, items: [] }));
+    return;
+  }
+  if (!args.runId || !args.handoffId) {
+    throw new Error(`--relay-cli ${cmd} requires --run <runId> and --handoff <handoffId>`);
+  }
+  if (cmd === 'heartbeat') {
+    const data = await reqJson(
+      `/api/relays/${encodeURIComponent(args.runId)}/handoffs/${encodeURIComponent(args.handoffId)}/heartbeat`,
+      'POST',
+      { agentId: args.agentId }
+    );
+    console.log(JSON.stringify(data, null, 2));
+    return;
+  }
+  if (cmd === 'claim') {
+    const data = await reqJson(
+      `/api/relays/${encodeURIComponent(args.runId)}/handoffs/${encodeURIComponent(args.handoffId)}/claim`,
+      'POST',
+      { agentId: args.agentId, expectedRev: args.rev }
+    );
+    console.log(JSON.stringify(data, null, 2));
+    return;
+  }
+  if (cmd === 'submit') {
+    const data = await reqJson(
+      `/api/relays/${encodeURIComponent(args.runId)}/handoffs/${encodeURIComponent(args.handoffId)}/submit`,
+      'POST',
+      {
+        agentId: args.agentId,
+        expectedRev: args.rev,
+        content: args.note || '',
+        verdict: args.verdict,
+        status: args.relayStatus || 'submitted',
+      }
+    );
+    console.log(JSON.stringify(data, null, 2));
+    return;
+  }
+  throw new Error(`Unknown --relay-cli command: ${cmd}`);
 }
 
 main().catch((err) => {

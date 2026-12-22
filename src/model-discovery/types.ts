@@ -88,7 +88,7 @@ export interface ModelDiscoveryRequest {
   cliPreset?: CliPreset;
   provider?: string;
   providerId?: string;
-  apiFormat?: 'openai' | 'gemini' | 'ollama';
+  apiFormat?: 'openai' | 'gemini' | 'ollama' | 'anthropic';
   apiBaseUrl?: string;
   apiKey?: string;
   agentId?: string;

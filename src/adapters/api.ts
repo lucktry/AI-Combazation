@@ -38,6 +38,70 @@ export async function runApiAdapter(
   ctx.signal.addEventListener('abort', onParentAbort, { once: true });
 
   try {
+    if (format === 'anthropic') {
+      if (!apiKey) {
+        throw new Error(`成员「${agent.name}」缺少 Anthropic Claude API Key（BYOK 自备密钥）`);
+      }
+      const chosenModel = model || 'claude-sonnet-4-20250514';
+      const rawBase = (agent.config.apiBaseUrl?.trim() || 'https://api.anthropic.com')
+        .replace(/\/+$/, '')
+        .replace(/\/v1$/i, '');
+      const url = `${rawBase}/v1/messages`;
+      const body: Record<string, unknown> = {
+        model: chosenModel,
+        max_tokens: 4096,
+        messages: [{ role: 'user', content: prompt }],
+      };
+      if (agent.systemPrompt?.trim()) {
+        body.system = agent.systemPrompt.trim();
+      }
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-api-key': apiKey,
+          'anthropic-version': '2023-06-01',
+        },
+        body: JSON.stringify(body),
+        signal: controller.signal,
+      });
+      const text = await res.text();
+      if (!res.ok) {
+        throw new Error(
+          `Anthropic Claude API HTTP ${res.status}: ${redactSecrets(text, [apiKey]).slice(0, 500)}`
+        );
+      }
+      const json = JSON.parse(text) as {
+        model?: string;
+        content?: Array<{ type?: string; text?: string }>;
+        usage?: { input_tokens?: number; output_tokens?: number };
+      };
+      const out = (json.content || [])
+        .filter((b) => b.type === 'text' || typeof b.text === 'string')
+        .map((b) => b.text || '')
+        .join('')
+        .trim();
+      if (!out) {
+        throw new Error('Anthropic Claude API returned empty content');
+      }
+      return {
+        content: out,
+        metadata: {
+          adapter: 'api',
+          format: 'anthropic',
+          model: json.model || chosenModel,
+          authSource: 'Anthropic API Key (BYOK)',
+          usage: json.usage
+            ? {
+                inputTokens: json.usage.input_tokens,
+                outputTokens: json.usage.output_tokens,
+                totalTokens: (json.usage.input_tokens || 0) + (json.usage.output_tokens || 0),
+              }
+            : undefined,
+        },
+      };
+    }
+
     if (format === 'gemini') {
       if (!apiKey) {
         throw new Error(`成员「${agent.name}」缺少 Gemini API Key`);

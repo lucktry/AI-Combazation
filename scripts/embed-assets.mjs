@@ -6,6 +6,7 @@ const rootDir = process.cwd();
 const assetFiles = [
   'web/index.html',
   'web/styles.css',
+  'web/workflow-canvas.js',
   'web/app.js',
   'bridge/combazation-bridge.user.js',
   'bridge/extension/manifest.json',

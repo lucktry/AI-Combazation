@@ -2585,3 +2585,342 @@ pre,
   color: var(--error);
   border-color: var(--error-soft);
 }
+
+/* P2.1-C: Quick client cards in Add-Member modal */
+.client-quick-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+  gap: 7px;
+  margin-bottom: 4px;
+}
+
+.client-quick-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  background: var(--surface-2);
+  text-align: left;
+  font-size: 12.5px;
+  cursor: pointer;
+}
+
+.client-quick-card:hover {
+  border-color: var(--primary);
+  background: var(--primary-soft);
+}
+
+.client-quick-card.active {
+  border-color: var(--primary);
+  background: var(--primary-soft);
+}
+
+.client-quick-card small {
+  color: var(--text-muted);
+  font-size: 11px;
+}
+
+/* P2.1-C: Live Run Edge Handoff Strip & file_relay Card */
+.handoff-strip-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.handoff-strip-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+
+.handoff-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface-2);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.handoff-chip:hover {
+  border-color: var(--primary);
+}
+
+.handoff-chip.reject {
+  border-style: dashed;
+  border-color: var(--warning);
+}
+
+.file-relay-card {
+  border-color: var(--info);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+/* P2.1-C: 3-Pane Native HTML+SVG Workflow Canvas */
+.wfc-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 950;
+  background: var(--bg);
+  display: flex;
+  flex-direction: column;
+}
+
+.wfc-shell {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  width: 100%;
+}
+
+.wfc-topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--border-strong);
+  background: var(--surface);
+  flex-wrap: wrap;
+}
+
+.wfc-validation-err {
+  padding: 6px 14px;
+  background: var(--error-soft);
+  color: var(--text);
+  font-size: 12.5px;
+  border-bottom: 1px solid var(--error);
+}
+
+.wfc-body {
+  display: grid;
+  grid-template-columns: 220px 1fr 290px;
+  flex: 1;
+  min-height: 0;
+}
+
+.wfc-left,
+.wfc-right {
+  background: var(--surface);
+  border-right: 1px solid var(--border);
+  padding: 12px;
+  overflow-y: auto;
+}
+
+.wfc-right {
+  border-right: none;
+  border-left: 1px solid var(--border);
+}
+
+.wfc-left-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-muted);
+  margin-bottom: 8px;
+}
+
+.wfc-palette,
+.wfc-members {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.wfc-palette-btn,
+.wfc-member-btn {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 7px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  background: var(--surface-2);
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.wfc-palette-btn:hover,
+.wfc-member-btn:hover {
+  border-color: var(--primary);
+  background: var(--primary-soft);
+}
+
+.wfc-center {
+  position: relative;
+  overflow: auto;
+  background-color: var(--bg);
+  background-image: radial-gradient(var(--border-strong) 1px, transparent 1px);
+  background-size: 20px 20px;
+}
+
+.wfc-stage {
+  position: relative;
+  width: 1600px;
+  height: 900px;
+}
+
+.wfc-svg {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+
+.wfc-edge {
+  pointer-events: stroke;
+  cursor: pointer;
+}
+
+.wfc-edge-hit {
+  fill: none;
+  stroke: transparent;
+  stroke-width: 14;
+}
+
+.wfc-edge-line {
+  fill: none;
+  stroke: var(--primary);
+  stroke-width: 2.2;
+}
+
+.wfc-edge.reject .wfc-edge-line {
+  stroke: var(--warning);
+  stroke-dasharray: 6 5;
+}
+
+.wfc-edge.selected .wfc-edge-line {
+  stroke-width: 3.4;
+}
+
+.wfc-edge-temp {
+  fill: none;
+  stroke: var(--info);
+  stroke-width: 2;
+  stroke-dasharray: 4 4;
+}
+
+.wfc-edge-lbl-bg {
+  fill: var(--surface);
+  stroke: var(--border-strong);
+  pointer-events: all;
+}
+
+.wfc-edge-lbl {
+  fill: var(--text);
+  font-size: 11px;
+  pointer-events: all;
+}
+
+.wfc-node {
+  position: absolute;
+  width: 186px;
+  min-height: 78px;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  border: 1.5px solid var(--border-strong);
+  box-shadow: var(--shadow-sm);
+  cursor: move;
+  user-select: none;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 4px;
+}
+
+.wfc-node.start,
+.wfc-node.end {
+  width: 110px;
+  min-height: 50px;
+  border-radius: 999px;
+  align-items: center;
+}
+
+.wfc-node.selected {
+  border-color: var(--primary);
+  box-shadow: 0 0 0 2px var(--primary-soft);
+}
+
+.wfc-node-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+}
+
+.wfc-node-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.wfc-node-sub {
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.wfc-port {
+  position: absolute;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: var(--surface);
+  border: 2px solid var(--primary);
+  cursor: crosshair;
+}
+
+.wfc-port-in {
+  left: -6px;
+  top: calc(50% - 6px);
+}
+
+.wfc-port-out {
+  right: -6px;
+  top: calc(50% - 6px);
+}
+
+.wfc-port-rej {
+  left: calc(50% - 6px);
+  bottom: -6px;
+  border-color: var(--warning);
+}
+
+.wfc-insp-section {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.wfc-handoff-mechanism {
+  padding: 9px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--primary-soft);
+  border: 1px solid var(--border-strong);
+  font-size: 12.5px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.wfc-advanced {
+  border-top: 1px solid var(--border);
+  padding-top: 8px;
+  font-size: 12.5px;
+}
+
+.wfc-advanced summary {
+  cursor: pointer;
+  color: var(--text-muted);
+  font-weight: 600;
+}

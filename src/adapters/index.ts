@@ -3,6 +3,7 @@ import type { AgentConfig } from '../types';
 import { runApiAdapter, type AdapterContext } from './api';
 import { runCliAdapter } from './cli';
 import { runClipboardRelayAdapter } from './clipboard-relay';
+import { runFileRelayAdapter } from './file-relay';
 import { runFolderBridgeAdapter } from './folder-bridge';
 import { runMcpAdapter } from './mcp-adapter';
 import { runWebBridgeAdapter } from './web-bridge';
@@ -28,6 +29,8 @@ export async function dispatchToAgent(
       return runClipboardRelayAdapter(hub, agent, prompt, ctx);
     case 'folder_bridge':
       return runFolderBridgeAdapter(hub, agent, prompt, ctx);
+    case 'file_relay':
+      return runFileRelayAdapter(hub, agent, prompt, ctx);
     case 'desktop_ui':
       throw new Error(
         `Agent "${agent.name}" 使用的是预留备用通道 desktop_ui（桌面模拟尚未启用），请改用原生 CLI、Browser Bridge 或剪贴板中继。`

@@ -84,6 +84,44 @@ export class ModelDiscoveryService {
         dshBinPath: req.dshBinPath,
         provider: req.provider,
       });
+    } else if (req.adapter === 'cli' && req.cliPreset === 'claude') {
+      const fetchedAt = new Date().toISOString();
+      const presets = [
+        { id: 'claude-sonnet-4-20250514', name: 'Claude Sonnet 4 (推荐)' },
+        { id: 'claude-opus-4-20250514', name: 'Claude Opus 4' },
+        { id: 'claude-3-5-haiku-20241022', name: 'Claude 3.5 Haiku' },
+      ];
+      rawResult = {
+        ok: true,
+        cacheKey: 'cli:claude',
+        provider: 'claude-cli',
+        providerLabel: 'Claude Code CLI',
+        adapter: 'cli',
+        cliPreset: 'claude',
+        source: 'bundled_preset',
+        sourceLabel: MODEL_SOURCE_LABELS.bundled_preset,
+        controlMode: 'selectable',
+        models: presets.map((m) => ({
+          id: m.id,
+          displayName: m.name,
+          description: 'Claude Code CLI 官方模型预设（实际可用性由本机 CLI 授权决定）',
+          provider: 'claude-cli',
+          providerLabel: 'Claude Code CLI',
+          adapter: 'cli',
+          source: 'bundled_preset',
+          sourceLabel: MODEL_SOURCE_LABELS.bundled_preset,
+          controlMode: 'selectable',
+          modelType: 'chat',
+          defaultReasoningEffort: null,
+          supportedReasoningEfforts: [],
+          contextWindow: null,
+          inputModalities: ['text'],
+          verified: false,
+          lastUpdated: fetchedAt,
+        })),
+        fromCache: false,
+        fetchedAt,
+      };
     } else if (req.adapter === 'api') {
       const savedProv = req.providerId ? this.registry.getProviderRaw(req.providerId) : undefined;
       const apiFormat = req.apiFormat || savedProv?.apiFormat || 'openai';
@@ -117,7 +155,84 @@ export class ModelDiscoveryService {
         };
       }
 
-      if (apiFormat === 'gemini') {
+      if (apiFormat === 'anthropic') {
+        const fetchedAt = new Date().toISOString();
+        const rawBase = (apiBaseUrl || 'https://api.anthropic.com').replace(/\/+$/, '').replace(/\/v1$/i, '');
+        let models: DiscoveredModel[] = [];
+        let source: 'provider_live' | 'bundled_preset' = 'bundled_preset';
+        if (apiKey) {
+          try {
+            const resp = await fetch(`${rawBase}/v1/models`, {
+              headers: { 'x-api-key': apiKey, 'anthropic-version': '2023-06-01' },
+            });
+            if (resp.ok) {
+              const json = (await resp.json()) as { data?: Array<{ id?: string; display_name?: string }> };
+              if (Array.isArray(json.data) && json.data.length > 0) {
+                source = 'provider_live';
+                models = json.data
+                  .filter((x) => typeof x.id === 'string' && x.id.trim())
+                  .map((x) => ({
+                    id: x.id!.trim(),
+                    displayName: x.display_name || x.id!.trim(),
+                    description: 'Anthropic API 返回模型',
+                    provider: savedProv?.id || 'anthropic',
+                    providerLabel: providerLabel || 'Anthropic Claude API',
+                    adapter: 'api',
+                    source: 'provider_live',
+                    sourceLabel: MODEL_SOURCE_LABELS.provider_live,
+                    controlMode: 'selectable',
+                    modelType: 'chat',
+                    defaultReasoningEffort: null,
+                    supportedReasoningEfforts: [],
+                    contextWindow: null,
+                    inputModalities: ['text'],
+                    verified: true,
+                    lastUpdated: fetchedAt,
+                  }));
+              }
+            }
+          } catch {
+            // Fall back to curated preset list
+          }
+        }
+        if (models.length === 0) {
+          models = [
+            { id: 'claude-sonnet-4-20250514', displayName: 'Claude Sonnet 4' },
+            { id: 'claude-opus-4-20250514', displayName: 'Claude Opus 4' },
+            { id: 'claude-3-5-haiku-20241022', displayName: 'Claude 3.5 Haiku' },
+          ].map((m) => ({
+            id: m.id,
+            displayName: m.displayName,
+            description: 'Anthropic 官方预设模型（填写 BYOK API Key 后可实时查询）',
+            provider: savedProv?.id || 'anthropic',
+            providerLabel: providerLabel || 'Anthropic Claude API',
+            adapter: 'api',
+            source: 'bundled_preset',
+            sourceLabel: MODEL_SOURCE_LABELS.bundled_preset,
+            controlMode: 'selectable',
+            modelType: 'chat',
+            defaultReasoningEffort: null,
+            supportedReasoningEfforts: [],
+            contextWindow: null,
+            inputModalities: ['text'],
+            verified: false,
+            lastUpdated: fetchedAt,
+          }));
+        }
+        rawResult = {
+          ok: true,
+          cacheKey: `api:${savedProv?.id || 'anthropic'}`,
+          provider: savedProv?.id || 'anthropic',
+          providerLabel: providerLabel || 'Anthropic Claude API',
+          adapter: 'api',
+          source,
+          sourceLabel: MODEL_SOURCE_LABELS[source],
+          controlMode: 'selectable',
+          models,
+          fromCache: false,
+          fetchedAt,
+        };
+      } else if (apiFormat === 'gemini') {
         rawResult = await discoverGeminiModels({
           apiBaseUrl,
           apiKey,

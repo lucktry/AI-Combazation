@@ -20,6 +20,13 @@ import {
   detectCodex,
   detectDeepSeekHarness,
 } from './detector';
+import {
+  buildRelayConnectGuide,
+  claimRelayHandoff,
+  heartbeatRelayAgent,
+  renderRelayBoardMarkdown,
+  submitRelayHandoff,
+} from './handoff-relay';
 import type { Hub } from './hub';
 import { handleMcpRequest, type JsonRpcRequest } from './mcp/protocol';
 import {
@@ -557,6 +564,11 @@ export async function startServer(
       if (method === 'GET' && pathname === '/app.js') {
         const js = getAssetText('web/app.js');
         if (!js) return sendText(res, 404, 'web/app.js not found');
+        return sendText(res, 200, js, 'application/javascript; charset=utf-8');
+      }
+      if (method === 'GET' && pathname === '/workflow-canvas.js') {
+        const js = getAssetText('web/workflow-canvas.js');
+        if (!js) return sendText(res, 404, 'web/workflow-canvas.js not found');
         return sendText(res, 200, js, 'application/javascript; charset=utf-8');
       }
       if (method === 'GET' && pathname === '/bridge/combazation-bridge.user.js') {
@@ -2109,6 +2121,95 @@ export async function startServer(
         });
         res.end(md);
         return;
+      }
+
+      // P2.1-C: Shared-file relay board REST API (unified handoff protocol)
+      if (method === 'GET' && pathname === '/api/relays') {
+        const agentFilter = (reqUrl.searchParams.get('agentId') || '').trim();
+        const runs = hub.store.listRuns(Number.MAX_SAFE_INTEGER, { includeDeleted: false });
+        const items: Array<{ runId: string; runTitle: string; runStatus: string; relayBoardPath?: string; handoff: unknown }> = [];
+        for (const r of runs) {
+          for (const h of r.handoffs || []) {
+            if (agentFilter && h.toAgentId !== agentFilter) continue;
+            if (['waiting_client', 'ready', 'working', 'returned'].includes(h.status)) {
+              items.push({
+                runId: r.id,
+                runTitle: r.title || r.pipelineName,
+                runStatus: r.status,
+                relayBoardPath: r.relayBoardPath,
+                handoff: h,
+              });
+            }
+          }
+        }
+        return sendJson(res, 200, { items });
+      }
+
+      const relayRunMatch = pathname.match(/^\/api\/relays\/([^/]+)$/);
+      if (relayRunMatch && method === 'GET') {
+        const runId = decodeURIComponent(relayRunMatch[1]);
+        const run = hub.store.getRun(runId);
+        if (!run) return sendJson(res, 404, { error: 'Run not found' });
+        const knownSecrets = hub.store.listAgents().map((a) => a.config.apiKey).filter((k): k is string => Boolean(k && k.trim()));
+        return sendJson(res, 200, {
+          runId: run.id,
+          relayBoardPath: run.relayBoardPath,
+          handoffs: run.handoffs || [],
+          markdown: renderRelayBoardMarkdown(run, knownSecrets),
+        });
+      }
+
+      const relayOpMatch = pathname.match(/^\/api\/relays\/([^/]+)\/handoffs\/([^/]+)\/(heartbeat|claim|submit)$/);
+      if (relayOpMatch && method === 'POST') {
+        const runId = decodeURIComponent(relayOpMatch[1]);
+        const handoffId = decodeURIComponent(relayOpMatch[2]);
+        const op = relayOpMatch[3];
+        const body = await readJsonBody<Record<string, unknown>>(req);
+        if (op === 'heartbeat') {
+          const handoff = heartbeatRelayAgent(hub, runId, handoffId, { agentId: body.agentId });
+          return sendJson(res, 200, { ok: true, handoff });
+        }
+        if (op === 'claim') {
+          const { handoff, run } = claimRelayHandoff(hub, runId, handoffId, {
+            agentId: body.agentId,
+            expectedRev: body.expectedRev ?? body.rev,
+          });
+          return sendJson(res, 200, { ok: true, handoff, run });
+        }
+        const sub = submitRelayHandoff(hub, runId, handoffId, {
+          agentId: body.agentId,
+          expectedRev: body.expectedRev ?? body.rev,
+          content: body.content,
+          verdict: body.verdict,
+          status: body.status,
+          deliverablePaths: body.deliverablePaths,
+          deliverableDigest: body.deliverableDigest,
+          source: 'file_relay_api',
+        });
+        return sendJson(res, sub.httpStatus, {
+          ok: true,
+          idempotent: sub.idempotent || false,
+          handoff: sub.handoff,
+          run: sub.run,
+        });
+      }
+
+      const agentRelayGuideMatch = pathname.match(/^\/api\/agents\/([^/]+)\/relay-guide$/);
+      if (agentRelayGuideMatch && method === 'GET') {
+        const agentId = decodeURIComponent(agentRelayGuideMatch[1]);
+        const agent = hub.store.getAgent(agentId);
+        if (!agent) return sendJson(res, 404, { error: 'Agent not found' });
+        const hubUrl = `http://${req.headers.host || `${options.host}:${options.port}`}`;
+        const latestHandoff = hub.store
+          .listRuns(Number.MAX_SAFE_INTEGER, { includeDeleted: false })
+          .flatMap((r) => r.handoffs || [])
+          .filter((h) => h.toAgentId === agentId && ['waiting_client', 'ready', 'returned'].includes(h.status))
+          .pop();
+        return sendJson(
+          res,
+          200,
+          buildRelayConnectGuide(hubUrl, agent, process.execPath, latestHandoff)
+        );
       }
 
       const gateDecideMatch = pathname.match(/^\/api\/runs\/([^/]+)\/gates\/([^/]+)\/decide$/);

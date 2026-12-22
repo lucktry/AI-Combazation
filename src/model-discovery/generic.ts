@@ -29,17 +29,18 @@ export async function discoverGenericChannelModels(
 ): Promise<ModelDiscoveryResult> {
   const fetchedAt = new Date().toISOString();
 
-  // 1. Antigravity MCP: model is controlled by external MCP client (Antigravity IDE)
+  // 1. Neutral MCP: model is controlled by external MCP client (Antigravity, Claude Code Desktop, Cursor, etc.)
   if (req.adapter === 'mcp') {
-    const client = hub.getDetectedClients().find((c) => c.id === 'antigravity');
+    const isLegacyAgy = !req.agentId || req.agentId === 'gemini-hydrogen';
+    const client = isLegacyAgy ? hub.getDetectedClients().find((c) => c.id === 'antigravity') : undefined;
     const models: DiscoveredModel[] = [];
-    if (client?.defaultModel) {
+    if (isLegacyAgy && client?.defaultModel) {
       models.push({
         id: client.defaultModel,
         displayName: client.defaultModel,
-        description: '由 Antigravity 客户端当前会话控制，Hub 仅读取展示，不强制切换。',
-        provider: 'antigravity-mcp',
-        providerLabel: 'Antigravity MCP',
+        description: '由外部 MCP 客户端当前会话控制，Hub 仅读取展示，不强制切换。',
+        provider: 'mcp-external',
+        providerLabel: '外部 MCP 客户端',
         adapter: 'mcp',
         source: 'local_config',
         sourceLabel: MODEL_SOURCE_LABELS.local_config,
@@ -55,9 +56,9 @@ export async function discoverGenericChannelModels(
     }
     return {
       ok: true,
-      cacheKey: 'mcp:antigravity',
-      provider: 'antigravity-mcp',
-      providerLabel: 'Antigravity MCP',
+      cacheKey: isLegacyAgy ? 'mcp:antigravity' : `mcp:${req.agentId}`,
+      provider: 'mcp-external',
+      providerLabel: isLegacyAgy ? 'Antigravity MCP' : '外部 MCP 客户端',
       adapter: 'mcp',
       source: 'local_config',
       sourceLabel: MODEL_SOURCE_LABELS.local_config,
@@ -65,7 +66,7 @@ export async function discoverGenericChannelModels(
       models,
       fromCache: false,
       fetchedAt,
-      warning: 'MCP 通道的模型由外部客户端（如 Antigravity）控制，Hub 仅读取公开信息，不提供强制模型切换。',
+      warning: 'MCP 通道的模型由外部客户端控制（如 Antigravity / Claude Code / Cursor），Hub 不提供强制模型切换。',
     };
   }
 

@@ -1,6 +1,6 @@
 # AI Combazation P2 演进路线图与设计规范（P2_ROADMAP）
 
-> 说明：P2 总体方案与分段节奏已根据 Codex 独立审查（`AI-Combazation-P21-review-fea9f96.md`）修订：P2.0.4 稳定基线保留于 `feat/v2-p2-0` (`fea9f96`)；P2.1 拆分为 **P2.1-A → P2.1-B1 → P2.1-B2 → P2.1-C → P2.1-D**，后续接 **P2.1.1 → P2.2 → P2.3 → P2.4 → Release-Gate**。**当前 P2.1-A（`4bb00f7`）与 P2.1-B1（`f81081c`）均已验收通过；P2.1-B2 设计已批准（`a891e57`）、实现与编辑器无损保存修复已完成，等待 Codex 终验后方可启动 P2.1-C。**
+> 说明：P2 总体方案与分段节奏已根据 Codex 独立审查修订：P2.0.4 稳定基线保留于 `feat/v2-p2-0` (`fea9f96`)；**P2.1-A（`4bb00f7`）、P2.1-B1（`f81081c`）、P2.1-B2（`c899bf0`）均已通过 Codex 正式验收；P2.1-C（共享文件接力协议、三栏画布编辑器、Claude Code CLI / Anthropic API / 通用 MCP 去品牌化与快速接入卡片）已完成本地实现与全量验证。** 后续接 **P2.1-D → 真机/跨平台验收 → Release-Gate**。
 
 ---
 
@@ -53,13 +53,19 @@
     - 仅 `graph` 更新：强制 `expectedRevision`（缺失 400、并发或陈旧值 409 且失败不改写）；纯布局或无语义变更保存仅递增 `revision` 保持执行 `version` 不变（`layoutOnly: true`），语义变更同时递增 `version` 与 `revision`。
     - `graph` 与 `steps` 同传冲突：`/api/pipelines/compile-graph` 返回 **HTTP 400**（`valid: false`），`/api/pipelines/validate` 返回 **HTTP 200**（`valid: false`），`POST`/`PUT` 返回 **HTTP 400**；差异报告对 `promptTemplate` / `systemPromptOverride` / `testCommand` 脱敏不回显长文或敏感正文。
   - **无损反编译保护与语料库**：支持 4 个内置模板及兼容的旧自定义线性模板 `steps → graph → steps` 无损往返与 `bindingMode: undefined` 保留；无法无损表达时（如 `work` 携带 `loopTargetStepId`、多回路或无界环）直接报错拒绝。自动化语料库见 [tests/workflow-graph-corpus.test.mjs](file:///I:/Antigravity/Antigravity%20Project/AI%20Combazation/tests/workflow-graph-corpus.test.mjs)（`104` 合法 + `37` 异常、最小化复现器与 5/20/50/100 节点性能基准）。
-- **P2.1-B2（人工确认 `human_gate` 与崩溃恢复 — ✅ 实现与全量自测已完成 `6253ba8`，设计见 [P2.1-B2-HUMAN-GATE-DESIGN.md](file:///I:/Antigravity/Antigravity%20Project/AI%20Combazation/docs/P2.1-B2-HUMAN-GATE-DESIGN.md)，待 Codex 独立复验）**：
+- **P2.1-B2（人工确认 `human_gate` 与崩溃恢复 — ✅ Codex 正式验收通过 `c899bf0` `PASSED B2-37b5d689-21 code`）**：
   - **收尾不绕过下游节点**：审计官接管修复并独立终审通过后（或手动接管复审通过后），必须沿着工作流图的审计「通过出口」继续推进至下游 `human_gate` / `notify` / `end`，不得直接跳过而返回 `completed`；强制人工放行需显式记录授权轨迹且不得伪装成自动通过。
   - **释放锁后重校验成果**：等待 `human_gate` 期间释放工作区目录锁并记录基线引用、待确认时文件哈希状态、最新测试结果及审计对应版本；重新加锁后核验，若文件已发生外部变更则作废旧批准，要求重新审计或测试。
   - **单次决策幂等与游标输出分离**：每次进入门禁生成新 `gateId`，加锁/校验并持久化后再唤醒下游，并发重复提交幂等只推进一次，冲突动作/不同批注返回 409；区分 `gateId` 决策游标与稳定 `stepId` 模板输出，保留人工批注真实来源不伪造审计结论。
   - **统一总轮次预算**：首阶段仅启用单任务总轮次上限（`1` = 仅首轮不返工、`2` = 最多退回 1 次、`1..10` 封顶），审计退回与人工退回共享配额，异常重试不耗额度，冲突回边直接拒绝保存；纯人工退回不得自动授予审计官写入接管权。
 
-#### P2.1-C & P2.1-D：三栏可视化画布与完整交付（📝 已规划、尚未实施）
+#### P2.1-C（✅ 本地实现与全量隔离验证完成）& P2.1-D（待推进）：三栏可视化画布、共享文件接力与完整交付
+
+- **P2.1-C 已落地内容**：
+  - 共享文件接力协议（`协作.md` + `state.json` + `receipts/` + `rejected/` + `--relay-cli` + REST `/api/relays*` + `file_relay` 适配器），并作为画布每条连线的统一交接机制与任务详情连线状态条。
+  - 原生 HTML+SVG 三栏可视化画布（[web/workflow-canvas.js](file:///I:/Antigravity/Antigravity%20Project/AI%20Combazation/web/workflow-canvas.js)），4 种预设、拖拽连线、实时 `compile-graph` 校验、点击连线查看交接机制、右侧渐进式披露检查器；旧表单编辑器锚点完全保留。
+  - Claude Code CLI（`cliPreset: 'claude'`，含 Windows `.cmd/.bat` 启动兼容）、Anthropic Claude API（`apiFormat: 'anthropic'`, BYOK）、Claude 桌面版检测、MCP 通用去品牌化（`外部客户端控制`）、以及「添加 AI 成员」8 张快速接入卡片。
+- **P2.1-D 后续重点**：真实外部客户端联调（Claude CLI / Desktop / API）、Linux 构建验证、公开发布前的 BYOK 密钥加密与 Release-Gate 安全核验。
 
 - **核心目标**：在保留首页「简洁工作台」不变的前提下，在「工作流」页落地三栏式可交互节点画布，配合服务端图编译与人工确认节点实现**所连即所跑**，并在 D 阶段完成离线单文件 EXE 全量端到端与浏览器交付。
 - **前端界面布局**：

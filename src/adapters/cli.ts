@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
+  detectClaudeCli,
   detectCodex,
   detectDeepSeekHarness,
   detectNodeExecutable,
@@ -591,6 +592,188 @@ async function runGenericCli(
   };
 }
 
+async function runClaudeCli(
+  agent: AgentConfig,
+  prompt: string,
+  ctx: AdapterContext
+): Promise<{ content: string; metadata?: Record<string, unknown> }> {
+  const detected = await detectClaudeCli(agent.config.cliCommand);
+  const claudeExe =
+    agent.config.cliCommand?.trim() && fs.existsSync(agent.config.cliCommand.trim())
+      ? agent.config.cliCommand.trim()
+      : agent.config.cliCommand?.trim() || detected.executablePath;
+
+  if (!claudeExe) {
+    throw new Error(
+      '未检测到本机 Claude Code CLI (claude)。请先执行 npm install -g @anthropic-ai/claude-code 并自行登录，或在高级设置中填写可执行路径。'
+    );
+  }
+
+  const cwd = resolveCliCwd(agent, ctx);
+  const timeoutMs =
+    ctx.timeoutOverrideMs && ctx.timeoutOverrideMs > 0
+      ? ctx.timeoutOverrideMs
+      : (agent.config.cliTimeoutSec ?? 900) * 1000 || ctx.timeoutMs;
+  const rawArgs = Array.isArray(agent.config.cliArgs) ? agent.config.cliArgs : [];
+  const model = agent.config.cliModel?.trim() || agent.config.model?.trim() || '';
+  const permMode = ctx.forceReadOnly
+    ? 'plan'
+    : ctx.temporaryWriteAccess
+      ? 'acceptEdits'
+      : agent.config.claudePermissionMode || 'default';
+
+  // If user/test provides custom cliArgs (e.g. mock Node CLI), prepend them cleanly before print flags
+  const args: string[] = [...rawArgs, '-p', '--output-format', 'json'];
+  if (model) {
+    args.push('--model', model);
+  }
+  if (permMode) {
+    args.push('--permission-mode', permMode);
+  }
+  if (agent.systemPrompt?.trim()) {
+    args.push('--append-system-prompt', agent.systemPrompt.trim());
+  }
+  const sessionId =
+    ctx.freshSession === true
+      ? undefined
+      : agent.config.cliReuseSession && ctx.sessionId?.trim()
+        ? ctx.sessionId.trim()
+        : agent.config.cliSessionId?.trim();
+  if (sessionId) {
+    args.push('--resume', sessionId);
+  }
+
+  // Strictly keep CLI auth separate from any Hub API keys; do not inject ANTHROPIC_API_KEY
+  const cleanEnv: Record<string, string> = {};
+  for (const [k, v] of Object.entries(process.env)) {
+    if (v === undefined) continue;
+    if (/^AI_COMBAZATION_/i.test(k)) continue;
+    cleanEnv[k] = v;
+  }
+
+  ctx.onLog?.(
+    'info',
+    `[claude] 启动: ${path.basename(claudeExe)} -p --output-format json --permission-mode ${permMode}${model ? ` --model ${model}` : ''} (cwd=${cwd})`
+  );
+
+  const res = await new Promise<ProcessRunResult>((resolve, reject) => {
+    const isWinBatch = process.platform === 'win32' && /\.(cmd|bat)$/i.test(claudeExe);
+    const spawnCmd = isWinBatch ? (process.env.COMSPEC || 'cmd.exe') : claudeExe;
+    const spawnArgs = isWinBatch
+      ? ['/d', '/s', '/c', [claudeExe, ...args].map((a) => (/\s|["^&|<>()]/.test(a) ? `"${a.replace(/"/g, '""')}"` : a)).join(' ')]
+      : args;
+    const child = spawn(spawnCmd, spawnArgs, {
+      cwd,
+      env: cleanEnv,
+      windowsHide: true,
+      windowsVerbatimArguments: isWinBatch,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    let stdout = '';
+    let stderr = '';
+    let settled = false;
+    const finishErr = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      ctx.signal.removeEventListener('abort', onAbort);
+      reject(err);
+    };
+    const timer = setTimeout(() => {
+      killProcessTree(child.pid);
+      try { child.kill('SIGKILL'); } catch {}
+      finishErr(new Error(`Claude Code CLI timed out after ${Math.round(timeoutMs / 1000)}s`));
+    }, timeoutMs);
+    const onAbort = () => {
+      killProcessTree(child.pid);
+      try { child.kill('SIGKILL'); } catch {}
+      finishErr(new Error('Claude Code CLI execution aborted'));
+    };
+    if (ctx.signal.aborted) { onAbort(); return; }
+    ctx.signal.addEventListener('abort', onAbort, { once: true });
+    child.stdout.on('data', (chunk: Buffer) => {
+      const t = chunk.toString('utf8');
+      stdout += t;
+      for (const ln of t.split(/\r?\n/)) { if (ln.trim()) ctx.onLog?.('stdout', ln); }
+    });
+    child.stderr.on('data', (chunk: Buffer) => {
+      const t = chunk.toString('utf8');
+      stderr += t;
+      for (const ln of t.split(/\r?\n/)) { if (ln.trim()) ctx.onLog?.('stderr', ln); }
+    });
+    child.on('error', (err) => finishErr(new Error(`Failed to spawn "${claudeExe}": ${err.message}`)));
+    child.on('close', (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      ctx.signal.removeEventListener('abort', onAbort);
+      resolve({ code, stdout, stderr });
+    });
+    child.stdin.write(prompt, 'utf8');
+    child.stdin.end();
+  });
+
+  if (res.code !== 0) {
+    const detail = res.stderr.trim() || res.stdout.trim();
+    throw new Error(
+      `Claude Code CLI exited with code ${res.code}${detail ? `: ${detail.slice(0, 800)}` : ''}`
+    );
+  }
+
+  let content = res.stdout.trim();
+  let capturedSessionId = sessionId;
+  let capturedUsage: { inputTokens?: number; outputTokens?: number; totalTokens?: number } | undefined;
+  let reportedModel = model || undefined;
+  try {
+    const parsed = JSON.parse(res.stdout.trim()) as {
+      result?: string;
+      is_error?: boolean;
+      session_id?: string;
+      model?: string;
+      usage?: { input_tokens?: number; output_tokens?: number };
+    };
+    if (parsed.is_error) {
+      throw new Error(`Claude Code CLI error: ${String(parsed.result || 'unknown error').slice(0, 500)}`);
+    }
+    if (typeof parsed.result === 'string' && parsed.result.trim()) {
+      content = parsed.result.trim();
+    }
+    if (parsed.session_id) capturedSessionId = parsed.session_id;
+    if (parsed.model) reportedModel = parsed.model;
+    if (parsed.usage) {
+      capturedUsage = {
+        inputTokens: parsed.usage.input_tokens,
+        outputTokens: parsed.usage.output_tokens,
+        totalTokens: (parsed.usage.input_tokens || 0) + (parsed.usage.output_tokens || 0),
+      };
+    }
+  } catch (err) {
+    if (err instanceof Error && err.message.startsWith('Claude Code CLI error:')) throw err;
+    // Plain-text fallback when CLI emits raw text
+  }
+
+  if (!content) {
+    throw new Error('Claude Code CLI returned empty output');
+  }
+
+  return {
+    content,
+    metadata: {
+      adapter: 'cli',
+      cliPreset: 'claude',
+      executablePath: claudeExe,
+      cwd,
+      permissionMode: permMode,
+      model: reportedModel || 'claude-cli-default',
+      authSource: 'Claude Code CLI 独立授权',
+      billingSource: 'Claude Code 官方客户端独立计费',
+      sessionId: capturedSessionId,
+      usage: capturedUsage,
+      exitCode: res.code,
+    },
+  };
+}
+
 export async function runCliAdapter(
   agent: AgentConfig,
   prompt: string,
@@ -602,6 +785,9 @@ export async function runCliAdapter(
   }
   if (preset === 'codex') {
     return runCodexCli(agent, prompt, ctx);
+  }
+  if (preset === 'claude') {
+    return runClaudeCli(agent, prompt, ctx);
   }
   return runGenericCli(agent, prompt, ctx);
 }

@@ -364,26 +364,47 @@ export class Hub extends EventEmitter {
       switch (agent.adapter) {
         case 'mcp': {
           lastSeen = mcpSeen || verified?.verifiedAt;
-          actualModel = agyDetected?.defaultModel || 'Gemini 4';
-          version = agyDetected?.version;
-          installPath = agyDetected?.executablePath || agyDetected?.entryPath;
+          const isLegacyAgy = agent.id === 'gemini-hydrogen';
+          actualModel = isLegacyAgy
+            ? agyDetected?.defaultModel || 'Gemini 4'
+            : '外部客户端控制';
+          version = isLegacyAgy ? agyDetected?.version : undefined;
+          installPath = isLegacyAgy ? agyDetected?.executablePath || agyDetected?.entryPath : undefined;
           permissionLabel = 'MCP 协议双向调度';
           if (mcpSeen && nowMs - Date.parse(mcpSeen) < 120_000) {
             state = 'verified';
             online = true;
-            authSummary = agyDetected?.authMethod || 'Antigravity MCP 实时会话';
+            authSummary = isLegacyAgy
+              ? agyDetected?.authMethod || 'Antigravity MCP 实时会话'
+              : '外部 MCP 客户端实时会话';
             detail = 'MCP 实时通信已验证';
-          } else if (agyDetected?.installed) {
+          } else if (isLegacyAgy && agyDetected?.installed) {
             state = agyDetected.authStatus === 'authenticated' ? 'auth_detected' : 'installed';
             online = false;
             authSummary = agyDetected.authMethod || '已检测到 Antigravity';
             detail = agyDetected.detail || '已安装，等待 MCP 客户端发起实时调用';
-          } else {
+          } else if (isLegacyAgy) {
             state = 'not_installed';
             online = false;
             authSummary = '未检测到 Antigravity 客户端';
             detail = '等待 Antigravity MCP 客户端接入';
+          } else {
+            state = 'installed';
+            online = false;
+            authSummary = '由外部 MCP 客户端独立管理授权';
+            detail = '等待外部 MCP 客户端接入（如 Claude Desktop / Antigravity / Cursor）';
           }
+          break;
+        }
+        case 'file_relay': {
+          permissionLabel = '共享文件接力板（协作.md）';
+          authSummary = '由外部客户端独立管理授权';
+          state = verified || (lastSeen && nowMs - Date.parse(lastSeen) < 120_000) ? 'verified' : 'installed';
+          online = Boolean(lastSeen && nowMs - Date.parse(lastSeen) < 120_000);
+          actualModel = '外部客户端控制';
+          detail = online
+            ? '共享文件接力客户端近期有联系'
+            : '等待外部客户端签收或心跳（离线不等同于额度耗尽）';
           break;
         }
         case 'web_bridge': {

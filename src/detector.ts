@@ -417,19 +417,127 @@ export async function detectAntigravity(hub?: Hub): Promise<DetectedClientInfo> 
   };
 }
 
+export async function detectClaudeCli(configuredPath?: string): Promise<DetectedClientInfo> {
+  const checkedAt = new Date().toISOString();
+  const candidates: string[] = [];
+  if (configuredPath?.trim()) candidates.push(configuredPath.trim());
+  const fromPath = await whereCommand(process.platform === 'win32' ? 'claude.exe' : 'claude');
+  candidates.push(...fromPath);
+  if (process.platform === 'win32') {
+    const fromCmd = await whereCommand('claude.cmd');
+    candidates.push(...fromCmd);
+    const appData = process.env.APPDATA || '';
+    const localAppData = process.env.LOCALAPPDATA || '';
+    if (appData) {
+      candidates.push(path.join(appData, 'npm', 'claude.cmd'));
+    }
+    if (localAppData) {
+      candidates.push(path.join(localAppData, 'Programs', 'claude', 'claude.exe'));
+      candidates.push(path.join(localAppData, 'Microsoft', 'WinGet', 'Links', 'claude.exe'));
+    }
+  } else {
+    candidates.push('/usr/local/bin/claude', path.join(os.homedir(), '.local', 'bin', 'claude'));
+  }
+
+  let foundExe: string | undefined;
+  let version: string | undefined;
+  const seen = new Set<string>();
+  for (const cand of candidates) {
+    if (!cand || !fs.existsSync(cand)) continue;
+    const norm = path.resolve(cand);
+    if (seen.has(norm)) continue;
+    seen.add(norm);
+    const res = await execCapture(norm, ['--version'], 3500);
+    if (res.code === 0 && res.stdout) {
+      foundExe = norm;
+      version = res.stdout.split(/\r?\n/)[0]?.trim().slice(0, 80);
+      break;
+    }
+  }
+
+  if (!foundExe) {
+    return {
+      id: 'claude_cli',
+      name: 'Claude Code CLI',
+      installed: false,
+      authStatus: 'unknown',
+      availableChannels: ['cli'],
+      recommendedChannel: 'cli',
+      connected: false,
+      detail: '未检测到本机 claude CLI。安装命令：npm install -g @anthropic-ai/claude-code（完成后请用户自行登录）。',
+      checkedAt,
+    };
+  }
+
+  // Strictly NEVER inspect, read, copy, or forward Claude login tokens or cookies.
+  return {
+    id: 'claude_cli',
+    name: 'Claude Code CLI',
+    installed: true,
+    executablePath: foundExe,
+    version,
+    authStatus: 'unknown',
+    authMethod: '由本机 Claude Code CLI 独立管理官方授权',
+    billingSource: 'Claude Code 官方客户端独立计费',
+    availableChannels: ['cli'],
+    recommendedChannel: 'cli',
+    connected: false,
+    detail: `已检测到 Claude Code CLI${version ? ` (${version})` : ''}。本平台不读取任何登录令牌，实际授权由终端 CLI 管理。`,
+    checkedAt,
+  };
+}
+
+export async function detectClaudeDesktop(): Promise<DetectedClientInfo> {
+  const checkedAt = new Date().toISOString();
+  const candidates: string[] = [];
+  if (process.platform === 'win32') {
+    const localAppData = process.env.LOCALAPPDATA || '';
+    if (localAppData) {
+      candidates.push(
+        path.join(localAppData, 'AnthropicClaude', 'claude.exe'),
+        path.join(localAppData, 'Programs', 'claude-desktop', 'Claude.exe')
+      );
+    }
+  } else if (process.platform === 'darwin') {
+    candidates.push('/Applications/Claude.app');
+  }
+  const foundPath = candidates.find((p) => p && fs.existsSync(p));
+  return {
+    id: 'claude_desktop',
+    name: 'Claude Desktop (MCP)',
+    installed: Boolean(foundPath),
+    executablePath: foundPath,
+    authStatus: 'unknown',
+    authMethod: '由 Claude 桌面版独立管理授权（通过 .mcp.json 连接 Hub）',
+    availableChannels: ['mcp'],
+    recommendedChannel: 'mcp',
+    connected: false,
+    detail: foundPath
+      ? `已检测到 Claude 桌面版（${foundPath}），可通过 MCP 协议接入协作。`
+      : '未在默认路径检测到 Claude 桌面版；仍可手动配置 .mcp.json 接入。',
+    checkedAt,
+  };
+}
+
 export async function detectAllClients(hub?: Hub): Promise<DetectedClientInfo[]> {
   const codexAgent = hub?.store.getAgent('gpt-astra');
   const explicitCodex =
     codexAgent?.adapter === 'cli' && codexAgent.config.cliPreset === 'codex'
       ? codexAgent.config.cliCommand
       : undefined;
+  const claudeAgent = hub?.store
+    .listAgents()
+    .find((a) => a.adapter === 'cli' && a.config.cliPreset === 'claude');
+  const explicitClaude = claudeAgent?.config.cliCommand;
 
-  const [dsh, codex, agy] = await Promise.all([
+  const [dsh, codex, agy, claudeCli, claudeDesktop] = await Promise.all([
     detectDeepSeekHarness(),
     detectCodex(explicitCodex),
     detectAntigravity(hub),
+    detectClaudeCli(explicitClaude),
+    detectClaudeDesktop(),
   ]);
-  return [dsh, codex, agy];
+  return [dsh, codex, agy, claudeCli, claudeDesktop];
 }
 
 export async function applyOneClickClientConfig(
