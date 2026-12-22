@@ -211,6 +211,7 @@
       clearTimeout(validateTimer);
       validateTimer = setTimeout(async () => {
         if (!ctx) return;
+        const execCount = (ctx.graph.nodes || []).filter((n) => n.kind !== 'start' && n.kind !== 'end').length;
         try {
           const res = await api('/api/pipelines/validate', {
             method: 'POST',
@@ -224,18 +225,24 @@
               defaultMaxFinalFixRounds: Number(ctx.defaultMaxFinalFixRounds) || 0,
             }),
           });
-          const execCount = (ctx.graph.nodes || []).filter((n) => n.kind !== 'start' && n.kind !== 'end').length;
-          if (res.valid) {
-            ctx.validation = { valid: true, errors: [], count: execCount };
+          if (execCount === 0) {
+            ctx.validation = { valid: false, blank: true, pending: false, errors: [], count: 0 };
+          } else if (res.valid) {
+            ctx.validation = { valid: true, blank: false, pending: false, errors: [], count: execCount };
           } else {
             ctx.validation = {
               valid: false,
+              blank: false,
+              pending: false,
               errors: Array.isArray(res.errors) && res.errors.length ? res.errors : ['图校验未通过'],
               count: 0,
             };
           }
         } catch (err) {
-          ctx.validation = { valid: false, errors: [err.message || '图校验未通过'], count: 0 };
+          ctx.validation =
+            execCount === 0
+              ? { valid: false, blank: true, pending: false, errors: [], count: 0 }
+              : { valid: false, blank: false, pending: false, errors: [err.message || '图校验未通过'], count: 0 };
         }
         updateValidationBadge();
       }, 200);
@@ -244,7 +251,17 @@
     function updateValidationBadge() {
       const el = document.getElementById('wfcValidateBadge');
       if (!el || !ctx) return;
-      if (ctx.validation?.valid) {
+      const execCount = (ctx.graph.nodes || []).filter((n) => n.kind !== 'start' && n.kind !== 'end').length;
+      const isBlank = execCount === 0;
+      if (isBlank) {
+        el.className = 'badge badge-muted';
+        el.textContent = '待添加成员';
+        el.title = '从左侧拖入一位 AI 成员开始，或点「换模板」快速套用';
+      } else if (ctx.validation?.pending) {
+        el.className = 'badge badge-muted';
+        el.textContent = '检查中...';
+        el.title = '正在校验工作流结构...';
+      } else if (ctx.validation?.valid) {
         el.className = 'badge badge-success';
         el.textContent = `校验通过（${ctx.validation.count} 步）`;
         el.title = '图结构与轮次规则合法，所连即所跑';
@@ -255,12 +272,17 @@
       }
       const errBox = document.getElementById('wfcValidationBox');
       if (errBox) {
-        if (!ctx.validation?.valid && ctx.validation?.errors?.length) {
+        if (!isBlank && !ctx.validation?.pending && !ctx.validation?.valid && ctx.validation?.errors?.length) {
           errBox.textContent = ctx.validation.errors.join('；');
           errBox.classList.remove('hidden');
         } else {
+          errBox.textContent = '';
           errBox.classList.add('hidden');
         }
+      }
+      const emptyHint = document.getElementById('wfcEmptyHint');
+      if (emptyHint) {
+        emptyHint.classList.toggle('hidden', !isBlank);
       }
     }
 
@@ -808,6 +830,7 @@
       const prevScrollLeft = prevWrap ? prevWrap.scrollLeft : 0;
       const prevScrollTop = prevWrap ? prevWrap.scrollTop : 0;
       const inspOpen = Boolean(ctx.inspectorOpen);
+      const execCount = (ctx.graph.nodes || []).filter((n) => n.kind !== 'start' && n.kind !== 'end').length;
 
       root.innerHTML = `
         <div class="wfc-shell">
@@ -835,7 +858,6 @@
               <button type="button" id="wfcSaveAndUseBtn" class="btn btn-primary btn-sm" onclick="window.workflowCanvas.save(true)">保存并在工作台使用</button>
             </div>
           </div>
-          <div id="wfcValidationBox" class="wfc-validation-err hidden"></div>
           <div class="wfc-body ${inspOpen ? 'inspector-open' : 'inspector-collapsed'}">
             <div class="wfc-left">
               <div class="wfc-left-title">AI 成员（拖上画布 · 拖到卡片换人）</div>
@@ -864,24 +886,31 @@
                   .join('')}
               </div>
             </div>
-            <div
-              class="wfc-center"
-              id="wfcStageWrap"
-              onmousedown="window.workflowCanvas.onStageWrapMouseDown(event)"
-              onmousemove="window.workflowCanvas.onStageMouseMove(event)"
-              onmouseup="window.workflowCanvas.onStageMouseUp(event)"
-              onwheel="window.workflowCanvas.onStageWheel(event)"
-            >
-              <div class="wfc-stage" id="wfcStage" style="width:${computeStageSize().w}px;height:${computeStageSize().h}px;transform:scale(${zoom});transform-origin:0 0;">
-                ${buildEdgesSvg()}
-                ${nodesHtml}
+            <div class="wfc-center-shell" id="wfcCenterShell">
+              <div
+                class="wfc-center"
+                id="wfcStageWrap"
+                onmousedown="window.workflowCanvas.onStageWrapMouseDown(event)"
+                onmousemove="window.workflowCanvas.onStageMouseMove(event)"
+                onmouseup="window.workflowCanvas.onStageMouseUp(event)"
+                onwheel="window.workflowCanvas.onStageWheel(event)"
+              >
+                <div class="wfc-stage" id="wfcStage" style="width:${computeStageSize().w}px;height:${computeStageSize().h}px;transform:scale(${zoom});transform-origin:0 0;">
+                  ${buildEdgesSvg()}
+                  ${nodesHtml}
+                </div>
+              </div>
+              <div id="wfcValidationBox" class="wfc-validation-err hidden"></div>
+              <div id="wfcEmptyHint" class="wfc-empty-hint ${execCount === 0 ? '' : 'hidden'}">
+                <span class="wfc-empty-hint-dot" aria-hidden="true"></span>
+                <span>从左侧拖入一位 AI 成员开始，或点「换模板」快速套用</span>
               </div>
               <div class="wfc-float-bar" onmousedown="event.stopPropagation()">
-                <button type="button" class="btn btn-secondary btn-xs" onclick="window.workflowCanvas.autoConnect()" title="按从左到右顺序自动串连">自动连线</button>
-                <button type="button" class="btn btn-secondary btn-xs" onclick="window.workflowCanvas.zoomBy(-0.1)">−</button>
+                <button type="button" class="btn btn-secondary btn-xs" data-float-action="autoConnect" onclick="window.workflowCanvas.autoConnect()" title="按从左到右顺序自动串连">自动连线</button>
+                <button type="button" class="btn btn-secondary btn-xs" data-float-action="zoomOut" onclick="window.workflowCanvas.zoomBy(-0.1)">−</button>
                 <span class="subtle mono" style="font-size:12px;min-width:36px;text-align:center;">${Math.round(zoom * 100)}%</span>
-                <button type="button" class="btn btn-secondary btn-xs" onclick="window.workflowCanvas.zoomBy(0.1)">+</button>
-                <button type="button" class="btn btn-secondary btn-xs" onclick="window.workflowCanvas.fitView()" title="适应画布">适应</button>
+                <button type="button" class="btn btn-secondary btn-xs" data-float-action="zoomIn" onclick="window.workflowCanvas.zoomBy(0.1)">+</button>
+                <button type="button" class="btn btn-secondary btn-xs" data-float-action="fitView" onclick="window.workflowCanvas.fitView()" title="适应画布">适应</button>
               </div>
             </div>
             ${inspOpen ? `<div class="wfc-right" id="wfcInspector">${renderInspector()}</div>` : ''}
@@ -938,7 +967,7 @@
           selectedEdgeId: null,
           inspectorOpen: false,
           lastDroppedNodeId: null,
-          validation: { valid: true, errors: [], count: 0 },
+          validation: { valid: false, pending: true, errors: [], count: 0 },
           history: [],
           historyIdx: -1,
           connecting: null,
@@ -961,7 +990,7 @@
           selectedEdgeId: null,
           inspectorOpen: false,
           lastDroppedNodeId: null,
-          validation: { valid: true, errors: [], count: 0 },
+          validation: { valid: false, pending: true, errors: [], count: 0 },
           history: [],
           historyIdx: -1,
           connecting: null,
@@ -1014,6 +1043,7 @@
       ctx.selectedNodeId = null;
       ctx.selectedEdgeId = null;
       ctx.inspectorOpen = false;
+      ctx.validation = { valid: false, pending: true, errors: [], count: 0 };
       pushHistory();
       renderOverlay();
       scheduleValidate();
@@ -1783,6 +1813,11 @@
 
     async function save(runAfter) {
       if (!ctx) return;
+      const execCount = (ctx.graph.nodes || []).filter((n) => n.kind !== 'start' && n.kind !== 'end').length;
+      if (execCount === 0) {
+        toast('请先从左侧拖入至少一位 AI 成员再保存', 'warning');
+        return;
+      }
       const btn = document.getElementById('wfcSaveBtn');
       if (btn) btn.disabled = true;
       try {

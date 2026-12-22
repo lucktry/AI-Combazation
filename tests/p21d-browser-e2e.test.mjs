@@ -1430,6 +1430,28 @@ export { claimRelayHandoff, submitRelayHandoff } from ${JSON.stringify(path.join
       await new Promise((r) => setTimeout(r, 450));
       await browser.screenshot(path.join(shotsDir, '01-blank-1366x768.png'));
 
+      // Blank canvas must show neutral Chinese guidance (NOT red technical jargon like sourcePort / work / audit / notify)
+      const blankBanner = await browser.eval(`(() => {
+        const badge = document.getElementById('wfcValidateBadge');
+        const errBox = document.getElementById('wfcValidationBox');
+        const hint = document.getElementById('wfcEmptyHint');
+        const allText = document.getElementById('wfcOverlayRoot')?.innerText || '';
+        return {
+          badgeText: badge?.innerText?.trim() || '',
+          badgeIsError: Boolean(badge?.classList?.contains('badge-error')),
+          errHidden: Boolean(errBox?.classList?.contains('hidden')),
+          hintVisible: Boolean(hint && !hint.classList.contains('hidden')),
+          hintText: hint?.innerText?.trim() || '',
+          hasRawTerms: allText.includes('sourcePort') || allText.includes('work / audit / notify'),
+        };
+      })()`);
+      assert.equal(blankBanner.badgeIsError, false, `Blank canvas badge must be neutral, got ${JSON.stringify(blankBanner)}`);
+      assert.equal(blankBanner.badgeText, '待添加成员', `Unexpected blank badge text: ${blankBanner.badgeText}`);
+      assert.equal(blankBanner.errHidden, true, 'Blank canvas must NOT show red validation error banner');
+      assert.equal(blankBanner.hintVisible, true, 'Blank canvas must show neutral Chinese guidance hint');
+      assert.ok(blankBanner.hintText.includes('从左侧拖入一位 AI 成员开始'), `Unexpected blank hint text: ${blankBanner.hintText}`);
+      assert.equal(blankBanner.hasRawTerms, false, 'Blank canvas must NOT expose raw technical fields (sourcePort / work / audit / notify)');
+
       // Check 5 distinct original anime personas & custom local PNG avatar in left sidebar
       const personas = await browser.eval(`Array.from(document.querySelectorAll('.wfc-member-btn')).map(b => ({
         id: b.dataset.agentId,
@@ -1562,10 +1584,78 @@ export { claimRelayHandoff, submitRelayHandoff } from ${JSON.stringify(path.join
       await browser.mouseUp(moveNodeRect.cx, startRect.cy);
       assert.equal(await browser.eval(`Boolean(document.querySelector('#wfcStage .wfc-helper-line'))`), false, 'Helper lines must clear on mouseup');
 
+      // 6) Regression: scroll horizontally by 400px (and vertically 120px) with inspector expanded & collapsed;
+      //    verify every .wfc-float-bar button stays strictly inside visible canvas viewport and is genuinely clickable
+      const assertFloatBarPinned = async (label) => {
+        const info = await browser.eval(`(() => {
+          const wrap = document.getElementById('wfcStageWrap');
+          const bar = document.querySelector('.wfc-float-bar');
+          if (!wrap || !bar) return { ok: false, reason: 'missing wrap or bar' };
+          wrap.scrollLeft = 400;
+          wrap.scrollTop = 120;
+          const wr = wrap.getBoundingClientRect();
+          const visLeft = wr.left;
+          const visTop = wr.top;
+          const visRight = wr.left + wrap.clientWidth;
+          const visBottom = wr.top + wrap.clientHeight;
+          const btns = Array.from(bar.querySelectorAll('button')).map((b) => {
+            const r = b.getBoundingClientRect();
+            const cx = r.left + r.width / 2;
+            const cy = r.top + r.height / 2;
+            const hit = document.elementFromPoint(cx, cy);
+            const inBounds = r.width > 0 && r.height > 0 && r.left >= visLeft && r.right <= visRight && r.top >= visTop && r.bottom <= visBottom;
+            const clickable = Boolean(hit && (hit === b || b.contains(hit)));
+            return { action: b.dataset.floatAction || b.innerText.trim(), text: b.innerText.trim(), cx, cy, inBounds, clickable, r: { l: Math.round(r.left), t: Math.round(r.top), r: Math.round(r.right), b: Math.round(r.bottom) } };
+          });
+          return {
+            ok: btns.length === 4 && btns.every((x) => x.inBounds && x.clickable),
+            scrollLeft: wrap.scrollLeft,
+            scrollTop: wrap.scrollTop,
+            vis: { l: Math.round(visLeft), t: Math.round(visTop), r: Math.round(visRight), b: Math.round(visBottom) },
+            btns,
+          };
+        })()`);
+        assert.ok(info.scrollLeft >= 390, `${label}: expected scrollLeft >= 390, got ${info.scrollLeft}`);
+        assert.ok(info.ok, `${label}: float bar buttons must stay visible & clickable after horizontal scroll: ${JSON.stringify(info)}`);
+        return info;
+      };
+
+      const realClick = async (cx, cy) => {
+        await browser.mouseMove(cx, cy, 0);
+        await browser.mouseDown(cx, cy);
+        await browser.mouseUp(cx, cy);
+        await new Promise((r) => setTimeout(r, 120));
+      };
+
+      // Ensure inspector is expanded, scroll 400px, assert & click zoomIn / zoomOut / autoConnect / fitView
+      await browser.eval(`window.workflowCanvas.toggleInspector(true)`);
+      const expandedFloat = await assertFloatBarPinned('inspector-expanded-scroll-400');
+      await browser.screenshot(path.join(shotsDir, '06-scrolled-400-inspector-open.png'));
+
+      const zoomInBtn = expandedFloat.btns.find((b) => b.action === 'zoomIn');
+      await realClick(zoomInBtn.cx, zoomInBtn.cy);
+      const afterZoomIn = await browser.eval(`document.querySelector('.wfc-float-bar').innerText`);
+      assert.ok(afterZoomIn.includes('120%'), `Clicking pinned '+' after 400px horizontal scroll must zoom to 120%, got ${afterZoomIn}`);
+
+      const zoomOutBtn = (await assertFloatBarPinned('after-zoomIn-scroll-400')).btns.find((b) => b.action === 'zoomOut');
+      await realClick(zoomOutBtn.cx, zoomOutBtn.cy);
+      const afterZoomOut = await browser.eval(`document.querySelector('.wfc-float-bar').innerText`);
+      assert.ok(afterZoomOut.includes('110%'), `Clicking pinned '−' after 400px horizontal scroll must zoom back to 110%, got ${afterZoomOut}`);
+
+      // Collapse inspector, scroll 400px again, assert & click autoConnect + fitView
+      await browser.eval(`window.workflowCanvas.toggleInspector(false)`);
+      const collapsedFloat = await assertFloatBarPinned('inspector-collapsed-scroll-400');
+      const autoBtn = collapsedFloat.btns.find((b) => b.action === 'autoConnect');
+      await realClick(autoBtn.cx, autoBtn.cy);
+      const fitBtn = (await assertFloatBarPinned('before-fitView-scroll-400')).btns.find((b) => b.action === 'fitView');
+      await realClick(fitBtn.cx, fitBtn.cy);
+      const scrollAfterFit = await browser.eval(`document.getElementById('wfcStageWrap')?.scrollLeft ?? -1`);
+      assert.equal(scrollAfterFit, 0, `Clicking pinned '适应' must reset scrollLeft to 0, got ${scrollAfterFit}`);
+
       // Reset Claude avatar in UI via inspector/API & screenshot final state
       await browser.eval(`window.workflowCanvas.resetAvatar('qa-claude')`);
       await waitUntil(() => browser.eval(`document.querySelector('.wfc-member-btn[data-agent-id="qa-claude"] .ai-avatar-wrap')?.dataset.customAvatar === '0'`), 'qa-claude avatar reset to default');
-      await browser.screenshot(path.join(shotsDir, '06-final-1366x768.png'));
+      await browser.screenshot(path.join(shotsDir, '07-final-1366x768.png'));
 
       assert.equal(browser.consoleErrors.length, 0, `Console errors: ${browser.consoleErrors.join('; ')}`);
       assert.equal(browser.pageErrors.length, 0, `Page errors: ${browser.pageErrors.join('; ')}`);

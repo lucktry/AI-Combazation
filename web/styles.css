@@ -2718,11 +2718,20 @@ pre,
 }
 
 .wfc-validation-err {
-  padding: 6px 14px;
-  background: var(--error-soft);
+  position: absolute;
+  top: 14px;
+  left: 50%;
+  transform: translateX(-50%);
+  max-width: calc(100% - 36px);
+  padding: 7px 14px;
+  border-radius: var(--radius-md);
+  background: linear-gradient(var(--error-soft), var(--error-soft)), var(--surface);
   color: var(--text);
   font-size: 12.5px;
-  border-bottom: 1px solid var(--error);
+  line-height: 1.45;
+  border: 1px solid var(--error);
+  box-shadow: var(--shadow-sm);
+  z-index: 22;
 }
 
 .wfc-body {
@@ -2836,13 +2845,54 @@ pre,
   background: var(--surface-2);
 }
 
+.wfc-center-shell {
+  position: relative;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
 .wfc-center {
   position: relative;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
   overflow: auto;
   background-color: var(--bg);
   background-image: radial-gradient(var(--border-strong) 1px, transparent 1px);
   background-size: 20px 20px;
   cursor: grab;
+}
+
+.wfc-empty-hint {
+  position: absolute;
+  top: 16px;
+  left: 50%;
+  transform: translateX(-50%);
+  max-width: calc(100% - 32px);
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 14px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  color: var(--text-muted);
+  font-size: 12.5px;
+  box-shadow: var(--shadow-sm);
+  pointer-events: none;
+  white-space: nowrap;
+  z-index: 20;
+}
+
+.wfc-empty-hint-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--primary);
+  flex-shrink: 0;
 }
 
 .wfc-center.is-panning {
@@ -3199,10 +3249,9 @@ pre,
 }
 
 .wfc-float-bar {
-  position: sticky;
-  bottom: 12px;
-  margin-left: auto;
-  margin-right: 14px;
+  position: absolute;
+  right: 24px;
+  bottom: 24px;
   width: fit-content;
   display: inline-flex;
   align-items: center;
@@ -3212,7 +3261,7 @@ pre,
   border: 1px solid var(--border-strong);
   background: var(--surface);
   box-shadow: 0 6px 20px rgba(0, 0, 0, 0.25);
-  z-index: 20;
+  z-index: 25;
 }
 
 .wfc-chip-row {
