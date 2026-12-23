@@ -4949,7 +4949,7 @@
       }
 
       if (!res.ok) {
-        showToast(data?.error || '原生目录窗口当前不可用，已切换到内置目录浏览', 'warning');
+        showToast(`${data?.error || '原生目录窗口当前不可用，已切换到内置目录浏览'}${data?.code ? `（${data.code}）` : ''}`, 'warning');
         await openFolderPickerModal(purpose, startPath);
         return { status: 'fallback' };
       }
@@ -4964,7 +4964,7 @@
         return { status: 'cancelled' };
       }
 
-      showToast(data?.reason || '本机原生目录窗口暂不可用，已切换到内置目录浏览', 'info');
+      showToast(`${data?.reason || '本机原生目录窗口暂不可用，已切换到内置目录浏览'}${data?.code ? `（${data.code}）` : ''}`, 'info');
       await openFolderPickerModal(purpose, startPath);
       return { status: 'fallback' };
     } catch {
