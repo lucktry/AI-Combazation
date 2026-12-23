@@ -653,7 +653,7 @@ async function main() {
         const text = document.body.innerText;
         return {
           hasDevAudit: text.includes('自动开发') || text.includes('开发'),
-          hasRoundtable: text.includes('圆桌'),
+          hasRoundtable: text.includes('AI 群聊') || text.includes('圆桌'),
           hasReview: text.includes('审查'),
           hasSingle: text.includes('单 AI'),
         };

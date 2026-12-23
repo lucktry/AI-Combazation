@@ -239,6 +239,16 @@
       finalFixByAuditor: readStorage('combazation.finalFixByAuditor', 'true') !== 'false',
       finalFixMaxRounds: Math.min(5, Math.max(1, Number(readStorage('combazation.finalFixMaxRounds', '2')) || 2)),
       finalReviewerId: readStorage('combazation.finalReviewerId', ''),
+      groupChatMemberIds: (() => {
+        try {
+          const parsed = JSON.parse(readStorage('combazation.draft.groupChatMembers', '[]'));
+          return Array.isArray(parsed) ? parsed : [];
+        } catch {
+          return [];
+        }
+      })(),
+      groupChatMembersCustomized: readStorage('combazation.draft.groupChatMembersCustomized', 'false') === 'true',
+      groupChatVibe: readStorage('combazation.draft.groupChatVibe', 'casual') || 'casual',
       roles: (() => {
         try {
           return JSON.parse(readStorage(LS.lastRoles, '{}')) || {};
@@ -1239,11 +1249,19 @@
 
   const PURPOSE_LABELS = {
     code_dev: '代码开发与审计',
-    roundtable: '多 AI 圆桌讨论',
+    roundtable: 'AI 群聊',
     code_review: '严格只读审查',
     single_ai: '单 AI 执行',
     custom: '自定义编排',
   };
+
+  function getEffectiveHomeGroupChatMembers() {
+    const validSet = new Set(state.agents.map((a) => a.id));
+    if (state.draft.groupChatMembersCustomized) {
+      return (state.draft.groupChatMemberIds || []).filter((id) => validSet.has(id));
+    }
+    return state.agents.slice(0, Math.min(4, state.agents.length)).map((a) => a.id);
+  }
 
   function getPipelineCaps(pl) {
     if (pl && pl.capabilities) return pl.capabilities;
@@ -1339,6 +1357,9 @@
     const d = state.draft;
     const isPro = state.uiMode === 'pro';
     const isCustom = d.collabMode === 'custom_workflow';
+    const isGroupChatMode = d.collabMode === 'roundtable';
+    const selectedChatMembers = isGroupChatMode ? getEffectiveHomeGroupChatMembers() : [];
+    const selectedChatMemberSet = new Set(selectedChatMembers);
     const customPipelines = state.pipelines.filter((p) => !p.isBuiltin);
     const selectedCustomPipeline = isCustom
       ? state.pipelines.find((p) => p.id === d.selectedPipelineId) || null
@@ -1356,7 +1377,7 @@
     const modes = [
       { id: 'auto_dev_audit', name: '自动开发与审计', desc: '自动编写代码、执行测试、只读审计并在达到上限时自动接管收尾。' },
       { id: 'code_review', name: '只读代码审查', cls: 'mode-review', desc: '仅检查已有代码并输出分级问题报告，不修改任何项目文件。' },
-      { id: 'roundtable', name: '多 AI 圆桌讨论', desc: '多位成员围绕方案交替讨论、互评并汇总结论。' },
+      { id: 'roundtable', name: 'AI 群聊', desc: '自由添加多位 AI 成员加入群聊，旁观她们聊天或随时插话互动，无轮次限制。' },
       { id: 'single_ai', name: '单 AI 执行', desc: '指定一位成员独立完成当前任务。' },
       { id: 'custom_workflow', name: '自定义工作流', desc: '按你定制的工作流模板、成员分工、节点模型与轮次规则真实执行。' },
     ];
@@ -1431,21 +1452,7 @@
         </div>
       `;
     } else if (d.collabMode === 'roundtable') {
-      roleBarHtml = `
-        <div class="role-assign-bar">
-          <label class="role-assign-item"><span class="muted">主发言：</span>
-            <select class="role-select" onchange="window.appUI.setRole('participant_a', this.value, true)">${renderFollowDefaultOptions('participant_a', d.roles.participant_a || '', { pipelineId: 'two-ai-dialogue', project: matchedProject })}</select>
-          </label>
-          <button type="button" class="btn btn-ghost btn-xs" title="互换主发言与互评" onclick="window.appUI.swapDraftRoles('participant_a', 'participant_b', 'two-ai-dialogue')">⇄</button>
-          <label class="role-assign-item"><span class="muted">互评：</span>
-            <select class="role-select" onchange="window.appUI.setRole('participant_b', this.value, true)">${renderFollowDefaultOptions('participant_b', d.roles.participant_b || '', { pipelineId: 'two-ai-dialogue', project: matchedProject })}</select>
-          </label>
-          <span class="subtle">|</span>
-          <label class="role-assign-item"><span class="muted">统筹汇总：</span>
-            <select class="role-select" onchange="window.appUI.setRole('coordinator', this.value, true)">${renderFollowDefaultOptions('coordinator', d.roles.coordinator || '', { pipelineId: 'two-ai-dialogue', project: matchedProject })}</select>
-          </label>
-        </div>
-      `;
+      roleBarHtml = '';
     } else if (d.collabMode === 'single_ai') {
       roleBarHtml = `
         <div class="role-assign-bar">
@@ -1555,41 +1562,14 @@
             }
           </div>
         `
-        : d.collabMode === 'roundtable'
-          ? `
-            <div class="round-control-chip-wrap" onclick="event.stopPropagation()">
-              <button type="button" class="round-control-chip" onclick="window.appUI.toggleRoundPopover('dev')">
-                <span>讨论 ${safeDevRounds} 轮</span>
-                <span class="subtle">▾</span>
-              </button>
-              ${
-                state.roundPopoverOpen === 'dev'
-                  ? `
-                <div class="round-popover">
-                  <div class="round-stepper-row">
-                    <strong style="font-size:13px;">圆桌讨论轮次（1–10）</strong>
-                    <div class="round-stepper-btns">
-                      <button type="button" class="btn btn-secondary btn-xs" onclick="window.appUI.stepDevRounds(-1)">-</button>
-                      <input type="number" class="input input-sm" style="width:54px;text-align:center;" min="1" max="10" value="${safeDevRounds}" onchange="window.appUI.setDevRounds(this.value, true)" />
-                      <button type="button" class="btn btn-secondary btn-xs" onclick="window.appUI.stepDevRounds(1)">+</button>
-                    </div>
-                  </div>
-                </div>
-              `
-                  : ''
-              }
-            </div>
-          `
-          : '';
+        : '';
 
     const roundSummaryLine =
       d.collabMode === 'auto_dev_audit'
         ? d.finalFixByAuditor
           ? `最多开发 ${safeDevRounds} 轮（首次开发计入总轮次），审计未通过时由审计官额外修复 ${safeFinalRounds} 轮，最多进行 ${safeDevRounds + safeFinalRounds} 轮修改，提前通过则立即结束。`
           : `最多开发 ${safeDevRounds} 轮（首次开发计入总轮次），已关闭自动接管收尾，达上限未通过将转入人工处理。`
-        : d.collabMode === 'roundtable'
-          ? `最多进行 ${safeDevRounds} 轮圆桌互评讨论，达成共识后自动汇总结论。`
-          : '';
+        : '';
 
     const customAuditStep = selectedCustomPipeline?.steps?.find(
       (s) => (s.stepType === 'audit' || s.stepType === 'human_gate') && typeof s.maxRounds === 'number' && s.maxRounds > 0
@@ -1826,7 +1806,7 @@
             id="homePrompt"
             rows="3"
             class="composer-textarea"
-            placeholder="${isReview ? '描述需要重点审查的范围或风险点，例如：检查安全边界、异常处理与并发逻辑。' : '用自然语言描述任务需求，例如：制作一个扫雷网页版，支持三档难度、首击安全与单元测试。'}"
+            placeholder="${isReview ? '描述需要重点审查的范围或风险点，例如：检查安全边界、异常处理与并发逻辑。' : isGroupChatMode ? '输入想让她们聊的话题或开场白（可选，留空也可直接进群让她们自由开聊），例如：如果大家一起去海边度假会带什么？' : '用自然语言描述任务需求，例如：制作一个扫雷网页版，支持三档难度、首击安全与单元测试。'}"
             oninput="window.appUI.setDraft('prompt', this.value)"
           >${escapeHtml(d.prompt)}</textarea>
 
@@ -1866,8 +1846,8 @@
               : ''
           }
 
-          <!-- Workspace Directory Selector (Independent Buttons + Real Project Select + Path Validation) -->
-          <div class="workspace-picker-card">
+          <!-- Workspace Directory Selector (Hidden in AI Group Chat mode) -->
+          ${isGroupChatMode ? '' : `<div class="workspace-picker-card">
             <div class="workspace-picker-row">
               <div style="display:flex;align-items:center;gap:8px;min-width:0;flex:1;flex-wrap:wrap;">
                 <span style="color:var(--primary);display:flex;">${icon('folderOpen', 'svg-icon-sm')}</span>
@@ -1956,10 +1936,10 @@
                   : ''
               }
             </div>
-          </div>
+          </div>`}
 
           ${
-            matchedProject
+            !isGroupChatMode && matchedProject
               ? `
             <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;font-size:12px;margin-top:-4px;">
               <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;" class="muted">
@@ -1992,6 +1972,61 @@
           </div>
 
           ${customPanelHtml}
+
+          ${
+            isGroupChatMode
+              ? `
+            <div class="home-gc-panel" id="homeGroupChatPanel">
+              <div class="home-gc-head">
+                <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                  <strong style="font-size:13.5px;">添加 AI 成员加入群聊</strong>
+                  <span class="badge ${selectedChatMembers.length >= 2 ? 'badge-primary' : 'badge-warning'}" id="homeGroupChatCountBadge">已选 ${selectedChatMembers.length} 位</span>
+                  <span class="subtle" style="font-size:12px;">无轮次限制，进群后可随时插话或暂停</span>
+                </div>
+                <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                  <select id="homeGroupChatVibe" class="select select-sm" style="width:auto;" aria-label="群聊氛围" onchange="window.appUI.setHomeGroupChatVibe(this.value)">
+                    <option value="casual" ${(d.groupChatVibe || 'casual') === 'casual' ? 'selected' : ''}>轻松闲聊</option>
+                    <option value="roleplay" ${d.groupChatVibe === 'roleplay' ? 'selected' : ''}>性格扮演</option>
+                    <option value="debate" ${d.groupChatVibe === 'debate' ? 'selected' : ''}>脑洞辩论</option>
+                    <option value="teahouse" ${d.groupChatVibe === 'teahouse' ? 'selected' : ''}>摸鱼茶话会</option>
+                  </select>
+                  <button type="button" class="btn btn-secondary btn-xs" onclick="window.appUI.selectAllHomeGroupChatMembers()">全选</button>
+                  <button type="button" class="link-btn" style="font-size:12px;" onclick="window.appUI.navigate('chat')">已有群聊</button>
+                </div>
+              </div>
+              ${
+                state.agents.length < 2
+                  ? `<div class="muted" style="font-size:12.5px;">当前可用 AI 成员不足 2 位，请先前往 <button type="button" class="link-btn" onclick="window.appUI.navigate('team')">AI 团队</button> 添加成员。</div>`
+                  : `<div class="home-gc-members-grid">
+                      ${state.agents
+                        .map((ag) => {
+                          const isSel = selectedChatMemberSet.has(ag.id);
+                          const av = window.aiAvatars
+                            ? window.aiAvatars.renderAvatarHtml(ag, { size: 28, interactive: false })
+                            : `<span class="chat-avatar" style="background:${escapeHtml(ag.color || '#3b82f6')};width:28px;height:28px;font-size:11px;">${escapeHtml(agentMonogram(ag))}</span>`;
+                          return `
+                            <button
+                              type="button"
+                              class="home-gc-member-chip ${isSel ? 'selected' : ''}"
+                              data-gc-member-id="${escapeHtml(ag.id)}"
+                              onclick="window.appUI.toggleHomeGroupChatMember(${jsArg(ag.id)})"
+                            >
+                              ${av}
+                              <span class="home-gc-member-meta">
+                                <strong class="truncate">${escapeHtml(ag.name)}</strong>
+                                <span class="subtle truncate">${escapeHtml(ag.role || 'AI 成员')}</span>
+                              </span>
+                              <span class="home-gc-member-flag">${isSel ? '✓ 已加入' : '+ 加入'}</span>
+                            </button>
+                          `;
+                        })
+                        .join('')}
+                    </div>`
+              }
+            </div>
+          `
+              : ''
+          }
 
           <!-- Dynamic Read-Only Code Review Scope & Honest Capability Check -->
           ${
@@ -2045,13 +2080,17 @@
           <!-- Composer Footer (AI Roles + Visual Round Chips + Advanced Settings + Launch CTA) -->
           <div class="composer-footer">
             <div class="composer-controls">
-              <button class="btn btn-secondary btn-sm" onclick="window.appUI.toggleFilesInput()">
-                ${icon('paperclip', 'svg-icon-sm')}<span>添加文件</span>
-              </button>
-              ${isCustom ? '' : roleBarHtml}
-              ${isCustom ? '' : roundChipsHtml}
               ${
-                isCustom
+                isGroupChatMode
+                  ? ''
+                  : `<button class="btn btn-secondary btn-sm" onclick="window.appUI.toggleFilesInput()">
+                      ${icon('paperclip', 'svg-icon-sm')}<span>添加文件</span>
+                    </button>`
+              }
+              ${isCustom || isGroupChatMode ? '' : roleBarHtml}
+              ${isCustom || isGroupChatMode ? '' : roundChipsHtml}
+              ${
+                isCustom || isGroupChatMode
                   ? ''
                   : `<button class="btn btn-secondary btn-sm" onclick="window.appUI.toggleAdvanced()">
                       ${icon('sliders', 'svg-icon-sm')}<span>更多设置</span>
@@ -2062,11 +2101,11 @@
             <button
               id="startTaskBtn"
               class="btn btn-primary"
-              ${reviewBlocked || (isCustom && !selectedCustomPipeline) ? 'disabled title="请先确保所选工作流有效且满足权限要求"' : ''}
+              ${isGroupChatMode ? (selectedChatMembers.length < 2 ? 'disabled title="请至少选择 2 位 AI 成员加入群聊"' : '') : reviewBlocked || (isCustom && !selectedCustomPipeline) ? 'disabled title="请先确保所选工作流有效且满足权限要求"' : ''}
               onclick="window.appUI.launchTask()"
             >
-              ${icon('play', 'svg-icon-sm')}
-              <span>${isReview ? '开始只读审查' : isCustom ? '按工作流开始' : '开始任务'}</span>
+              ${icon(isGroupChatMode ? 'messageCircle' : 'play', 'svg-icon-sm')}
+              <span>${isGroupChatMode ? '开启 AI 群聊' : isReview ? '开始只读审查' : isCustom ? '按工作流开始' : '开始任务'}</span>
             </button>
           </div>
 
@@ -2078,7 +2117,7 @@
 
           <!-- Collapsible Advanced Parameters (Hides Dev Rework Controls on Read-Only / Single-AI!) -->
           ${
-            !isCustom && d.showAdvanced
+            !isCustom && !isGroupChatMode && d.showAdvanced
               ? `
             <div class="advanced-grid">
               <div class="field-group">
@@ -2090,10 +2129,10 @@
                 <input type="number" class="input input-sm" min="1" max="60" value="${d.timeoutMin}" oninput="window.appUI.setDraft('timeoutMin', Number(this.value) || 15)" />
               </div>
               ${
-                d.collabMode === 'auto_dev_audit' || d.collabMode === 'roundtable'
+                d.collabMode === 'auto_dev_audit'
                   ? `
                 <div class="field-group">
-                  <label class="field-label">${d.collabMode === 'roundtable' ? '最大讨论轮次（1–10）' : '最大开发轮次（1–10，含首次）'}</label>
+                  <label class="field-label">最大开发轮次（1–10，含首次）</label>
                   <input type="number" class="input input-sm" min="1" max="10" value="${safeDevRounds}" onchange="window.appUI.setDevRounds(this.value, true)" />
                 </div>
               `
@@ -2156,7 +2195,7 @@
         <div class="quick-prompts">
           <button class="quick-prompt-chip" onclick="window.appUI.fillExample('制作一个扫雷网页版，支持初级/中级/高级难度、首次点击安全、右键插旗和核心逻辑单元测试。', 'auto_dev_audit')">扫雷网页版</button>
           <button class="quick-prompt-chip" onclick="window.appUI.fillExample('对当前项目进行全面只读代码审查，重点排查安全漏洞、边界条件和错误处理缺失。', 'code_review')">项目只读审查</button>
-          <button class="quick-prompt-chip" onclick="window.appUI.fillExample('讨论一个本地多 AI 协作应用如何设计任务锁与工作区隔离机制，权衡复杂度与可靠性。', 'roundtable')">方案圆桌讨论</button>
+          <button class="quick-prompt-chip" onclick="window.appUI.fillExample('大家来聊聊：如果 AI 们一起去海边度假，各自会带什么奇怪的东西？', 'roundtable')">AI 群聊话题</button>
         </div>
       </div>
     `;
@@ -6279,9 +6318,91 @@
       showToast('已从项目列表移除（本地文件未被删除）', 'info');
     },
 
+    toggleHomeGroupChatMember(agentId) {
+      const current = new Set(getEffectiveHomeGroupChatMembers());
+      if (current.has(agentId)) {
+        current.delete(agentId);
+      } else {
+        current.add(agentId);
+      }
+      state.draft.groupChatMemberIds = Array.from(current);
+      state.draft.groupChatMembersCustomized = true;
+      writeStorage('combazation.draft.groupChatMembers', JSON.stringify(state.draft.groupChatMemberIds));
+      writeStorage('combazation.draft.groupChatMembersCustomized', 'true');
+      renderCurrentPage();
+    },
+
+    selectAllHomeGroupChatMembers() {
+      state.draft.groupChatMemberIds = state.agents.map((a) => a.id);
+      state.draft.groupChatMembersCustomized = true;
+      writeStorage('combazation.draft.groupChatMembers', JSON.stringify(state.draft.groupChatMemberIds));
+      writeStorage('combazation.draft.groupChatMembersCustomized', 'true');
+      renderCurrentPage();
+    },
+
+    setHomeGroupChatVibe(vibe) {
+      state.draft.groupChatVibe = vibe || 'casual';
+      writeStorage('combazation.draft.groupChatVibe', state.draft.groupChatVibe);
+      renderCurrentPage();
+    },
+
     async launchTask() {
       const d = state.draft;
       const prompt = (document.getElementById('homePrompt')?.value ?? d.prompt ?? '').trim();
+
+      if (d.collabMode === 'roundtable') {
+        const memberIds = getEffectiveHomeGroupChatMembers();
+        if (memberIds.length < 2) {
+          showToast('请至少选择 2 位 AI 成员加入群聊', 'error');
+          return;
+        }
+        const memberNames = memberIds.map((id) => getAgent(id)?.name || id);
+        const roomName = prompt
+          ? prompt.slice(0, 18) + (prompt.length > 18 ? '…' : '')
+          : `${memberNames.slice(0, 2).join('、')}等 ${memberIds.length} 人群聊`;
+        const btn = document.getElementById('startTaskBtn');
+        if (btn) btn.disabled = true;
+        try {
+          const createRes = await api('/api/chat/rooms', {
+            method: 'POST',
+            body: JSON.stringify({
+              name: roomName,
+              topic: prompt || '自由闲聊',
+              vibe: d.groupChatVibe || 'casual',
+              memberIds,
+              burstLimit: 6,
+            }),
+          });
+          const room = createRes.room;
+          if (!room?.id) throw new Error('创建群聊房间失败');
+          if (prompt) {
+            await api(`/api/chat/rooms/${encodeURIComponent(room.id)}/messages`, {
+              method: 'POST',
+              body: JSON.stringify({
+                content: prompt,
+                autoContinue: true,
+                replyCount: 6,
+              }),
+            });
+          } else {
+            await api(`/api/chat/rooms/${encodeURIComponent(room.id)}/start`, {
+              method: 'POST',
+              body: JSON.stringify({ count: 6 }),
+            });
+          }
+          d.prompt = '';
+          writeStorage('combazation.draft.prompt', '');
+          await refreshStateSilent();
+          showToast(`已创建 AI 群聊「${room.name}」`, 'success');
+          navigate('chat', room.id);
+        } catch (err) {
+          showToast(err.message, 'error');
+        } finally {
+          if (btn) btn.disabled = false;
+        }
+        return;
+      }
+
       if (!prompt) {
         showToast('请先输入你想让 AI 团队完成的任务需求', 'error');
         document.getElementById('homePrompt')?.focus();

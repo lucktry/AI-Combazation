@@ -481,6 +481,37 @@ async function main() {
     const hobbyFile = gemMemReloaded.others.find((o) => o.fileName === 'hobby.txt');
     assert.ok(hobbyFile && hobbyFile.content.includes('星空贴纸'), 'Manually created & edited others/hobby.txt must persist after reload');
 
+    // 6) Workbench Home "AI 群聊" mode replaces old roundtable (member picker, NO round controls, launches live room)
+    await browser.eval(`window.location.hash = '#/'`);
+    await waitUntil(() => browser.eval(`Boolean(document.querySelector('.mode-pills-row'))`), 'Home workbench loaded');
+    const modeTexts = await browser.eval(`Array.from(document.querySelectorAll('.mode-pill-btn')).map(b => b.innerText.trim())`);
+    assert.ok(modeTexts.includes('AI 群聊'), `Expected AI 群聊 pill, got: ${JSON.stringify(modeTexts)}`);
+    assert.ok(!modeTexts.some((t) => t.includes('圆桌')), `Old roundtable pill should be gone: ${JSON.stringify(modeTexts)}`);
+
+    await browser.eval(`Array.from(document.querySelectorAll('.mode-pill-btn')).find(b => b.innerText.includes('AI 群聊')).click()`);
+    await waitUntil(() => browser.eval(`Boolean(document.getElementById('homeGroupChatPanel'))`), 'Home AI Group Chat member picker shown');
+
+    const homeCheck = await browser.eval(`(() => ({
+      memberChips: document.querySelectorAll('.home-gc-member-chip').length,
+      hasRoundChip: Boolean(document.querySelector('.round-control-chip')),
+      hasRoundText: document.getElementById('mainContent')?.innerText?.includes('讨论 ') && document.getElementById('mainContent')?.innerText?.includes('轮'),
+      hasFixedRoleSlots: Boolean(document.getElementById('mainContent')?.innerText?.includes('主发言') || document.getElementById('mainContent')?.innerText?.includes('统筹汇总')),
+      startLabel: document.getElementById('startTaskBtn')?.innerText?.trim() || '',
+    }))()`);
+    assert.ok(homeCheck.memberChips >= 2, `Expected >=2 member chips: ${JSON.stringify(homeCheck)}`);
+    assert.equal(homeCheck.hasRoundChip, false, 'AI 群聊 must NOT show round control chip');
+    assert.equal(homeCheck.hasRoundText, false, 'AI 群聊 must NOT show round counter text');
+    assert.equal(homeCheck.hasFixedRoleSlots, false, 'AI 群聊 must NOT show 主发言/统筹汇总 fixed role slots');
+    assert.ok(homeCheck.startLabel.includes('开启 AI 群聊'), `Unexpected start button: ${homeCheck.startLabel}`);
+
+    await browser.eval(`(() => {
+      const ta = document.getElementById('homePrompt');
+      ta.value = '工作台一键开聊：今晚吃什么？';
+      ta.dispatchEvent(new Event('input', { bubbles: true }));
+      document.getElementById('startTaskBtn').click();
+    })()`);
+    await waitUntil(() => browser.eval(`window.location.hash.startsWith('#/chat/') && Boolean(document.getElementById('gcMessagesList'))`), 'Launched directly into AI Group Chat room');
+
     assert.equal(browser.consoleErrors.length, 0, `Console errors: ${browser.consoleErrors.join('; ')}`);
     assert.equal(browser.pageErrors.length, 0, `Page errors: ${browser.pageErrors.join('; ')}`);
     assert.equal(browser.externalRequests.length, 0, `External requests: ${browser.externalRequests.join('; ')}`);
