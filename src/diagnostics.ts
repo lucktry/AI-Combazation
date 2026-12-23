@@ -29,6 +29,13 @@ export function evaluateAgentReadOnlyCapability(agent: AgentConfig): {
       canEnforceReadOnly: true,
     };
   }
+  if (agent.adapter === 'api' && agent.config.allowWorkspaceWrite === true) {
+    return {
+      capability: 'sandbox',
+      label: 'API 受控只读保护（只读阶段禁用文件写入工具）',
+      canEnforceReadOnly: true,
+    };
+  }
   if (
     agent.adapter === 'api' ||
     agent.adapter === 'web_bridge' ||
@@ -53,6 +60,9 @@ export function evaluateAgentWriteCapability(agent: AgentConfig): {
 } {
   if (agent.adapter === 'cli') {
     return { canWriteWorkspace: true, label: '支持本地工作区读写（CLI）' };
+  }
+  if (agent.adapter === 'api' && agent.config.allowWorkspaceWrite === true) {
+    return { canWriteWorkspace: true, label: '已手动授权本地工作区写入（API 文件工具）' };
   }
   return { canWriteWorkspace: false, label: '无本地工作区直接写入能力' };
 }

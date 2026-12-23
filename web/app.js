@@ -2796,7 +2796,8 @@
                     run.roleAssignments?.auditor ||
                     state.settings?.defaultRoles?.auditor ||
                     '';
-                  const auditorName = (lastAuditAgentId ? getAgent(lastAuditAgentId)?.name : '') || snapAudit?.agentName || '审计官';
+                  const auditorAgentObj = lastAuditAgentId ? getAgent(lastAuditAgentId) : null;
+                  const auditorName = auditorAgentObj?.name || snapAudit?.agentName || '审计官';
                   const remainingRounds = Math.max(0, (run.maxRounds || 1) - (run.round || 1));
                   const atMaxCap = (run.maxRounds || 1) >= 10 && remainingRounds === 0;
                   const continueBtnLabel =
@@ -2807,6 +2808,13 @@
                         : '追加 1 轮并继续';
                   const isBusy = state.takeoverBusyRunId === run.id;
                   const canAutoFinalFix = getRunCapsClient(run).supportsAutoFinalFix;
+                  const needsApiWriteGrant = Boolean(
+                    canAutoFinalFix &&
+                      run.workspaceDir &&
+                      auditorAgentObj &&
+                      auditorAgentObj.adapter === 'api' &&
+                      !auditorAgentObj.config?.allowWorkspaceWrite
+                  );
                   primaryActionHtml = `
                     <div class="recovery-actions" style="align-items:center;">
                       ${
@@ -2831,6 +2839,11 @@
                         </div>
                       </details>
                     </div>
+                    ${
+                      needsApiWriteGrant
+                        ? `<div class="muted" style="font-size:12px;margin-top:6px;">成员「${escapeHtml(auditorName)}」为 API 通道且默认关闭本地写入权限；点击「审计官接管修复」可弹窗手动授权，或前往「AI 团队 → 编辑配置」开启。</div>`
+                        : ''
+                    }
                   `;
                 } else {
                   const topTwo = errInfo.recoveryActions.slice(0, 2);
@@ -5072,6 +5085,50 @@
     return null;
   }
 
+  function resolveRunAuditorAgentClient(run) {
+    if (!run) return null;
+    const snapAudit = (run.pipelineSnapshot?.agentBindings || []).find((b) =>
+      (run.pipelineSnapshot?.steps || []).some((s) => s.id === b.stepId && s.stepType === 'audit')
+    );
+    const lastAuditAgentId =
+      snapAudit?.agentId ||
+      [...(run.messages || [])].reverse().find((m) => m.role === 'audit')?.fromAgentId ||
+      run.roleAssignments?.auditor ||
+      state.settings?.defaultRoles?.auditor ||
+      '';
+    return lastAuditAgentId ? getAgent(lastAuditAgentId) : null;
+  }
+
+  function openGrantApiWorkspaceWriteModal(runId, auditorAgent) {
+    if (!auditorAgent) return;
+    const run = runId ? getRunById(runId) : null;
+    const wsLabel = run?.workspaceDir || '当前任务项目工作目录';
+    openModal(
+      `手动授予「${escapeHtml(auditorAgent.name)}」本地工作区写入权限？`,
+      `
+        <div class="field-group" style="font-size:13px;line-height:1.6;">
+          <p style="margin:0 0 8px;">
+            成员 <strong>${escapeHtml(auditorAgent.name)}</strong> 当前使用 <code>API</code> 通道，默认关闭本地文件写入权限。
+          </p>
+          <p class="muted" style="margin:0 0 8px;">
+            手动开启后，Hub 将在<strong>开发</strong>与<strong>审计官接管修复</strong>阶段为她提供内置安全文件工具（<code>list_files</code> / <code>read_file</code> / <code>patch_file</code> / <code>write_file</code> / <code>delete_file</code>）：
+          </p>
+          <ul class="muted" style="margin:0 0 8px;padding-left:18px;">
+            <li>严格限制在授权工作目录内：<code>${escapeHtml(wsLabel)}</code></li>
+            <li>禁止路径越界（<code>..</code> / 符号链接逃逸）、禁止修改 <code>.git</code>、不执行任意终端命令</li>
+            <li>只读审查（<code>code_review</code>）与独立最终复审阶段仍自动禁止写入</li>
+            <li>可随时在「AI 团队 → 编辑配置」中取消勾选收回权限</li>
+          </ul>
+        </div>
+      `,
+      `
+        <button class="btn btn-ghost btn-sm" onclick="window.appUI.closeModal()">取消</button>
+        <button class="btn btn-secondary btn-sm" onclick="window.appUI.grantApiWorkspaceWrite(${jsArg(auditorAgent.id)}, ${jsArg(runId || '')}, false)">仅授予权限</button>
+        <button class="btn btn-primary btn-sm" onclick="window.appUI.grantApiWorkspaceWrite(${jsArg(auditorAgent.id)}, ${jsArg(runId || '')}, true)">确认授予权限并立即接管修复</button>
+      `
+    );
+  }
+
   function openAgentModal(agentId, seedPreset = null) {
     const existing = agentId ? getAgent(agentId) : null;
     const cfg = existing?.config || {};
@@ -5124,6 +5181,7 @@
       apiKey: '',
       hasSavedApiKey: Boolean(existing && cfg.hasApiKey),
       apiKeyMasked: existing ? cfg.apiKeyMasked || '' : '',
+      allowWorkspaceWrite: Boolean(existing ? cfg.allowWorkspaceWrite : seed.allowWorkspaceWrite),
       model: initialModel,
       modelDisplayName: existing ? cfg.modelDisplayName || '' : seed.modelDisplayName || '',
       modelSource: existing ? cfg.modelSource || '' : '',
@@ -5435,6 +5493,16 @@
         `
             : ''
         }
+
+        <div class="detect-status-bar" style="flex-direction:column;align-items:stretch;gap:6px;margin-top:4px;">
+          <label style="display:flex;align-items:center;gap:8px;cursor:pointer;font-weight:600;font-size:13px;">
+            <input id="agentAllowWorkspaceWrite" type="checkbox" ${f.allowWorkspaceWrite ? 'checked' : ''} onchange="window.appUI.updateAgentForm('allowWorkspaceWrite', this.checked, false)" />
+            <span>允许本地工作区写入权限（手动授权，默认关闭）</span>
+          </label>
+          <div class="muted" style="font-size:12px;line-height:1.5;">
+            开启后，该 API 成员可在开发与审计官接管修复阶段使用 Hub 内置安全文件工具读写项目工作目录（严格限制在工作目录内，禁止路径越界与 <code>.git</code> 修改，不执行任意终端命令）；只读审查与独立最终复审阶段仍自动禁止写入。
+          </div>
+        </div>
       `;
     } else if (f.adapter === 'mcp') {
       const mcpTargetId = (f.id || 'claude-code-local').trim() || 'claude-code-local';
@@ -7018,6 +7086,18 @@
 
     async takeoverAuditorFix(runId) {
       if (state.takeoverBusyRunId === runId) return;
+      const run = getRunById(runId);
+      const auditorAgent = run ? resolveRunAuditorAgentClient(run) : null;
+      if (
+        run &&
+        run.workspaceDir &&
+        auditorAgent &&
+        auditorAgent.adapter === 'api' &&
+        !auditorAgent.config?.allowWorkspaceWrite
+      ) {
+        openGrantApiWorkspaceWriteModal(runId, auditorAgent);
+        return;
+      }
       state.takeoverBusyRunId = runId;
       renderCurrentPage();
       try {
@@ -7039,6 +7119,27 @@
       } finally {
         state.takeoverBusyRunId = null;
         renderCurrentPage();
+      }
+    },
+
+    async grantApiWorkspaceWrite(agentId, runId, andTakeover = false) {
+      try {
+        const res = await api(`/api/agents/${encodeURIComponent(agentId)}`, {
+          method: 'PUT',
+          body: JSON.stringify({ config: { allowWorkspaceWrite: true } }),
+        });
+        closeModal();
+        await refreshStateSilent();
+        const name = res.agent?.name || getAgent(agentId)?.name || agentId;
+        if (andTakeover && runId) {
+          showToast(`已为「${name}」开启本地工作区写入权限，正在启动接管修复…`, 'success');
+          await window.appUI.takeoverAuditorFix(runId);
+        } else {
+          showToast(`已为「${name}」开启本地工作区写入权限`, 'success');
+          renderCurrentPage();
+        }
+      } catch (err) {
+        showToast(err.message, 'error');
       }
     },
 
@@ -8277,6 +8378,7 @@
         config.apiKey = (f.apiKey || '').trim() || undefined;
         config.model = modelVal || undefined;
         config.reasoningEffort = f.reasoningEffort || undefined;
+        config.allowWorkspaceWrite = Boolean(f.allowWorkspaceWrite);
       } else if (f.adapter === 'file_relay') {
         config.model = modelVal || undefined;
         if (f.relayDir?.trim()) config.relayDir = f.relayDir.trim();
@@ -9249,6 +9351,20 @@
     },
 
     async roundControlAction(runId, action, extra = {}) {
+      if (action === 'trigger_auditor_fix') {
+        const run = getRunById(runId);
+        if (run && run.status === 'review_failed' && run.workspaceDir) {
+          const auditorAgent = resolveRunAuditorAgentClient(run);
+          if (
+            auditorAgent &&
+            auditorAgent.adapter === 'api' &&
+            !auditorAgent.config?.allowWorkspaceWrite
+          ) {
+            openGrantApiWorkspaceWriteModal(runId, auditorAgent);
+            return { ok: false, cancelled: true };
+          }
+        }
+      }
       try {
         const res = await api(`/api/runs/${encodeURIComponent(runId)}/round-control`, {
           method: 'POST',

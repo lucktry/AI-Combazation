@@ -445,8 +445,12 @@ export function resolveTakeoverAuditorId(params: {
 export function assertTakeoverWriteCapable(agent: AgentConfig): void {
   const wr = evaluateAgentWriteCapability(agent);
   if (!wr.canWriteWorkspace) {
+    const hint =
+      agent.adapter === 'api'
+        ? '请改选 CLI 成员，或在「AI 团队 → 编辑配置」中手动为其开启「允许本地工作区写入权限」。'
+        : '请改选 CLI 成员。';
     throw new ValidationError(
-      `审计官接管需要本地工作区写入能力，成员「${agent.name}」当前通道（${agent.adapter}）${wr.label}，无法直接修复文件。请改选 CLI 成员。`,
+      `审计官接管需要本地工作区写入能力，成员「${agent.name}」当前通道（${agent.adapter}）${wr.label}，无法直接修复文件。${hint}`,
       400
     );
   }

@@ -547,7 +547,9 @@ export class Hub extends EventEmitter {
           actualModel = agent.config.model || '未指定模型';
           reasoningEffort = agent.config.reasoningEffort || undefined;
           authSummary = agent.config.apiKey?.trim() ? '已配置 API Key（本机配置文件保存，前端脱敏显示；尚未加密）' : '无 API Key（自定义网关 / 本地）';
-          permissionLabel = '远程 API 文本推理';
+          permissionLabel = agent.config.allowWorkspaceWrite
+            ? '远程 API + 本地工作区读写（已手动授权）'
+            : '远程 API 文本推理（未授权本地写入）';
           if (!configured) {
             state = 'not_installed';
             online = false;

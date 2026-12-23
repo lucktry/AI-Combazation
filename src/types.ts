@@ -180,6 +180,7 @@ export interface AgentAdapterConfig {
   modelSource?: string;
   reasoningEffort?: string;
   apiTimeoutSec?: number;
+  allowWorkspaceWrite?: boolean;
 
   // CLI adapter (generic + native dsh/codex)
   cliPreset?: CliPreset;

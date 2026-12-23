@@ -441,6 +441,11 @@ function resolveProtectedAgentConfig(
   };
   delete next.hasApiKey;
   delete next.apiKeyMasked;
+  if (incoming && Object.prototype.hasOwnProperty.call(incoming, 'allowWorkspaceWrite')) {
+    next.allowWorkspaceWrite = Boolean(incoming.allowWorkspaceWrite);
+  } else if (existing?.config?.allowWorkspaceWrite !== undefined) {
+    next.allowWorkspaceWrite = Boolean(existing.config.allowWorkspaceWrite);
+  }
 
   const submittedKey = incoming?.apiKey?.trim() || '';
   if (submittedKey) {
