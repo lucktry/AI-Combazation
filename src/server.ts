@@ -3192,17 +3192,18 @@ export async function startServer(
           return sendJson(res, 200, { memory });
         }
         if (method === 'PUT') {
-          const body = await readJsonBody<{ target?: string; content?: string }>(req);
+          const body = await readJsonBody<{ target?: string; relPath?: string; content?: string }>(req);
           const memory = groupChat.saveAgentMemoryFile(
             agentId,
-            body.target || 'self',
+            body.relPath || body.target || 'general.txt',
             typeof body.content === 'string' ? body.content : ''
           );
           return sendJson(res, 200, { memory });
         }
         if (method === 'DELETE') {
-          const target = reqUrl.searchParams.get('target') || 'self';
-          const memory = groupChat.clearAgentMemoryFile(agentId, target);
+          const target = reqUrl.searchParams.get('relPath') || reqUrl.searchParams.get('target') || 'general.txt';
+          const deleteFile = reqUrl.searchParams.get('delete') === '1';
+          const memory = groupChat.clearAgentMemoryFile(agentId, target, deleteFile);
           return sendJson(res, 200, { memory });
         }
       }

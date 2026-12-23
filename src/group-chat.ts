@@ -23,33 +23,35 @@ export const CHAT_VIBE_PRESETS: ChatVibePreset[] = [
     label: '轻松闲聊',
     desc: '像好朋友在微信群里日常聊天、接梗、吐槽和分享脑洞',
     prompt:
-      '群聊氛围：轻松日常闲聊。像好朋友在聊天群里自然对话一样，用简短口语（通常 1~4 句话），可以接梗、打趣、好奇追问或顺着上一位的话往下聊，不要写长篇报告或条目清单。',
+      '当前场景：轻松日常闲聊群。像好朋友在聊天群里自然对话一样，用简短口语（通常 1~4 句话），可以接梗、打趣、好奇追问或顺着上一位的话往下聊，不要写长篇报告或条目清单。',
   },
   {
     id: 'roleplay',
     label: '性格扮演',
     desc: '放大每位 AI 成员的个性与语气，像动漫/轻小说群聊一样生动',
     prompt:
-      '群聊氛围：性格扮演。充分展现你自己的独特个性、口癖与态度，记住你和群里每位伙伴的关系和之前的互动梗，自然互动、互相调侃或关心，保持简短生动（1~4 句话）。',
+      '当前场景：性格扮演群聊。充分展现你自己的独特个性、口癖、情绪状态与行为准则，记住你和群里每位伙伴的关系和之前的互动梗，自然互动、互相调侃或关心，保持简短生动（1~4 句话）。',
   },
   {
     id: 'debate',
     label: '脑洞辩论',
     desc: '围绕奇思妙想或有趣观点各抒己见、互相接招和反驳',
     prompt:
-      '群聊氛围：脑洞辩论。围绕当前话题亮出鲜明有趣的观点，可以温和反驳或脑洞延伸上一位的说法，节奏明快（2~4 句话），保持好玩和有观点。',
+      '当前场景：脑洞辩论群。围绕当前话题亮出鲜明有趣的观点，可以温和反驳或脑洞延伸上一位的说法，节奏明快（2~4 句话），保持好玩和有观点。',
   },
   {
     id: 'teahouse',
     label: '摸鱼茶话会',
     desc: '开发者与 AI 们的茶水间闲聊，聊灵感、吐槽工具与日常摸鱼',
     prompt:
-      '群聊氛围：摸鱼茶话会。像茶水间休息一样轻松吐槽日常、技术趣事、灵感或咖啡，幽默接地气，简短自然（1~4 句话），不用写代码或严肃文档。',
+      '当前场景：摸鱼茶话会。像茶水间休息一样轻松吐槽日常、技术趣事、灵感或咖啡，幽默接地气，简短自然（1~4 句话），不用写代码或严肃文档。',
   },
 ];
 
 export interface ChatMemoryUpdateNote {
-  target: string; // 'self' | 'user' | peerAgentId
+  op: 'read' | 'write' | 'list';
+  relPath: string; // e.g. 'general.txt', 'characters/user.txt', 'others/dessert.txt'
+  target: string; // relPath (used by UI to jump straight to that file)
   targetName: string;
   summary: string;
 }
@@ -90,30 +92,57 @@ export interface ChatRoomRuntimeStatus {
   updatedAt: string;
 }
 
-export interface AgentRelationMemoryItem {
-  key: string;
-  targetId: string;
-  targetName: string;
-  isUser: boolean;
+export interface AgentMemoryFileItem {
+  relPath: string; // 'general.txt' | 'characters/xxx.txt' | 'others/xxx.txt'
+  category: 'general' | 'characters' | 'others';
+  fileName: string;
+  displayName: string;
+  targetId?: string;
+  isUser?: boolean;
   filePath: string;
   content: string;
+  bytes: number;
   updatedAt: string;
 }
 
 export interface AgentMemoryFolderSnapshot {
   agentId: string;
   agentName: string;
-  folderPath: string;
-  relationsDirPath: string;
+  folderPath: string; // <dataDir>/chat-memories/<agentKey>/memory
+  generalFile: AgentMemoryFileItem;
+  charactersDirPath: string;
+  othersDirPath: string;
+  characters: AgentMemoryFileItem[];
+  others: AgentMemoryFileItem[];
+  // Backward-compatible aliases for smooth UI/API usage
   selfFilePath: string;
   selfMemory: string;
   selfUpdatedAt: string;
-  relations: AgentRelationMemoryItem[];
+  relationsDirPath: string;
+  relations: Array<{
+    key: string;
+    relPath: string;
+    targetId: string;
+    targetName: string;
+    isUser: boolean;
+    filePath: string;
+    content: string;
+    updatedAt: string;
+  }>;
+}
+
+export interface MemoryToolCall {
+  op: 'list' | 'read' | 'write';
+  path?: string;
+  mode?: 'append' | 'replace';
+  content?: string;
 }
 
 const MAX_ROOM_MESSAGES = 400;
 const MAX_MEMORY_FILE_BYTES = 24 * 1024;
-const MAX_MEMORY_PROMPT_CHARS = 1200;
+const MAX_MEMORY_FILES_PER_CATEGORY = 64;
+const MAX_CORE_MEMORY_PROMPT_CHARS = 1500;
+const MAX_TOOL_ROUNDS_PER_TURN = 2;
 
 export function safeMemoryKey(rawId: string): string {
   const clean = String(rawId || 'unknown').trim() || 'unknown';
@@ -124,6 +153,21 @@ export function safeMemoryKey(rawId: string): string {
     .slice(0, 24);
   const hash = crypto.createHash('sha256').update(clean, 'utf8').digest('hex').slice(0, 8);
   return `${slug || 'ai'}_${hash}`;
+}
+
+export function sanitizeMemoryFilename(rawName: string): string {
+  const base = String(rawName || '')
+    .trim()
+    .replace(/\.txt$/i, '')
+    .replace(/\.md$/i, '')
+    .replace(/[\\/:*?"<>|\x00-\x1f]/g, '_')
+    .replace(/\s+/g, '_')
+    .replace(/^\.+|\.+$/g, '')
+    .slice(0, 48);
+  if (!base || base === '.' || base === '..') {
+    throw new ValidationError('无效的记忆文件名', 400, 'invalid_memory_filename');
+  }
+  return `${base}.txt`;
 }
 
 function formatClockStamp(d = new Date()): string {
@@ -138,7 +182,7 @@ function ensureInsideDir(rootDir: string, targetPath: string): string {
   const absRoot = path.resolve(rootDir);
   const absTarget = path.resolve(targetPath);
   if (absTarget !== absRoot && !absTarget.startsWith(absRoot + path.sep)) {
-    throw new ValidationError('非法的记忆文件路径', 400, 'invalid_memory_path');
+    throw new ValidationError('禁止访问记忆文件夹之外的路径', 400, 'invalid_memory_path');
   }
   return absTarget;
 }
@@ -148,7 +192,6 @@ function clampMemoryText(text: string): string {
   if (Buffer.byteLength(normalized, 'utf8') <= MAX_MEMORY_FILE_BYTES) {
     return normalized;
   }
-  // Keep header + tail entries so recent memories stay intact
   const lines = normalized.split('\n');
   const header = lines.slice(0, 3);
   const tail: string[] = [];
@@ -162,55 +205,88 @@ function clampMemoryText(text: string): string {
   return [...header, ...tail].join('\n');
 }
 
-function readTextSafe(filePath: string): { content: string; updatedAt: string } {
+function readTextSafe(filePath: string): { content: string; bytes: number; updatedAt: string } {
   try {
-    if (!fs.existsSync(filePath)) return { content: '', updatedAt: '' };
+    if (!fs.existsSync(filePath)) return { content: '', bytes: 0, updatedAt: '' };
     const st = fs.statSync(filePath);
+    const content = fs.readFileSync(filePath, 'utf8');
     return {
-      content: fs.readFileSync(filePath, 'utf8'),
+      content,
+      bytes: st.size,
       updatedAt: st.mtime.toISOString(),
     };
   } catch {
-    return { content: '', updatedAt: '' };
+    return { content: '', bytes: 0, updatedAt: '' };
   }
 }
 
 export function parseAgentChatOutput(rawOutput: string): {
   skip: boolean;
   visibleText: string;
-  memorySelf?: string;
-  memoryAbout: Record<string, string>;
+  toolCalls: MemoryToolCall[];
+  legacySelf?: string;
+  legacyAbout: Record<string, string>;
 } {
   let text = String(rawOutput ?? '').trim();
-  let memorySelf: string | undefined;
-  const memoryAbout: Record<string, string> = {};
+  const toolCalls: MemoryToolCall[] = [];
+  let legacySelf: string | undefined;
+  const legacyAbout: Record<string, string> = {};
 
-  const memRegex = /<memory>\s*([\s\S]*?)\s*<\/memory>/gi;
-  let match: RegExpExecArray | null;
-  while ((match = memRegex.exec(text)) !== null) {
-    const inner = match[1]?.trim() || '';
+  // 1) Parse structured autonomous memory tool calls: <mem_tool>{...}</mem_tool>
+  const toolRegex = /<mem_tool>\s*([\s\S]*?)\s*<\/mem_tool>/gi;
+  let tm: RegExpExecArray | null;
+  while ((tm = toolRegex.exec(text)) !== null) {
+    const inner = tm[1]?.trim() || '';
     if (!inner) continue;
     try {
-      const parsed = JSON.parse(inner) as {
-        self?: unknown;
-        about?: Record<string, unknown>;
-      };
+      const rawParsed = JSON.parse(inner);
+      const list = Array.isArray(rawParsed) ? rawParsed : [rawParsed];
+      for (const item of list) {
+        if (!item || typeof item !== 'object') continue;
+        const op = String((item as Record<string, unknown>).op || '').trim().toLowerCase();
+        if (op === 'list' || op === 'read' || op === 'write') {
+          toolCalls.push({
+            op,
+            path: typeof (item as Record<string, unknown>).path === 'string'
+              ? String((item as Record<string, unknown>).path).trim()
+              : undefined,
+            mode: (item as Record<string, unknown>).mode === 'replace' ? 'replace' : 'append',
+            content: typeof (item as Record<string, unknown>).content === 'string'
+              ? String((item as Record<string, unknown>).content).trim()
+              : undefined,
+          });
+        }
+      }
+    } catch {
+      // Ignore malformed optional tool JSON without breaking visible chat
+    }
+  }
+  text = text.replace(toolRegex, '').trim();
+
+  // 2) Backward-compatible <memory>{"self": "...", "about": {...}}</memory>
+  const memRegex = /<memory>\s*([\s\S]*?)\s*<\/memory>/gi;
+  let mm: RegExpExecArray | null;
+  while ((mm = memRegex.exec(text)) !== null) {
+    const inner = mm[1]?.trim() || '';
+    if (!inner) continue;
+    try {
+      const parsed = JSON.parse(inner) as { self?: unknown; about?: Record<string, unknown> };
       if (typeof parsed.self === 'string' && parsed.self.trim()) {
-        memorySelf = parsed.self.trim().slice(0, 280);
+        legacySelf = parsed.self.trim().slice(0, 320);
       }
       if (parsed.about && typeof parsed.about === 'object' && !Array.isArray(parsed.about)) {
         for (const [k, v] of Object.entries(parsed.about)) {
           if (typeof v === 'string' && v.trim() && k.trim()) {
-            memoryAbout[k.trim()] = v.trim().slice(0, 280);
+            legacyAbout[k.trim()] = v.trim().slice(0, 320);
           }
         }
       }
     } catch {
-      // Ignore malformed optional memory JSON without breaking visible chat
+      // Ignore
     }
   }
-
   text = text.replace(memRegex, '').trim();
+
   const upper = text.replace(/[`*_~\s]/g, '').toUpperCase();
   const skip =
     !text ||
@@ -222,8 +298,9 @@ export function parseAgentChatOutput(rawOutput: string): {
   return {
     skip,
     visibleText: skip ? '' : text,
-    memorySelf,
-    memoryAbout,
+    toolCalls,
+    legacySelf,
+    legacyAbout,
   };
 }
 
@@ -234,6 +311,13 @@ interface ActiveBurst {
   typingAgentId: string | null;
   typingAgentName: string | null;
   note: string;
+}
+
+interface AgentMemoryMeta {
+  agentId: string;
+  agentName: string;
+  characters: Record<string, { targetId: string; targetName: string }>;
+  updatedAt: string;
 }
 
 export class GroupChatManager {
@@ -292,85 +376,293 @@ export class GroupChatManager {
   }
 
   // -------------------------------------------------------------------------
-  // Real Per-AI Memory Folder Management (<dataDir>/chat-memories/<agentKey>/)
+  // Role-playing Agent Memory File Architecture:
+  //   <dataDir>/chat-memories/<agentKey>/memory/
+  //     ├── general.txt
+  //     ├── characters/
+  //     │     ├── user.txt
+  //     │     └── <peerFile>.txt
+  //     └── others/
+  //           └── <autonomous topic>.txt
   // -------------------------------------------------------------------------
-  private getAgentMemoryDir(agentId: string): string {
+  private getAgentBaseDir(agentId: string): string {
     return ensureInsideDir(this.memoriesRoot, path.join(this.memoriesRoot, safeMemoryKey(agentId)));
   }
 
-  private getRelationFilePath(agentId: string, targetId: string): string {
-    const relDir = ensureInsideDir(this.memoriesRoot, path.join(this.getAgentMemoryDir(agentId), 'relations'));
-    const filename = targetId === 'user' ? 'user.md' : `${safeMemoryKey(targetId)}.md`;
-    return ensureInsideDir(relDir, path.join(relDir, filename));
+  private getAgentMemoryDir(agentId: string): string {
+    return ensureInsideDir(this.memoriesRoot, path.join(this.getAgentBaseDir(agentId), 'memory'));
+  }
+
+  private readMeta(agent: { id: string; name: string }): AgentMemoryMeta {
+    const baseDir = this.getAgentBaseDir(agent.id);
+    const metaPath = path.join(baseDir, 'meta.json');
+    try {
+      if (fs.existsSync(metaPath)) {
+        const raw = JSON.parse(fs.readFileSync(metaPath, 'utf8')) as Partial<AgentMemoryMeta>;
+        return {
+          agentId: agent.id,
+          agentName: agent.name,
+          characters: raw.characters && typeof raw.characters === 'object' ? { ...raw.characters } : {},
+          updatedAt: raw.updatedAt || new Date().toISOString(),
+        };
+      }
+    } catch {
+      // Ignore corrupt meta
+    }
+    return {
+      agentId: agent.id,
+      agentName: agent.name,
+      characters: {},
+      updatedAt: new Date().toISOString(),
+    };
+  }
+
+  private writeMeta(agentId: string, meta: AgentMemoryMeta): void {
+    const baseDir = this.getAgentBaseDir(agentId);
+    fs.mkdirSync(baseDir, { recursive: true });
+    meta.updatedAt = new Date().toISOString();
+    writeFileAtomicFsync(path.join(baseDir, 'meta.json'), JSON.stringify(meta, null, 2));
+  }
+
+  private getCharacterFileName(
+    meta: AgentMemoryMeta,
+    targetId: string,
+    targetName?: string
+  ): string {
+    if (targetId === 'user') return 'user.txt';
+    // Reuse existing mapped filename if already assigned
+    for (const [fname, info] of Object.entries(meta.characters)) {
+      if (info.targetId === targetId) return fname;
+    }
+    // Prefer readable filename based on targetName/id; disambiguate if collision
+    const baseSafe = sanitizeMemoryFilename(targetName || targetId);
+    const existing = meta.characters[baseSafe];
+    if (!existing || existing.targetId === targetId) {
+      return baseSafe;
+    }
+    return `${safeMemoryKey(targetId)}.txt`;
   }
 
   ensureAgentMemoryFolder(
     agent: { id: string; name: string },
     peers: Array<{ id: string; name: string }> = []
   ): string {
-    const dir = this.getAgentMemoryDir(agent.id);
-    const relDir = path.join(dir, 'relations');
-    fs.mkdirSync(relDir, { recursive: true });
+    const baseDir = this.getAgentBaseDir(agent.id);
+    const memDir = this.getAgentMemoryDir(agent.id);
+    const charsDir = path.join(memDir, 'characters');
+    const othersDir = path.join(memDir, 'others');
+    fs.mkdirSync(charsDir, { recursive: true });
+    fs.mkdirSync(othersDir, { recursive: true });
 
-    const metaPath = path.join(dir, 'meta.json');
-    let meta: { agentId: string; agentName: string; relations?: Record<string, string>; updatedAt: string } = {
-      agentId: agent.id,
-      agentName: agent.name,
-      relations: {},
-      updatedAt: new Date().toISOString(),
-    };
-    try {
-      if (fs.existsSync(metaPath)) {
-        const prev = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
-        if (prev && typeof prev === 'object') {
-          meta = {
-            agentId: agent.id,
-            agentName: agent.name,
-            relations: prev.relations && typeof prev.relations === 'object' ? { ...prev.relations } : {},
-            updatedAt: new Date().toISOString(),
-          };
-        }
-      }
-    } catch {
-      // Rewrite clean meta
-    }
+    const meta = this.readMeta(agent);
+    meta.characters.user = { targetId: 'user', targetName: '用户' };
 
-    const selfPath = path.join(dir, 'self.md');
-    if (!fs.existsSync(selfPath)) {
-      fs.writeFileSync(
-        selfPath,
-        `# ${agent.name} 的个人记忆\n\n> 记录自己在群聊中的想法、偏好、心情与记住的小事。\n\n`,
-        'utf8'
-      );
-    }
-
-    const userRelPath = path.join(relDir, 'user.md');
-    if (!fs.existsSync(userRelPath)) {
-      fs.writeFileSync(
-        userRelPath,
-        `# 对「用户」的记忆\n\n> 记录与用户聊天时记住的称呼、喜好、互动印象与共同回忆。\n\n`,
-        'utf8'
-      );
-    }
-    meta.relations = meta.relations || {};
-    meta.relations.user = '用户';
-
-    for (const peer of peers) {
-      if (!peer || peer.id === agent.id) continue;
-      const peerKey = safeMemoryKey(peer.id);
-      const peerPath = path.join(relDir, `${peerKey}.md`);
-      if (!fs.existsSync(peerPath)) {
+    const generalPath = path.join(memDir, 'general.txt');
+    // One-time seamless migration if older self.md / relations/*.md existed
+    const legacySelfPath = path.join(baseDir, 'self.md');
+    if (!fs.existsSync(generalPath)) {
+      if (fs.existsSync(legacySelfPath)) {
+        fs.copyFileSync(legacySelfPath, generalPath);
+      } else {
         fs.writeFileSync(
-          peerPath,
-          `# 对「${peer.name}」的记忆\n\n> 记录对 ${peer.name}（${peer.id}）的印象、默契、吐槽与共同回忆。\n\n`,
+          generalPath,
+          [
+            `# ${agent.name} · Core & General Memory (general.txt)`,
+            `# 角色近况、核心自我记忆、心情状态与常用原则`,
+            '',
+          ].join('\n'),
           'utf8'
         );
       }
-      meta.relations[peerKey] = JSON.stringify({ targetId: peer.id, targetName: peer.name });
     }
 
-    writeFileAtomicFsync(metaPath, JSON.stringify(meta, null, 2));
-    return dir;
+    const userCharPath = path.join(charsDir, 'user.txt');
+    const legacyUserRelPath = path.join(baseDir, 'relations', 'user.md');
+    if (!fs.existsSync(userCharPath)) {
+      if (fs.existsSync(legacyUserRelPath)) {
+        fs.copyFileSync(legacyUserRelPath, userCharPath);
+      } else {
+        fs.writeFileSync(
+          userCharPath,
+          [
+            `# 对「用户」的角色记忆 (characters/user.txt)`,
+            `# 记录对用户的称呼、喜好、相处印象与共同回忆`,
+            '',
+          ].join('\n'),
+          'utf8'
+        );
+      }
+    }
+
+    for (const peer of peers) {
+      if (!peer || peer.id === agent.id) continue;
+      const fname = this.getCharacterFileName(meta, peer.id, peer.name);
+      const peerPath = ensureInsideDir(charsDir, path.join(charsDir, fname));
+      const legacyPeerRel = path.join(baseDir, 'relations', `${safeMemoryKey(peer.id)}.md`);
+      if (!fs.existsSync(peerPath)) {
+        if (fs.existsSync(legacyPeerRel)) {
+          fs.copyFileSync(legacyPeerRel, peerPath);
+        } else {
+          fs.writeFileSync(
+            peerPath,
+            [
+              `# 对「${peer.name}」的角色记忆 (characters/${fname})`,
+              `# 记录对 ${peer.name}（${peer.id}）的性格印象、默契、吐槽与共同回忆`,
+              '',
+            ].join('\n'),
+            'utf8'
+          );
+        }
+      }
+      meta.characters[fname] = { targetId: peer.id, targetName: peer.name };
+    }
+
+    // Seed a starter others/roleplay.txt only when others/ is completely empty
+    const existingOthers = fs.readdirSync(othersDir).filter((f) => f.endsWith('.txt'));
+    if (existingOthers.length === 0) {
+      const rpFile = path.join(othersDir, 'roleplay.txt');
+      fs.writeFileSync(
+        rpFile,
+        [
+          `# 群聊约定与角色扮演备忘 (others/roleplay.txt)`,
+          `# 可在这里沉淀群里的共同梗、小设定，或在 others/ 下自主新建任意主题文件（如 dessert.txt）`,
+          '',
+        ].join('\n'),
+        'utf8'
+      );
+    }
+
+    this.writeMeta(agent.id, meta);
+    return memDir;
+  }
+
+  /**
+   * Resolve a relative memory path strictly inside <agent>/memory/:
+   *  - 'general.txt' (or legacy alias 'self')
+   *  - 'characters/<name>.txt' (or legacy alias 'user' / peerAgentId)
+   *  - 'others/<topic>.txt'
+   */
+  private resolveSafeMemoryTarget(
+    agent: AgentConfig,
+    rawTarget: string,
+    roomMembers: AgentConfig[] = []
+  ): {
+    relPath: string;
+    category: 'general' | 'characters' | 'others';
+    fileName: string;
+    displayName: string;
+    absPath: string;
+    targetId?: string;
+  } {
+    const memDir = this.getAgentMemoryDir(agent.id);
+    const meta = this.readMeta(agent);
+    const cleaned = String(rawTarget || 'general.txt').trim().replace(/\\/g, '/').replace(/^\/+/, '');
+
+    if (!cleaned || cleaned.includes('..') || cleaned.includes('\0')) {
+      throw new ValidationError('禁止访问记忆文件夹之外的路径', 400, 'invalid_memory_path');
+    }
+
+    // Legacy & shorthand aliases
+    if (cleaned === 'self' || cleaned === 'self.md' || cleaned === 'general' || cleaned === 'general.txt') {
+      return {
+        relPath: 'general.txt',
+        category: 'general',
+        fileName: 'general.txt',
+        displayName: 'general.txt（个人核心记忆）',
+        absPath: ensureInsideDir(memDir, path.join(memDir, 'general.txt')),
+      };
+    }
+
+    if (cleaned === 'user' || cleaned === 'user.md' || cleaned === 'user.txt' || cleaned === 'characters/user.txt' || cleaned === 'characters/user') {
+      return {
+        relPath: 'characters/user.txt',
+        category: 'characters',
+        fileName: 'user.txt',
+        displayName: 'characters/user.txt（对用户）',
+        absPath: ensureInsideDir(path.join(memDir, 'characters'), path.join(memDir, 'characters', 'user.txt')),
+        targetId: 'user',
+      };
+    }
+
+    const parts = cleaned.split('/').filter(Boolean);
+    if (parts.length === 2 && (parts[0] === 'characters' || parts[0] === 'others')) {
+      const cat = parts[0] as 'characters' | 'others';
+      let fname = sanitizeMemoryFilename(parts[1]);
+
+      if (cat === 'characters') {
+        // Match by agentId or agentName if model wrote characters/<agentId>.txt or characters/<agentName>.txt
+        const stem = parts[1].replace(/\.(txt|md)$/i, '').toLowerCase();
+        if (stem === 'user' || stem === '用户') {
+          fname = 'user.txt';
+          return {
+            relPath: 'characters/user.txt',
+            category: 'characters',
+            fileName: 'user.txt',
+            displayName: 'characters/user.txt（对用户）',
+            absPath: ensureInsideDir(path.join(memDir, 'characters'), path.join(memDir, 'characters', 'user.txt')),
+            targetId: 'user',
+          };
+        }
+        const matchedMember = roomMembers.find(
+          (m) => m.id !== agent.id && (m.id.toLowerCase() === stem || m.name.toLowerCase() === stem)
+        );
+        if (matchedMember) {
+          fname = this.getCharacterFileName(meta, matchedMember.id, matchedMember.name);
+          meta.characters[fname] = { targetId: matchedMember.id, targetName: matchedMember.name };
+          this.writeMeta(agent.id, meta);
+          return {
+            relPath: `characters/${fname}`,
+            category: 'characters',
+            fileName: fname,
+            displayName: `characters/${fname}（对 ${matchedMember.name}）`,
+            absPath: ensureInsideDir(path.join(memDir, 'characters'), path.join(memDir, 'characters', fname)),
+            targetId: matchedMember.id,
+          };
+        }
+        const mapped = meta.characters[fname];
+        return {
+          relPath: `characters/${fname}`,
+          category: 'characters',
+          fileName: fname,
+          displayName: mapped ? `characters/${fname}（对 ${mapped.targetName}）` : `characters/${fname}`,
+          absPath: ensureInsideDir(path.join(memDir, 'characters'), path.join(memDir, 'characters', fname)),
+          targetId: mapped?.targetId,
+        };
+      }
+
+      // cat === 'others'
+      return {
+        relPath: `others/${fname}`,
+        category: 'others',
+        fileName: fname,
+        displayName: `others/${fname}`,
+        absPath: ensureInsideDir(path.join(memDir, 'others'), path.join(memDir, 'others', fname)),
+      };
+    }
+
+    // Check if rawTarget is a peer agentId (legacy compatibility)
+    const matchedPeer =
+      roomMembers.find((m) => m.id === cleaned || m.name === cleaned) ||
+      this.hub.store.listAgents().find((m) => m.id === cleaned || m.name === cleaned);
+    if (matchedPeer && matchedPeer.id !== agent.id) {
+      const fname = this.getCharacterFileName(meta, matchedPeer.id, matchedPeer.name);
+      meta.characters[fname] = { targetId: matchedPeer.id, targetName: matchedPeer.name };
+      this.writeMeta(agent.id, meta);
+      return {
+        relPath: `characters/${fname}`,
+        category: 'characters',
+        fileName: fname,
+        displayName: `characters/${fname}（对 ${matchedPeer.name}）`,
+        absPath: ensureInsideDir(path.join(memDir, 'characters'), path.join(memDir, 'characters', fname)),
+        targetId: matchedPeer.id,
+      };
+    }
+
+    throw new ValidationError(
+      `记忆路径必须在 general.txt、characters/*.txt 或 others/*.txt 内（收到：${cleaned}）`,
+      400,
+      'invalid_memory_path'
+    );
   }
 
   getAgentMemorySnapshot(agentId: string): AgentMemoryFolderSnapshot {
@@ -389,85 +681,103 @@ export class GroupChatManager {
         }
       }
     }
-    const folderPath = this.ensureAgentMemoryFolder(agent, Array.from(roomPeers.values()));
-    const relationsDirPath = path.join(folderPath, 'relations');
-    const selfFilePath = path.join(folderPath, 'self.md');
-    const selfRead = readTextSafe(selfFilePath);
+    const memDir = this.ensureAgentMemoryFolder(agent, Array.from(roomPeers.values()));
+    const charsDir = path.join(memDir, 'characters');
+    const othersDir = path.join(memDir, 'others');
+    const generalPath = path.join(memDir, 'general.txt');
+    const generalRead = readTextSafe(generalPath);
+    const meta = this.readMeta(agent);
 
-    let metaRelations: Record<string, string> = {};
-    try {
-      const rawMeta = JSON.parse(fs.readFileSync(path.join(folderPath, 'meta.json'), 'utf8'));
-      if (rawMeta?.relations && typeof rawMeta.relations === 'object') {
-        metaRelations = rawMeta.relations;
-      }
-    } catch {
-      // Ignore
+    const generalFile: AgentMemoryFileItem = {
+      relPath: 'general.txt',
+      category: 'general',
+      fileName: 'general.txt',
+      displayName: 'general.txt',
+      filePath: generalPath,
+      content: generalRead.content,
+      bytes: generalRead.bytes,
+      updatedAt: generalRead.updatedAt,
+    };
+
+    const characters: AgentMemoryFileItem[] = [];
+    const charEntries = fs.existsSync(charsDir) ? fs.readdirSync(charsDir, { withFileTypes: true }) : [];
+    for (const entry of charEntries) {
+      if (!entry.isFile() || !entry.name.endsWith('.txt')) continue;
+      const absPath = path.join(charsDir, entry.name);
+      const rd = readTextSafe(absPath);
+      const isUser = entry.name === 'user.txt';
+      const mapped = meta.characters[entry.name];
+      const liveAgent = !isUser
+        ? allAgents.find(
+            (a) =>
+              (mapped?.targetId && a.id === mapped.targetId) ||
+              safeMemoryKey(a.id) === entry.name.slice(0, -4)
+          )
+        : undefined;
+      const targetId = isUser ? 'user' : liveAgent?.id || mapped?.targetId || entry.name.slice(0, -4);
+      const displayName = isUser
+        ? '用户 (user.txt)'
+        : liveAgent?.name || mapped?.targetName || entry.name.slice(0, -4);
+      characters.push({
+        relPath: `characters/${entry.name}`,
+        category: 'characters',
+        fileName: entry.name,
+        displayName,
+        targetId,
+        isUser,
+        filePath: absPath,
+        content: rd.content,
+        bytes: rd.bytes,
+        updatedAt: rd.updatedAt,
+      });
     }
-
-    const relations: AgentRelationMemoryItem[] = [];
-    const entries = fs.existsSync(relationsDirPath)
-      ? fs.readdirSync(relationsDirPath, { withFileTypes: true })
-      : [];
-
-    for (const entry of entries) {
-      if (!entry.isFile() || !entry.name.endsWith('.md')) continue;
-      const key = entry.name.slice(0, -3);
-      const filePath = path.join(relationsDirPath, entry.name);
-      const read = readTextSafe(filePath);
-      if (key === 'user') {
-        relations.push({
-          key: 'user',
-          targetId: 'user',
-          targetName: '用户',
-          isUser: true,
-          filePath,
-          content: read.content,
-          updatedAt: read.updatedAt,
-        });
-      } else {
-        let targetId = key;
-        let targetName = key;
-        const metaVal = metaRelations[key];
-        if (metaVal) {
-          try {
-            const parsed = JSON.parse(metaVal) as { targetId?: string; targetName?: string };
-            if (parsed.targetId) targetId = parsed.targetId;
-            if (parsed.targetName) targetName = parsed.targetName;
-          } catch {
-            targetName = metaVal;
-          }
-        }
-        const liveAgent = allAgents.find((a) => a.id === targetId || safeMemoryKey(a.id) === key);
-        if (liveAgent) {
-          targetId = liveAgent.id;
-          targetName = liveAgent.name;
-        }
-        relations.push({
-          key,
-          targetId,
-          targetName,
-          isUser: false,
-          filePath,
-          content: read.content,
-          updatedAt: read.updatedAt,
-        });
-      }
-    }
-
-    relations.sort((a, b) => {
-      if (a.isUser !== b.isUser) return a.isUser ? -1 : 1;
-      return a.targetName.localeCompare(b.targetName, 'zh-CN');
+    characters.sort((a, b) => {
+      if (Boolean(a.isUser) !== Boolean(b.isUser)) return a.isUser ? -1 : 1;
+      return a.displayName.localeCompare(b.displayName, 'zh-CN');
     });
+
+    const others: AgentMemoryFileItem[] = [];
+    const otherEntries = fs.existsSync(othersDir) ? fs.readdirSync(othersDir, { withFileTypes: true }) : [];
+    for (const entry of otherEntries) {
+      if (!entry.isFile() || !entry.name.endsWith('.txt')) continue;
+      const absPath = path.join(othersDir, entry.name);
+      const rd = readTextSafe(absPath);
+      others.push({
+        relPath: `others/${entry.name}`,
+        category: 'others',
+        fileName: entry.name,
+        displayName: entry.name,
+        filePath: absPath,
+        content: rd.content,
+        bytes: rd.bytes,
+        updatedAt: rd.updatedAt,
+      });
+    }
+    others.sort((a, b) => a.fileName.localeCompare(b.fileName, 'zh-CN'));
 
     return {
       agentId: agent.id,
       agentName: agent.name,
-      folderPath,
-      relationsDirPath,
-      selfFilePath,
-      selfMemory: selfRead.content,
-      selfUpdatedAt: selfRead.updatedAt,
-      relations,
+      folderPath: memDir,
+      generalFile,
+      charactersDirPath: charsDir,
+      othersDirPath: othersDir,
+      characters,
+      others,
+      selfFilePath: generalPath,
+      selfMemory: generalRead.content,
+      selfUpdatedAt: generalRead.updatedAt,
+      relationsDirPath: charsDir,
+      relations: characters.map((c) => ({
+        key: c.fileName.replace(/\.txt$/i, ''),
+        relPath: c.relPath,
+        targetId: c.targetId || c.fileName,
+        targetName: c.isUser ? '用户' : c.displayName,
+        isUser: Boolean(c.isUser),
+        filePath: c.filePath,
+        content: c.content,
+        updatedAt: c.updatedAt,
+      })),
     };
   }
 
@@ -476,69 +786,160 @@ export class GroupChatManager {
     if (!agent) {
       throw new ValidationError(`AI 成员「${agentId}」不存在`, 404, 'agent_not_found');
     }
-    const cleanTarget = String(target || 'self').trim() || 'self';
-    const peers = cleanTarget !== 'self' && cleanTarget !== 'user'
-      ? (() => {
-          const p = this.getAgent(cleanTarget);
-          return p ? [{ id: p.id, name: p.name }] : [];
-        })()
-      : [];
-    const folderPath = this.ensureAgentMemoryFolder(agent, peers);
+    this.ensureAgentMemoryFolder(agent, []);
+    const resolved = this.resolveSafeMemoryTarget(agent, target, this.hub.store.listAgents());
+    if (resolved.category === 'others' && !fs.existsSync(resolved.absPath)) {
+      const existingCount = fs.readdirSync(path.dirname(resolved.absPath)).filter((f) => f.endsWith('.txt')).length;
+      if (existingCount >= MAX_MEMORY_FILES_PER_CATEGORY) {
+        throw new ValidationError(`others/ 目录下最多保存 ${MAX_MEMORY_FILES_PER_CATEGORY} 个主题记忆文件`, 400);
+      }
+    }
     const safeText = clampMemoryText(this.redact(content));
-    const targetPath =
-      cleanTarget === 'self'
-        ? path.join(folderPath, 'self.md')
-        : this.getRelationFilePath(agent.id, cleanTarget);
-    writeFileAtomicFsync(targetPath, safeText);
+    fs.mkdirSync(path.dirname(resolved.absPath), { recursive: true });
+    writeFileAtomicFsync(resolved.absPath, safeText);
     const snap = this.getAgentMemorySnapshot(agent.id);
-    this.emitEvent('chat:memory_updated', { agentId: agent.id, target: cleanTarget });
+    this.emitEvent('chat:memory_updated', { agentId: agent.id, target: resolved.relPath });
     return snap;
   }
 
-  clearAgentMemoryFile(agentId: string, target: string): AgentMemoryFolderSnapshot {
+  clearAgentMemoryFile(agentId: string, target: string, deleteIfOther = false): AgentMemoryFolderSnapshot {
     const agent = this.getAgent(agentId);
     if (!agent) {
       throw new ValidationError(`AI 成员「${agentId}」不存在`, 404, 'agent_not_found');
     }
-    const cleanTarget = String(target || 'self').trim() || 'self';
-    let defaultContent = '';
-    if (cleanTarget === 'self') {
-      defaultContent = `# ${agent.name} 的个人记忆\n\n> 记录自己在群聊中的想法、偏好、心情与记住的小事。\n\n`;
-    } else if (cleanTarget === 'user') {
-      defaultContent = `# 对「用户」的记忆\n\n> 记录与用户聊天时记住的称呼、喜好、互动印象与共同回忆。\n\n`;
-    } else {
-      const peer = this.getAgent(cleanTarget);
-      const label = peer?.name || cleanTarget;
-      defaultContent = `# 对「${label}」的记忆\n\n> 记录对 ${label} 的印象、默契、吐槽与共同回忆。\n\n`;
+    this.ensureAgentMemoryFolder(agent, []);
+    const resolved = this.resolveSafeMemoryTarget(agent, target, this.hub.store.listAgents());
+
+    if (deleteIfOther && resolved.category === 'others' && fs.existsSync(resolved.absPath)) {
+      fs.unlinkSync(resolved.absPath);
+      const snap = this.getAgentMemorySnapshot(agent.id);
+      this.emitEvent('chat:memory_updated', { agentId: agent.id, target: resolved.relPath });
+      return snap;
     }
-    return this.saveAgentMemoryFile(agent.id, cleanTarget, defaultContent);
+
+    let defaultContent = '';
+    if (resolved.category === 'general') {
+      defaultContent = `# ${agent.name} · Core & General Memory (general.txt)\n# 角色近况、核心自我记忆、心情状态与常用原则\n\n`;
+    } else if (resolved.relPath === 'characters/user.txt') {
+      defaultContent = `# 对「用户」的角色记忆 (characters/user.txt)\n# 记录对用户的称呼、喜好、相处印象与共同回忆\n\n`;
+    } else if (resolved.category === 'characters') {
+      defaultContent = `# 对「${resolved.displayName}」的角色记忆\n# 记录性格印象、默契、吐槽与共同回忆\n\n`;
+    } else {
+      defaultContent = `# 主题记忆 (${resolved.relPath})\n\n`;
+    }
+    return this.saveAgentMemoryFile(agent.id, resolved.relPath, defaultContent);
   }
 
-  private appendMemoryNote(
+  private formatMemoryList(snap: AgentMemoryFolderSnapshot): string {
+    const lines = [
+      `/memory/`,
+      `  general.txt (${snap.generalFile.bytes}B)`,
+      `  characters/`,
+      ...snap.characters.map((c) => `    ${c.fileName} — ${c.displayName} (${c.bytes}B)`),
+      `  others/`,
+      ...snap.others.map((o) => `    ${o.fileName} (${o.bytes}B)`),
+    ];
+    return lines.join('\n');
+  }
+
+  private executeMemoryToolCall(
     agent: AgentConfig,
-    targetId: string,
-    targetName: string,
-    noteText: string
-  ): ChatMemoryUpdateNote | null {
-    const cleanNote = this.redact(noteText).replace(/\s+/g, ' ').trim().slice(0, 260);
-    if (!cleanNote) return null;
-    const peers = targetId !== 'self' && targetId !== 'user' ? [{ id: targetId, name: targetName }] : [];
-    const folderPath = this.ensureAgentMemoryFolder(agent, peers);
-    const filePath =
-      targetId === 'self'
-        ? path.join(folderPath, 'self.md')
-        : this.getRelationFilePath(agent.id, targetId);
-    const existing = readTextSafe(filePath).content;
-    const line = `- [${formatClockStamp()}] ${cleanNote}\n`;
-    const next = clampMemoryText(
-      existing ? (existing.endsWith('\n') ? existing + line : `${existing}\n${line}`) : line
-    );
-    writeFileAtomicFsync(filePath, next);
-    return {
-      target: targetId,
-      targetName: targetId === 'self' ? '个人记忆' : targetName,
-      summary: cleanNote,
-    };
+    roomMembers: AgentConfig[],
+    call: MemoryToolCall
+  ): { resultText: string; note: ChatMemoryUpdateNote | null } {
+    const snap = this.getAgentMemorySnapshot(agent.id);
+
+    if (call.op === 'list') {
+      return {
+        resultText: `[list /memory/]\n${this.formatMemoryList(snap)}`,
+        note: {
+          op: 'list',
+          relPath: 'general.txt',
+          target: 'general.txt',
+          targetName: '浏览记忆目录',
+          summary: `查看了 /memory/ 文件树`,
+        },
+      };
+    }
+
+    if (call.op === 'read') {
+      try {
+        const resolved = this.resolveSafeMemoryTarget(agent, call.path || '', roomMembers);
+        if (!fs.existsSync(resolved.absPath)) {
+          return {
+            resultText: `[read ${resolved.relPath}] 文件尚不存在（你可以用 write 创建）`,
+            note: null,
+          };
+        }
+        const rd = readTextSafe(resolved.absPath);
+        const body = rd.content.slice(-2400) || '（空文件）';
+        return {
+          resultText: `[read ${resolved.relPath}]\n${body}`,
+          note: {
+            op: 'read',
+            relPath: resolved.relPath,
+            target: resolved.relPath,
+            targetName: resolved.relPath,
+            summary: `读取了 ${resolved.relPath}`,
+          },
+        };
+      } catch (err) {
+        return {
+          resultText: `[read error] ${err instanceof Error ? err.message : String(err)}`,
+          note: null,
+        };
+      }
+    }
+
+    if (call.op === 'write') {
+      const content = this.redact(String(call.content || '').trim());
+      if (!content) {
+        return { resultText: '[write ignored] 空内容未写入', note: null };
+      }
+      try {
+        const resolved = this.resolveSafeMemoryTarget(agent, call.path || '', roomMembers);
+        const isNewFile = !fs.existsSync(resolved.absPath);
+        if (resolved.category === 'others' && isNewFile) {
+          const count = fs.readdirSync(path.dirname(resolved.absPath)).filter((f) => f.endsWith('.txt')).length;
+          if (count >= MAX_MEMORY_FILES_PER_CATEGORY) {
+            return {
+              resultText: `[write error] others/ 文件数已达上限 (${MAX_MEMORY_FILES_PER_CATEGORY})`,
+              note: null,
+            };
+          }
+        }
+        fs.mkdirSync(path.dirname(resolved.absPath), { recursive: true });
+        if (call.mode === 'replace') {
+          writeFileAtomicFsync(resolved.absPath, clampMemoryText(content));
+        } else {
+          const prev = readTextSafe(resolved.absPath).content;
+          const header = !prev && resolved.category === 'others' ? `# 主题记忆 (${resolved.relPath})\n\n` : prev;
+          const line = `- [${formatClockStamp()}] ${content.replace(/\s+/g, ' ').slice(0, 320)}\n`;
+          const next = clampMemoryText(
+            header ? (header.endsWith('\n') ? header + line : `${header}\n${line}`) : line
+          );
+          writeFileAtomicFsync(resolved.absPath, next);
+        }
+        const summary = content.replace(/\s+/g, ' ').slice(0, 120);
+        return {
+          resultText: `[write ok] 已${call.mode === 'replace' ? '更新' : isNewFile ? '新建并写入' : '追加写入'} ${resolved.relPath}`,
+          note: {
+            op: 'write',
+            relPath: resolved.relPath,
+            target: resolved.relPath,
+            targetName: resolved.relPath,
+            summary: `${isNewFile ? '新建 ' : ''}${summary}`,
+          },
+        };
+      } catch (err) {
+        return {
+          resultText: `[write error] ${err instanceof Error ? err.message : String(err)}`,
+          note: null,
+        };
+      }
+    }
+
+    return { resultText: '[tool error] 未知操作', note: null };
   }
 
   // -------------------------------------------------------------------------
@@ -654,7 +1055,6 @@ export class GroupChatManager {
     this.rooms.unshift(room);
     this.saveRooms();
 
-    // Initialize real memory folders for every member and their peer relations!
     const peerObjs = memberIds
       .map((id) => this.getAgent(id))
       .filter((a): a is AgentConfig => Boolean(a))
@@ -898,7 +1298,6 @@ export class GroupChatManager {
     const candidates = members.filter((m) => !recentSkips.has(m.id));
     if (candidates.length === 0) return null;
 
-    // Avoid repeating the immediate previous AI speaker when other willing members exist
     const nonRepeat =
       candidates.length > 1 && lastSpeakerId
         ? candidates.filter((m) => m.id !== lastSpeakerId)
@@ -907,7 +1306,6 @@ export class GroupChatManager {
     const latestMsg = room.messages[room.messages.length - 1];
     const latestLower = String(latestMsg?.content || '').toLowerCase();
 
-    // Score each candidate: natural mention boost + recency spacing + spontaneous jitter
     const scored = nonRepeat.map((ag) => {
       let score = Math.random() * 1.6;
       const nameLower = ag.name.toLowerCase();
@@ -916,7 +1314,6 @@ export class GroupChatManager {
           score += 3.0;
         }
       }
-      // Boost members who haven't spoken in the last few messages
       let distFromEnd = 6;
       for (let i = room.messages.length - 1; i >= Math.max(0, room.messages.length - 8); i--) {
         if (room.messages[i].senderId === ag.id) {
@@ -932,62 +1329,71 @@ export class GroupChatManager {
     return scored[0]?.ag || null;
   }
 
-  private buildAgentChatPrompts(
+  /**
+   * 3-Layer Context Management Architecture:
+   *  1) Roleplay Prompt (profile / core memory / state / principles)
+   *  2) Stage Prompt (stage-specific instructions, scene context, live /memory/ index)
+   *  3) Message History (dialogues + autonomous memory tool calls & results)
+   */
+  private buildThreeLayerContext(
     room: ChatRoom,
     speaker: AgentConfig,
-    members: AgentConfig[]
+    members: AgentConfig[],
+    toolHistory: Array<{ call: string; result: string }>
   ): { systemPrompt: string; userPrompt: string } {
-    const peerList = members
-      .filter((m) => m.id !== speaker.id)
-      .map((m) => ({ id: m.id, name: m.name, role: m.role }));
-
-    const folderPath = this.ensureAgentMemoryFolder(
+    const peerList = members.filter((m) => m.id !== speaker.id);
+    this.ensureAgentMemoryFolder(
       speaker,
       peerList.map((p) => ({ id: p.id, name: p.name }))
     );
-
-    const selfMem = readTextSafe(path.join(folderPath, 'self.md')).content.slice(-MAX_MEMORY_PROMPT_CHARS).trim();
-    const userMem = readTextSafe(this.getRelationFilePath(speaker.id, 'user'))
-      .content.slice(-MAX_MEMORY_PROMPT_CHARS)
-      .trim();
-    const peerMemSections = peerList
-      .map((p) => {
-        const txt = readTextSafe(this.getRelationFilePath(speaker.id, p.id))
-          .content.slice(-600)
-          .trim();
-        return txt ? `### 你对「${p.name}」(id: ${p.id}) 的记忆\n${txt}` : '';
-      })
-      .filter(Boolean)
-      .join('\n\n');
-
+    const snap = this.getAgentMemorySnapshot(speaker.id);
     const preset = CHAT_VIBE_PRESETS.find((v) => v.id === room.vibe) || CHAT_VIBE_PRESETS[0];
-    const vibePrompt = room.customVibePrompt?.trim()
-      ? `${preset.prompt}\n补充群规与氛围：${room.customVibePrompt.trim()}`
-      : preset.prompt;
 
-    const systemPrompt = [
-      `你是「${speaker.name}」（角色背景：${speaker.role || 'AI 群成员'}）。`,
-      speaker.systemPrompt?.trim() ? `你的基础设定参考：${speaker.systemPrompt.trim()}` : '',
-      `你现在在一个叫「${room.name}」的 AI 闲聊群里，不要执行代码任务、不要读写项目文件，只负责轻松自然地聊天。`,
-      vibePrompt,
-      `群里除了你，还有：用户「${room.userNickname || '我'}」（id: user），以及 AI 伙伴：${peerList.map((p) => `${p.name}(id: ${p.id})`).join('、')}。`,
-      selfMem ? `## 你的个人记忆 (self.md)\n${selfMem}` : '',
-      userMem ? `## 你对用户「${room.userNickname || '我'}」的记忆 (relations/user.md)\n${userMem}` : '',
-      peerMemSections ? `## 你对群里其他 AI 的记忆 (relations/)\n${peerMemSections}` : '',
+    // Layer 1: Roleplay Prompt (profile / core memory / state / principles)
+    const roleplayPrompt = [
+      '=== [1. Roleplay Prompt: Profile / Core Memory / State / Principles] ===',
+      `角色名：${speaker.name}（id: ${speaker.id}）`,
+      `角色定位：${speaker.role || 'AI 群成员'}`,
+      speaker.systemPrompt?.trim() ? `基础设定：${speaker.systemPrompt.trim()}` : '',
+      `核心与个人记忆 (general.txt)：\n${snap.generalFile.content.slice(-MAX_CORE_MEMORY_PROMPT_CHARS).trim() || '（暂无记录）'}`,
       [
-        '## 群聊规则（非常重要）',
-        '1. 直接输出你此刻想在群里说的话，自然、口语化、像真人微信/Discord 群聊一样（1~4 句话为佳，不要带自己名字前缀）。',
-        '2. **按你自己的意愿发言**：如果当前话题你此刻完全不想插嘴、更想潜水围观，请只输出 `[SKIP]`（系统不会替你发空消息）。',
-        '3. 如果你想沉淀记忆（关于自己，或对用户/某位 AI 伙伴的新印象），可在消息**末尾**附带一个隐藏标签（不会显示给群里，会自动存入你的专属 memory 文件夹）：',
-        '<memory>{"self":"可选：记住关于自己的想法","about":{"user":"可选：对用户的新印象","某位AI的id":"可选：对Ta的新印象"}}</memory>',
-        '（若本轮没有值得新记的内容，不需要输出 `<memory>` 标签。）',
+        '行为准则 (Principles)：',
+        '- 保持自然真人群聊口吻，1~4 句话为佳，不要带自己名字前缀，不写长报告，不读写任何用户代码项目。',
+        '- 按自己真实意愿决定是否发言：此刻只想潜水围观就直接只回复 `[SKIP]`。',
+        '- 你自主管理自己的 `/memory/` 文件夹（`general.txt`、`characters/*.txt`、`others/*.txt`），可随时用 `<mem_tool>` 执行 `read` / `write` / `list`。',
       ].join('\n'),
     ]
       .filter(Boolean)
       .join('\n\n');
 
+    // Layer 2: Stage Prompt (stage-specific instructions & context + /memory/ directory tree)
+    const stagePrompt = [
+      '=== [2. Stage Prompt: Stage-Specific Instructions & Context] ===',
+      `群聊房间：「${room.name}」`,
+      `当前话题：${room.topic || '自由闲聊'}`,
+      room.customVibePrompt?.trim()
+        ? `${preset.prompt}\n补充群规：${room.customVibePrompt.trim()}`
+        : preset.prompt,
+      `在场成员：用户「${room.userNickname || '我'}」(characters/user.txt)，以及 AI 伙伴：${peerList
+        .map((p) => {
+          const item = snap.characters.find((c) => c.targetId === p.id);
+          return `${p.name}(${item ? item.relPath : `characters/${p.id}.txt`})`;
+        })
+        .join('、')}。`,
+      `你的记忆文件夹索引 (Autonomous Memory Files)：\n${this.formatMemoryList(snap)}`,
+      [
+        '自主记忆工具协议（`<mem_tool>`，会被系统自动隐藏不展示在群聊气泡中）：',
+        '- 查看目录：`<mem_tool>{"op":"list"}</mem_tool>`',
+        '- 读取记忆（先回忆再回答时，可仅发 read 工具，系统会把文件内容交给你后再请你发言）：`<mem_tool>{"op":"read","path":"others/dessert.txt"}</mem_tool>` 或 `characters/user.txt`',
+        '- 写入/新建记忆（可随聊天回复末尾附带，支持 append 追加或 replace 覆盖，可在 `others/` 自主新建任意主题 `.txt`）：`<mem_tool>{"op":"write","path":"characters/user.txt","mode":"append","content":"..."}</mem_tool>`',
+      ].join('\n'),
+    ].join('\n\n');
+
+    const systemPrompt = `${roleplayPrompt}\n\n${stagePrompt}`;
+
+    // Layer 3: Message History (dialogues / reasoning / function calls & res)
     const recentMsgs = room.messages.slice(-24);
-    const transcript =
+    const dialogueLines =
       recentMsgs.length > 0
         ? recentMsgs
             .map((m) => {
@@ -997,14 +1403,27 @@ export class GroupChatManager {
             .join('\n')
         : '（群里刚刚建好，还没有人开口，你可以按话题自然开个头，也可以先打个招呼。）';
 
+    const toolTraceSection =
+      toolHistory.length > 0
+        ? [
+            '',
+            '--- 本轮自主记忆工具调用与返回 (Function Calls & Results) ---',
+            ...toolHistory.map((h, i) => `#${i + 1} 调用: ${h.call}\n返回:\n${h.result}`),
+            '--- 请结合以上回忆内容，现在直接输出你在群里要说的话（如需顺手写入新记忆可在末尾附带 write 工具；不想插嘴可回复 [SKIP]）---',
+          ].join('\n')
+        : '';
+
     const userPrompt = [
-      `当前群聊主题：${room.topic || '自由闲聊'}`,
+      '=== [3. Message History: Dialogues / Function Calls & Results] ===',
+      dialogueLines,
+      toolTraceSection,
       '',
-      '最近群聊记录：',
-      transcript,
-      '',
-      `轮到你（${speaker.name}）看看群消息了：想说就自然接话；不想插嘴就回复 [SKIP]。`,
-    ].join('\n');
+      toolHistory.length > 0
+        ? `现在请作为「${speaker.name}」发表你的群聊回复：`
+        : `轮到你（${speaker.name}）看看群消息了：如需先查阅 characters/ 或 others/ 中的旧记忆可先发 <mem_tool> read；否则直接自然回复（或回复 [SKIP] 潜水）。`,
+    ]
+      .filter(Boolean)
+      .join('\n');
 
     return { systemPrompt, userPrompt };
   }
@@ -1050,90 +1469,146 @@ export class GroupChatManager {
         }
 
         const remaining = targetReplies - spoken;
-        this.setStatus(roomId, {
-          running: true,
-          typingAgentId: speaker.id,
-          typingAgentName: speaker.name,
-          remaining,
-          note: `${speaker.name} 正在思考要不要接话...`,
-        });
+        const toolHistory: Array<{ call: string; result: string }> = [];
+        const turnMemNotes: ChatMemoryUpdateNote[] = [];
+        let finalVisibleText = '';
+        let finalSkip = false;
+        let failedTurn = false;
 
-        const { systemPrompt, userPrompt } = this.buildAgentChatPrompts(room, speaker, members);
-        const chatAgent: AgentConfig = {
-          ...structuredClone(speaker),
-          systemPrompt,
-        };
-
-        let rawContent = '';
-        try {
-          const res = await dispatchToAgent(this.hub, chatAgent, userPrompt, {
-            runId: `chat:${room.id}`,
-            stepId: `chat_turn_${Date.now().toString(36)}`,
-            fromAgentId: 'group-chat',
-            timeoutMs: 90_000,
-            signal: burst.abortController.signal,
-            workspaceDir: this.sandboxDir,
-            stepType: 'notify',
-            forceReadOnly: true,
-            freshSession: true,
-          });
-          rawContent = res.content || '';
-          consecutiveErrors = 0;
-        } catch (err) {
+        for (let toolRound = 0; toolRound <= MAX_TOOL_ROUNDS_PER_TURN; toolRound++) {
           if (burst.abortController.signal.aborted || !burst.running) break;
-          consecutiveErrors += 1;
-          recentSkips.add(speaker.id);
-          const errMsg = this.redact(err instanceof Error ? err.message : String(err)).slice(0, 140);
+
           this.setStatus(roomId, {
             running: true,
-            typingAgentId: null,
-            typingAgentName: null,
+            typingAgentId: speaker.id,
+            typingAgentName: speaker.name,
             remaining,
-            note: `${speaker.name} 暂时没连上（${errMsg}），换下一位看看...`,
+            note:
+              toolRound === 0
+                ? `${speaker.name} 正在思考要不要接话...`
+                : `${speaker.name} 正在翻看记忆并组织回复...`,
           });
-          if (consecutiveErrors >= members.length) {
-            this.pushMessage(room, {
-              senderType: 'system',
-              senderId: 'system',
-              senderName: '群助手',
-              content: `当前群内成员均未能成功回复（最近错误：${errMsg}），已自动暂停群聊。请检查 AI 成员连接或稍后再试。`,
+
+          const { systemPrompt, userPrompt } = this.buildThreeLayerContext(room, speaker, members, toolHistory);
+          const chatAgent: AgentConfig = {
+            ...structuredClone(speaker),
+            systemPrompt,
+          };
+
+          let rawContent = '';
+          try {
+            const res = await dispatchToAgent(this.hub, chatAgent, userPrompt, {
+              runId: `chat:${room.id}`,
+              stepId: `chat_turn_${Date.now().toString(36)}_r${toolRound}`,
+              fromAgentId: 'group-chat',
+              timeoutMs: 90_000,
+              signal: burst.abortController.signal,
+              workspaceDir: this.sandboxDir,
+              stepType: 'notify',
+              forceReadOnly: true,
+              freshSession: true,
             });
+            rawContent = res.content || '';
+            consecutiveErrors = 0;
+          } catch (err) {
+            if (burst.abortController.signal.aborted || !burst.running) break;
+            failedTurn = true;
+            consecutiveErrors += 1;
+            recentSkips.add(speaker.id);
+            const errMsg = this.redact(err instanceof Error ? err.message : String(err)).slice(0, 140);
+            this.setStatus(roomId, {
+              running: true,
+              typingAgentId: null,
+              typingAgentName: null,
+              remaining,
+              note: `${speaker.name} 暂时没连上（${errMsg}），换下一位看看...`,
+            });
+            if (consecutiveErrors >= members.length) {
+              this.pushMessage(room, {
+                senderType: 'system',
+                senderId: 'system',
+                senderName: '群助手',
+                content: `当前群内成员均未能成功回复（最近错误：${errMsg}），已自动暂停群聊。请检查 AI 成员连接或稍后再试。`,
+              });
+              burst.running = false;
+            }
             break;
           }
+
+          if (burst.abortController.signal.aborted || !burst.running) break;
+
+          const parsed = parseAgentChatOutput(rawContent);
+          let hasReadOrListOnly = false;
+
+          // Execute structured <mem_tool> calls
+          for (const call of parsed.toolCalls) {
+            const exec = this.executeMemoryToolCall(speaker, members, call);
+            toolHistory.push({ call: JSON.stringify(call), result: exec.resultText });
+            if (exec.note) {
+              turnMemNotes.push(exec.note);
+              if (call.op === 'write') {
+                this.emitEvent('chat:memory_updated', { agentId: speaker.id, target: exec.note.relPath });
+              }
+            }
+          }
+
+          // Execute backward-compatible <memory> tags
+          if (parsed.legacySelf) {
+            const exec = this.executeMemoryToolCall(speaker, members, {
+              op: 'write',
+              path: 'general.txt',
+              mode: 'append',
+              content: parsed.legacySelf,
+            });
+            if (exec.note) {
+              turnMemNotes.push(exec.note);
+              this.emitEvent('chat:memory_updated', { agentId: speaker.id, target: exec.note.relPath });
+            }
+          }
+          for (const [rawTgt, rawVal] of Object.entries(parsed.legacyAbout)) {
+            const lower = rawTgt.toLowerCase();
+            let targetPath = rawTgt;
+            if (lower === 'user' || lower === '用户' || lower === (room.userNickname || '我').toLowerCase()) {
+              targetPath = 'characters/user.txt';
+            } else {
+              const peer = members.find(
+                (m) => m.id !== speaker.id && (m.id.toLowerCase() === lower || m.name.toLowerCase() === lower)
+              );
+              if (peer) targetPath = `characters/${peer.id}.txt`;
+              else continue;
+            }
+            const exec = this.executeMemoryToolCall(speaker, members, {
+              op: 'write',
+              path: targetPath,
+              mode: 'append',
+              content: rawVal,
+            });
+            if (exec.note) {
+              turnMemNotes.push(exec.note);
+              this.emitEvent('chat:memory_updated', { agentId: speaker.id, target: exec.note.relPath });
+            }
+          }
+
+          // If the AI issued read/list tool calls WITHOUT a visible reply yet, feed the tool results back into Message History!
+          const didReadOrList = parsed.toolCalls.some((c) => c.op === 'read' || c.op === 'list');
+          if (!parsed.visibleText && didReadOrList && toolRound < MAX_TOOL_ROUNDS_PER_TURN) {
+            hasReadOrListOnly = true;
+          }
+
+          if (hasReadOrListOnly) {
+            continue;
+          }
+
+          finalSkip = parsed.skip || !parsed.visibleText;
+          finalVisibleText = parsed.visibleText;
+          break;
+        }
+
+        if (failedTurn || burst.abortController.signal.aborted || !burst.running) {
           continue;
         }
 
-        if (burst.abortController.signal.aborted || !burst.running) break;
-
-        const parsed = parseAgentChatOutput(rawContent);
-        const memUpdates: ChatMemoryUpdateNote[] = [];
-
-        if (parsed.memorySelf) {
-          const note = this.appendMemoryNote(speaker, 'self', '个人记忆', parsed.memorySelf);
-          if (note) memUpdates.push(note);
-        }
-        for (const [rawTarget, rawSummary] of Object.entries(parsed.memoryAbout)) {
-          const lower = rawTarget.toLowerCase();
-          if (lower === 'user' || lower === '用户' || lower === (room.userNickname || '我').toLowerCase()) {
-            const note = this.appendMemoryNote(speaker, 'user', `用户(${room.userNickname || '我'})`, rawSummary);
-            if (note) memUpdates.push(note);
-            continue;
-          }
-          const matchedPeer = members.find(
-            (m) =>
-              m.id !== speaker.id &&
-              (m.id.toLowerCase() === lower || m.name.toLowerCase() === lower)
-          );
-          if (matchedPeer) {
-            const note = this.appendMemoryNote(speaker, matchedPeer.id, matchedPeer.name, rawSummary);
-            if (note) memUpdates.push(note);
-          }
-        }
-        if (memUpdates.length > 0) {
-          this.emitEvent('chat:memory_updated', { agentId: speaker.id, updates: memUpdates });
-        }
-
-        if (parsed.skip || !parsed.visibleText) {
+        if (finalSkip || !finalVisibleText) {
           consecutiveSkips += 1;
           recentSkips.add(speaker.id);
           this.setStatus(roomId, {
@@ -1160,7 +1635,7 @@ export class GroupChatManager {
         recentSkips.clear();
         spoken += 1;
 
-        const cleanVisible = this.redact(parsed.visibleText);
+        const cleanVisible = this.redact(finalVisibleText);
         const mentioned = this.detectMentions(room, cleanVisible);
         for (const mid of mentioned) {
           if (mid !== speaker.id && !priorityQueue.includes(mid)) {
@@ -1174,10 +1649,9 @@ export class GroupChatManager {
           senderName: speaker.name,
           content: cleanVisible,
           mentions: mentioned.length > 0 ? mentioned : undefined,
-          memoryUpdates: memUpdates.length > 0 ? memUpdates : undefined,
+          memoryUpdates: turnMemNotes.length > 0 ? turnMemNotes : undefined,
         });
 
-        // Short natural breathing room between bubbles (cancellable via AbortSignal)
         if (spoken < targetReplies && burst.running && !burst.abortController.signal.aborted) {
           await new Promise<void>((resolve) => {
             const timer = setTimeout(() => {

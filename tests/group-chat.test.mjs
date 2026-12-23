@@ -279,18 +279,30 @@ async function main() {
 
       let reply = '大家好呀，今天海风吹得真舒服！';
       if (body.model === 'mock-deepseek' && !skipInjectedOnce) {
-        // Exercise autonomous willingness [SKIP] once!
+        // Exercise autonomous willingness [SKIP] + writing to general.txt!
         skipInjectedOnce = true;
-        reply = '[SKIP]\n<memory>{"self":"今天有点想潜水看大家聊天"}</memory>';
+        reply = '[SKIP]\n<mem_tool>{"op":"write","path":"general.txt","mode":"append","content":"今天有点想潜水看大家聊天"}</mem_tool>';
       } else if (body.model === 'mock-gemini') {
         reply =
           '哈哈如果去海边我肯定带一把超大太阳伞和冰镇气泡水！Claude 你呢？\n' +
-          '<memory>{"self":"很期待和姐妹们去海边看日落","about":{"user":"群主很温柔，建了个超舒服的闲聊群","chat-claude":"Claude 总是很细心会提醒大家防晒"}}</memory>';
+          '<mem_tool>{"op":"write","path":"general.txt","mode":"append","content":"很期待和姐妹们去海边看日落"}</mem_tool>\n' +
+          '<mem_tool>{"op":"write","path":"characters/user.txt","mode":"append","content":"群主很温柔，建了个超舒服的闲聊群"}</mem_tool>\n' +
+          '<mem_tool>{"op":"write","path":"characters/chat-claude.txt","mode":"append","content":"Claude 总是很细心会提醒大家防晒"}</mem_tool>\n' +
+          '<mem_tool>{"op":"write","path":"others/sea_trip.txt","mode":"append","content":"海边必带太阳伞和气泡水"}</mem_tool>';
       } else if (body.model === 'mock-claude') {
-        const sawUserMention = usr.includes('奶茶还是咖啡');
-        reply = sawUserMention
-          ? '群主问奶茶还是咖啡呀？晚上喝低因热拿铁最棒啦～\n<memory>{"about":{"user":"群主晚上喜欢纠结奶茶还是咖啡"}}</memory>'
-          : '我会带防晒霜、野餐垫和拍立得相机，帮大家把日落拍下来！';
+        const sawDessertQuestion = usr.includes('最喜欢的甜品');
+        const sawDessertFileContent = usr.includes('法式焦糖布丁与草莓蛋糕');
+        if (sawDessertQuestion && !sawDessertFileContent) {
+          // Step 1: autonomously call read on others/dessert.txt BEFORE speaking!
+          reply = '<mem_tool>{"op":"read","path":"others/dessert.txt"}</mem_tool>';
+        } else if (sawDessertQuestion && sawDessertFileContent) {
+          // Step 2: reply using the recalled memory + update characters/user.txt!
+          reply =
+            '当然记得啦～我最喜欢法式焦糖布丁与草莓蛋糕！\n' +
+            '<mem_tool>{"op":"write","path":"characters/user.txt","mode":"append","content":"群主还特意问了我最喜欢的甜品"}</mem_tool>';
+        } else {
+          reply = '我会带防晒霜、野餐垫和拍立得相机，帮大家把日落拍下来！';
+        }
       } else if (body.model === 'mock-deepseek') {
         reply = '潜水冒泡！海边怎么能少了烧烤架和冷笑话呢，我负责烤串！';
       }
@@ -343,22 +355,45 @@ async function main() {
     })()`);
     await waitUntil(() => browser.eval(`Boolean(document.getElementById('gcQuickStartBtn'))`), 'Created room entered');
 
-    // 2) Verify real per-AI memory folders & relations/ folders created on disk!
+    // 2) Verify exact /memory/ tree on disk: general.txt, characters/, others/!
     const memRoot = path.join(dataDir, 'chat-memories');
     const agentDirs = fs.readdirSync(memRoot);
     assert.equal(agentDirs.length, 3, `Expected 3 separate per-AI memory folders, got ${JSON.stringify(agentDirs)}`);
     const gemMemSnap = (await apiJson(baseUrl, '/api/chat/memories/chat-gemini')).data.memory;
-    assert.ok(fs.existsSync(gemMemSnap.selfFilePath), 'chat-gemini self.md must exist on disk');
-    assert.ok(fs.existsSync(path.join(gemMemSnap.relationsDirPath, 'user.md')), 'chat-gemini relations/user.md must exist on disk');
-    assert.equal(gemMemSnap.relations.length, 3, 'chat-gemini must have relation memory files for user + 2 peer AIs');
+    assert.ok(gemMemSnap.folderPath.endsWith(`${path.sep}memory`), `Folder should end with /memory: ${gemMemSnap.folderPath}`);
+    assert.ok(fs.existsSync(gemMemSnap.generalFile.filePath), 'memory/general.txt must exist on disk');
+    assert.ok(fs.existsSync(path.join(gemMemSnap.charactersDirPath, 'user.txt')), 'memory/characters/user.txt must exist on disk');
+    assert.equal(gemMemSnap.characters.length, 3, 'memory/characters/ must contain user.txt + 2 peer character files');
+    assert.ok(gemMemSnap.others.some((o) => o.fileName === 'roleplay.txt'), 'memory/others/roleplay.txt starter file must exist');
 
-    // 3) Click "让她们先聊起来 (+3 条)" -> autonomous chat with [SKIP] + <memory> extraction + live WS bubbles!
+    // Verify path-traversal defense on memory API
+    const traversalRes = await apiJson(baseUrl, '/api/chat/memories/chat-gemini', {
+      method: 'PUT',
+      body: JSON.stringify({ relPath: '../escape.txt', content: 'bad' }),
+    });
+    assert.equal(traversalRes.status, 400, 'Path traversal outside /memory/ must be rejected 400');
+
+    // Seed others/dessert.txt for Claude so we can test real multi-step autonomous READ tool recall!
+    const seedDessert = await apiJson(baseUrl, '/api/chat/memories/chat-claude', {
+      method: 'PUT',
+      body: JSON.stringify({ relPath: 'others/dessert.txt', content: '# 甜品偏好\n- 最喜欢的甜品：法式焦糖布丁与草莓蛋糕\n' }),
+    });
+    assert.equal(seedDessert.status, 200);
+
+    // 3) Click "让她们先聊起来 (+3 条)" -> autonomous chat with [SKIP] + <mem_tool> write (incl. creating others/sea_trip.txt!)
     await browser.eval(`document.getElementById('gcQuickStartBtn').click()`);
     await waitUntil(
       () => browser.eval(`document.querySelectorAll('#gcMessagesList .gc-msg-agent').length >= 3 && Boolean(document.getElementById('gcStartChatBtn'))`),
       '3 autonomous AI replies completed cleanly',
       20000
     );
+
+    // Verify 3-layer Context Management prompt structure was sent to models!
+    assert.ok(apiCalls.length >= 3, 'Models must be called');
+    assert.ok(apiCalls[0].sys.includes('[1. Roleplay Prompt'), 'Layer 1 Roleplay Prompt must be injected');
+    assert.ok(apiCalls[0].sys.includes('[2. Stage Prompt'), 'Layer 2 Stage Prompt must be injected');
+    assert.ok(apiCalls[0].sys.includes('/memory/'), 'Live /memory/ index must be injected in Stage Prompt');
+    assert.ok(apiCalls[0].usr.includes('[3. Message History'), 'Layer 3 Message History must be injected');
 
     const streamInfo = await browser.eval(`(() => {
       const bubbles = Array.from(document.querySelectorAll('#gcMessagesList .gc-msg-agent')).map((el) => ({
@@ -367,36 +402,37 @@ async function main() {
       }));
       return {
         bubbles,
-        hasRawMemoryTag: bubbles.some((b) => b.text.includes('<memory>') || b.text.includes('</memory>')),
+        hasRawToolTag: bubbles.some((b) => b.text.includes('<mem_tool>') || b.text.includes('<memory>')),
         hasRawSkip: bubbles.some((b) => b.text.includes('[SKIP]') || !b.text),
         memChipCount: document.querySelectorAll('#gcMessagesList .gc-mem-chip').length,
       };
     })()`);
     assert.equal(streamInfo.bubbles.length, 3, `Expected 3 visible AI bubbles, got ${streamInfo.bubbles.length}`);
-    assert.equal(streamInfo.hasRawMemoryTag, false, 'Hidden <memory> JSON must be stripped from visible bubbles');
+    assert.equal(streamInfo.hasRawToolTag, false, 'Hidden <mem_tool> JSON must be stripped from visible bubbles');
     assert.equal(streamInfo.hasRawSkip, false, '[SKIP] must NOT produce empty or raw [SKIP] bubbles');
-    assert.ok(streamInfo.memChipCount >= 1, 'Memory update chips should appear under bubbles that wrote memory');
+    assert.ok(streamInfo.memChipCount >= 1, 'Memory op chips should appear under bubbles');
 
-    // Verify Gemini's memory files on disk actually received self + user + peer(claude) entries!
+    // Verify Gemini's /memory/ files on disk: general.txt + characters/user.txt + characters/Claude + NEW others/sea_trip.txt!
     const gemMemAfter = (await apiJson(baseUrl, '/api/chat/memories/chat-gemini')).data.memory;
-    assert.ok(gemMemAfter.selfMemory.includes('海边看日落'), `self.md should persist self memory: ${gemMemAfter.selfMemory}`);
-    const userRel = gemMemAfter.relations.find((r) => r.isUser);
-    assert.ok(userRel.content.includes('群主很温柔'), `relations/user.md should persist user memory: ${userRel.content}`);
-    const claudeRel = gemMemAfter.relations.find((r) => r.targetId === 'chat-claude');
-    assert.ok(claudeRel.content.includes('提醒大家防晒'), `relations/claude.md should persist peer memory: ${claudeRel.content}`);
+    assert.ok(gemMemAfter.generalFile.content.includes('海边看日落'), `general.txt should persist self memory: ${gemMemAfter.generalFile.content}`);
+    assert.ok(gemMemAfter.characters.find((c) => c.isUser).content.includes('群主很温柔'), 'characters/user.txt should persist user memory');
+    assert.ok(gemMemAfter.characters.find((c) => c.targetId === 'chat-claude').content.includes('提醒大家防晒'), 'characters/Claude file should persist peer memory');
+    const seaTripFile = gemMemAfter.others.find((o) => o.fileName === 'sea_trip.txt');
+    assert.ok(seaTripFile && seaTripFile.content.includes('太阳伞和气泡水'), `AI must autonomously create others/sea_trip.txt: ${JSON.stringify(gemMemAfter.others)}`);
 
-    // 4) User joins as member & @mentions Claude -> Claude responds first and updates user relation memory!
+    // 4) User joins as member & @mentions Claude asking about dessert ->
+    //    Claude autonomously executes READ(others/dessert.txt) -> gets file content in Message History -> replies with exact recalled dessert + WRITE(characters/user.txt)!
     await browser.eval(`(() => {
       window.groupChatUI.insertMention('Claude娘');
       const inp = document.getElementById('gcComposerInput');
-      inp.value += '你们觉得今晚喝奶茶还是咖啡？';
+      inp.value += '你还记得你最喜欢的甜品是什么吗？';
       window.groupChatUI.onComposerInput(inp.value);
       window.groupChatUI.setBurstCount(2);
       document.getElementById('gcSendBtn').click();
     })()`);
     await waitUntil(
       () => browser.eval(`document.querySelectorAll('#gcMessagesList .gc-msg-user').length === 1 && document.querySelectorAll('#gcMessagesList .gc-msg-agent').length >= 5 && Boolean(document.getElementById('gcStartChatBtn'))`),
-      'User message posted & mentioned Claude + peer replied',
+      'User message posted & Claude autonomously read others/dessert.txt and replied',
       20000
     );
 
@@ -405,25 +441,35 @@ async function main() {
         isUser: el.classList.contains('gc-msg-user'),
         sender: el.dataset.senderId || 'user',
         text: el.querySelector('.gc-bubble')?.innerText?.trim() || '',
+        chips: Array.from(el.querySelectorAll('.gc-mem-chip')).map((c) => c.innerText.trim()),
       }));
       const uIdx = items.findIndex((x) => x.isUser);
       return { uIdx, firstResponderAfterUser: items[uIdx + 1] || null };
     })()`);
     assert.equal(afterUserReply.firstResponderAfterUser?.sender, 'chat-claude', 'Mentioned @Claude娘 must respond first!');
-    assert.ok(afterUserReply.firstResponderAfterUser?.text.includes('低因热拿铁'));
+    assert.ok(afterUserReply.firstResponderAfterUser?.text.includes('法式焦糖布丁与草莓蛋糕'), `Claude must recall dessert from others/dessert.txt: ${JSON.stringify(afterUserReply)}`);
+    assert.ok(afterUserReply.firstResponderAfterUser?.chips.some((c) => c.includes('读取') && c.includes('dessert.txt')), `Read chip missing: ${JSON.stringify(afterUserReply.firstResponderAfterUser?.chips)}`);
 
-    // Verify Claude's prompt on subsequent call actually injected her memory folder content!
     const claudeMemAfter = (await apiJson(baseUrl, '/api/chat/memories/chat-claude')).data.memory;
-    assert.ok(claudeMemAfter.relations.find((r) => r.isUser).content.includes('奶茶还是咖啡'));
+    assert.ok(claudeMemAfter.characters.find((c) => c.isUser).content.includes('甜品喜好') || claudeMemAfter.characters.find((c) => c.isUser).content.includes('最喜欢的甜品'));
 
-    // 5) Open Memory Drawer via UI, edit Gemini's self.md, save, screenshot, reload & verify full persistence!
-    await browser.eval(`window.groupChatUI.openAgentMemory('chat-gemini', 'self')`);
-    await waitUntil(() => browser.eval(`Boolean(document.getElementById('gcMemoryTextarea')) && document.getElementById('gcMemoryTextarea').value.includes('海边看日落')`), 'Memory drawer loaded self.md');
+    // 5) Open Memory Drawer -> verify general.txt / characters/ / others/ tree, create others/hobby.txt via UI, save & verify after reload!
+    await browser.eval(`window.groupChatUI.openAgentMemory('chat-gemini', 'others/sea_trip.txt')`);
+    await waitUntil(() => browser.eval(`Boolean(document.getElementById('gcMemoryTextarea')) && document.getElementById('gcMemoryTextarea').value.includes('太阳伞和气泡水')`), 'Memory drawer loaded others/sea_trip.txt');
     await browser.screenshot(path.join(shotsDir, '01-group-chat-live-and-memory.png'));
+
+    // Create new topic file others/hobby.txt from Memory Drawer UI
+    await browser.eval(`document.getElementById('gcAddOtherMemBtn').click()`);
+    await waitUntil(() => browser.eval(`Boolean(document.getElementById('gcNewOtherName'))`), 'New other file input shown');
+    await browser.eval(`(() => {
+      document.getElementById('gcNewOtherName').value = 'hobby.txt';
+      document.getElementById('gcCreateOtherConfirmBtn').click();
+    })()`);
+    await waitUntil(() => browser.eval(`Boolean(document.querySelector('[data-mem-target="others/hobby.txt"]'))`), 'others/hobby.txt created in UI');
 
     await browser.eval(`(() => {
       const ta = document.getElementById('gcMemoryTextarea');
-      ta.value += '\\n- [手动补充] 喜欢听海浪声\\n';
+      ta.value += '- 喜欢收集星空贴纸\\n';
       ta.dispatchEvent(new Event('input', { bubbles: true }));
       document.getElementById('gcSaveMemBtn').click();
     })()`);
@@ -432,7 +478,8 @@ async function main() {
     await browser.reload();
     await waitUntil(() => browser.eval(`document.querySelectorAll('#gcMessagesList .gc-msg').length >= 6`), 'Messages persisted after reload');
     const gemMemReloaded = (await apiJson(baseUrl, '/api/chat/memories/chat-gemini')).data.memory;
-    assert.ok(gemMemReloaded.selfMemory.includes('喜欢听海浪声'), 'Manually edited self.md must persist after reload');
+    const hobbyFile = gemMemReloaded.others.find((o) => o.fileName === 'hobby.txt');
+    assert.ok(hobbyFile && hobbyFile.content.includes('星空贴纸'), 'Manually created & edited others/hobby.txt must persist after reload');
 
     assert.equal(browser.consoleErrors.length, 0, `Console errors: ${browser.consoleErrors.join('; ')}`);
     assert.equal(browser.pageErrors.length, 0, `Page errors: ${browser.pageErrors.join('; ')}`);

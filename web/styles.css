@@ -4483,6 +4483,28 @@ pre,
   padding: 2px 4px;
 }
 
+.gc-mem-group-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.gc-new-other-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 2px;
+}
+
+.gc-mem-chip-read {
+  border-color: var(--info, var(--primary));
+}
+
+.gc-mem-chip-write {
+  border-color: var(--success);
+}
+
 .gc-mem-file-btn {
   display: flex;
   align-items: center;

@@ -55,10 +55,11 @@
       activeRoomId: null,
       memoryDrawerOpen: false,
       memoryAgentId: null,
-      memoryTarget: 'self', // 'self' | 'user' | peerAgentId
+      memoryTarget: 'general.txt', // 'general.txt' | 'characters/*.txt' | 'others/*.txt'
       memorySnapshot: null,
       memoryLoading: false,
       memoryDirty: false,
+      newOtherOpen: false,
       composerDraftByRoom: new Map(),
       autoContinueAfterSend: true,
       burstCount: 6,
@@ -105,7 +106,7 @@
         ui.burstCount = room.burstLimit || 6;
         if (ui.memoryDrawerOpen && (!ui.memoryAgentId || !room.memberIds.includes(ui.memoryAgentId))) {
           ui.memoryAgentId = room.memberIds[0] || null;
-          ui.memoryTarget = 'self';
+          ui.memoryTarget = 'general.txt';
           ui.memorySnapshot = null;
           if (ui.memoryAgentId) void loadAgentMemory(ui.memoryAgentId);
         }
@@ -223,10 +224,13 @@
             Array.isArray(m.memoryUpdates) && m.memoryUpdates.length > 0
               ? `<div class="gc-mem-badges">
                   ${m.memoryUpdates
-                    .map(
-                      (u) =>
-                        `<button type="button" class="gc-mem-chip" onclick="window.groupChatUI.openAgentMemory(${jsArg(m.senderId)}, ${jsArg(u.target)})" title="${esc(u.summary)}">🧠 记入${esc(u.targetName)}：${esc(u.summary.slice(0, 22))}${u.summary.length > 22 ? '…' : ''}</button>`
-                    )
+                    .map((u) => {
+                      const opIcon = u.op === 'read' ? '📖' : u.op === 'list' ? '📂' : '✏️';
+                      const opLbl = u.op === 'read' ? '读取' : u.op === 'list' ? '查看' : '写入';
+                      const relTarget = u.relPath || u.target || 'general.txt';
+                      const detail = u.op === 'read' || u.op === 'list' ? u.targetName : `${u.targetName}：${u.summary.slice(0, 22)}${u.summary.length > 22 ? '…' : ''}`;
+                      return `<button type="button" class="gc-mem-chip gc-mem-chip-${esc(u.op || 'write')}" onclick="window.groupChatUI.openAgentMemory(${jsArg(m.senderId)}, ${jsArg(relTarget)})" title="${esc(u.summary)}">${opIcon} ${opLbl} ${esc(detail)}</button>`;
+                    })
                     .join('')}
                 </div>`
               : '';
@@ -312,32 +316,33 @@
         void loadAgentMemory(ui.memoryAgentId);
       }
 
-      let activeContent = '';
-      let activeTitle = '个人记忆 (self.md)';
+      const allFiles = snap
+        ? [snap.generalFile, ...(snap.characters || []), ...(snap.others || [])].filter(Boolean)
+        : [];
+      let activeFile = null;
       if (snap) {
-        if (ui.memoryTarget === 'self') {
-          activeContent = snap.selfMemory || '';
-          activeTitle = `${snap.agentName} · 个人记忆 (self.md)`;
-        } else {
-          const rel = snap.relations.find((r) => r.targetId === ui.memoryTarget || r.key === ui.memoryTarget);
-          if (rel) {
-            activeContent = rel.content || '';
-            activeTitle = rel.isUser ? `对「用户」的记忆 (relations/user.md)` : `对「${rel.targetName}」的记忆 (relations/${rel.key}.md)`;
-          } else {
-            ui.memoryTarget = 'self';
-            activeContent = snap.selfMemory || '';
-          }
-        }
+        const t = ui.memoryTarget || 'general.txt';
+        activeFile =
+          allFiles.find((f) => f.relPath === t) ||
+          (t === 'self' ? snap.generalFile : null) ||
+          allFiles.find((f) => f.targetId === t) ||
+          snap.generalFile;
+        if (activeFile) ui.memoryTarget = activeFile.relPath;
       }
+      const activeContent = activeFile ? activeFile.content || '' : '';
+      const activeTitle = activeFile
+        ? `${snap.agentName} · /memory/${activeFile.relPath}`
+        : 'general.txt';
+      const isCustomOther = Boolean(activeFile && activeFile.category === 'others');
 
       return `
         <aside class="gc-memory-drawer" id="gcMemoryDrawer" aria-label="成员记忆文件夹">
           <div class="gc-mem-head">
-            <strong>成员记忆文件夹</strong>
+            <strong>Memory Files（自主记忆）</strong>
             <div style="display:flex;gap:4px;">
               ${
                 snap?.folderPath
-                  ? `<button type="button" id="gcOpenMemFolderBtn" class="btn btn-ghost btn-xs" onclick="window.groupChatUI.openMemoryFolder()" title="在文件资源管理器中打开她的 memory 文件夹">打开文件夹</button>`
+                  ? `<button type="button" id="gcOpenMemFolderBtn" class="btn btn-ghost btn-xs" onclick="window.groupChatUI.openMemoryFolder()" title="在文件资源管理器中打开她的 /memory/ 文件夹">打开目录</button>`
                   : ''
               }
               <button type="button" class="btn btn-ghost btn-xs" onclick="window.groupChatUI.toggleMemoryDrawer(false)">收起</button>
@@ -352,7 +357,7 @@
                   type="button"
                   class="gc-mem-agent-tab ${ag.id === ui.memoryAgentId ? 'active' : ''}"
                   data-mem-agent-id="${esc(ag.id)}"
-                  onclick="window.groupChatUI.openAgentMemory(${jsArg(ag.id)}, 'self')"
+                  onclick="window.groupChatUI.openAgentMemory(${jsArg(ag.id)}, 'general.txt')"
                 >
                   ${avatarHtml(ag, 22, '', false)}
                   <span class="truncate">${esc(ag.name)}</span>
@@ -366,47 +371,83 @@
               ? `
             <div class="gc-mem-path mono subtle truncate" title="${esc(snap.folderPath)}">📁 ${esc(snap.folderPath)}</div>
             <div class="gc-mem-tree">
-              <div class="gc-mem-group-lbl">个人记忆</div>
+              <div class="gc-mem-group-lbl">📁 /memory/（核心通用记忆）</div>
               <button
                 type="button"
-                class="gc-mem-file-btn ${ui.memoryTarget === 'self' ? 'active' : ''}"
-                data-mem-target="self"
-                onclick="window.groupChatUI.selectMemoryTarget('self')"
+                class="gc-mem-file-btn ${ui.memoryTarget === 'general.txt' ? 'active' : ''}"
+                data-mem-target="general.txt"
+                onclick="window.groupChatUI.selectMemoryTarget('general.txt')"
               >
-                <span>📝 self.md（自己的记忆）</span>
+                <span class="truncate">📄 general.txt</span>
+                <span class="subtle mono" style="font-size:10.5px;">core</span>
               </button>
-              <div class="gc-mem-group-lbl" style="margin-top:6px;">关系记忆文件夹 (relations/)</div>
-              ${snap.relations
+
+              <div class="gc-mem-group-lbl" style="margin-top:6px;">📁 characters/（人物与 AI 记忆）</div>
+              ${(snap.characters || [])
                 .map(
-                  (rel) => `
+                  (c) => `
                   <button
                     type="button"
-                    class="gc-mem-file-btn ${ui.memoryTarget === rel.targetId ? 'active' : ''}"
-                    data-mem-target="${esc(rel.targetId)}"
-                    onclick="window.groupChatUI.selectMemoryTarget(${jsArg(rel.targetId)})"
+                    class="gc-mem-file-btn ${ui.memoryTarget === c.relPath ? 'active' : ''}"
+                    data-mem-target="${esc(c.relPath)}"
+                    onclick="window.groupChatUI.selectMemoryTarget(${jsArg(c.relPath)})"
                   >
-                    <span class="truncate">${rel.isUser ? '👤' : '✨'} 对「${esc(rel.targetName)}」的记忆</span>
-                    <span class="subtle mono" style="font-size:10.5px;">${rel.isUser ? 'user.md' : '.md'}</span>
+                    <span class="truncate">${c.isUser ? '👤' : '✨'} ${esc(c.displayName)}</span>
+                    <span class="subtle mono" style="font-size:10.5px;">${esc(c.fileName)}</span>
+                  </button>`
+                )
+                .join('')}
+
+              <div class="gc-mem-group-row" style="margin-top:6px;">
+                <span class="gc-mem-group-lbl">📁 others/（自主主题记忆）</span>
+                <button type="button" id="gcAddOtherMemBtn" class="btn btn-ghost btn-xs" style="padding:1px 6px;font-size:11px;" onclick="window.groupChatUI.toggleNewOtherInput()">+ 新建</button>
+              </div>
+              ${
+                ui.newOtherOpen
+                  ? `<div class="gc-new-other-row">
+                      <input id="gcNewOtherName" class="input input-sm mono" style="flex:1;font-size:11.5px;height:26px;" placeholder="例如：dessert.txt" onkeydown="if(event.key==='Enter'){event.preventDefault();window.groupChatUI.createOtherMemoryFile();}" />
+                      <button type="button" id="gcCreateOtherConfirmBtn" class="btn btn-primary btn-xs" onclick="window.groupChatUI.createOtherMemoryFile()">创建</button>
+                    </div>`
+                  : ''
+              }
+              ${(snap.others || [])
+                .map(
+                  (o) => `
+                  <button
+                    type="button"
+                    class="gc-mem-file-btn ${ui.memoryTarget === o.relPath ? 'active' : ''}"
+                    data-mem-target="${esc(o.relPath)}"
+                    onclick="window.groupChatUI.selectMemoryTarget(${jsArg(o.relPath)})"
+                  >
+                    <span class="truncate">📝 ${esc(o.fileName)}</span>
+                    <span class="subtle mono" style="font-size:10.5px;">${o.bytes}B</span>
                   </button>`
                 )
                 .join('')}
             </div>
 
             <div class="gc-mem-editor-wrap">
-              <div class="gc-mem-editor-title truncate">${esc(activeTitle)}</div>
+              <div class="gc-mem-editor-title mono truncate" title="${esc(activeTitle)}">${esc(activeTitle)}</div>
               <textarea
                 id="gcMemoryTextarea"
                 class="textarea gc-mem-textarea mono"
-                rows="9"
+                rows="8"
                 oninput="window.groupChatUI.markMemoryDirty()"
               >${esc(activeContent)}</textarea>
               <div class="gc-mem-editor-actions">
                 <button type="button" id="gcSaveMemBtn" class="btn btn-primary btn-xs" onclick="window.groupChatUI.saveCurrentMemory()">保存记忆</button>
-                <button type="button" id="gcClearMemBtn" class="btn btn-ghost btn-xs" style="color:var(--error);" onclick="window.groupChatUI.clearCurrentMemory()">重置此文件</button>
+                <div style="display:flex;gap:4px;">
+                  <button type="button" id="gcClearMemBtn" class="btn btn-ghost btn-xs" onclick="window.groupChatUI.clearCurrentMemory(false)">重置</button>
+                  ${
+                    isCustomOther
+                      ? `<button type="button" id="gcDeleteOtherBtn" class="btn btn-ghost btn-xs" style="color:var(--error);" onclick="window.groupChatUI.clearCurrentMemory(true)">删除文件</button>`
+                      : ''
+                  }
+                </div>
               </div>
             </div>
           `
-              : `<div class="muted" style="padding:18px;font-size:12.5px;">正在读取记忆文件夹…</div>`
+              : `<div class="muted" style="padding:18px;font-size:12.5px;">正在读取 /memory/ 文件夹…</div>`
           }
         </aside>
       `;
@@ -778,7 +819,7 @@
       if (ui.memoryDrawerOpen) {
         if (!ui.memoryAgentId || !room.memberIds.includes(ui.memoryAgentId)) {
           ui.memoryAgentId = room.memberIds[0] || null;
-          ui.memoryTarget = 'self';
+          ui.memoryTarget = 'general.txt';
         }
         ui.memoryDirty = false;
         if (ui.memoryAgentId) void loadAgentMemory(ui.memoryAgentId);
@@ -786,21 +827,60 @@
       rerenderFull();
     }
 
-    function openAgentMemory(agentId, target = 'self') {
+    function openAgentMemory(agentId, target = 'general.txt') {
       ui.memoryDrawerOpen = true;
       ui.memoryAgentId = agentId;
-      ui.memoryTarget = target || 'self';
+      ui.memoryTarget = target || 'general.txt';
       ui.memoryDirty = false;
+      ui.newOtherOpen = false;
       void loadAgentMemory(agentId);
       rerenderFull();
     }
 
     function selectMemoryTarget(target) {
-      ui.memoryTarget = target || 'self';
+      ui.memoryTarget = target || 'general.txt';
       ui.memoryDirty = false;
       const room = getActiveRoom();
       const old = document.getElementById('gcMemoryDrawer');
       if (old && room) old.outerHTML = renderMemoryDrawerHtml(room);
+    }
+
+    function toggleNewOtherInput() {
+      ui.newOtherOpen = !ui.newOtherOpen;
+      const room = getActiveRoom();
+      const old = document.getElementById('gcMemoryDrawer');
+      if (old && room) old.outerHTML = renderMemoryDrawerHtml(room);
+      if (ui.newOtherOpen) {
+        setTimeout(() => document.getElementById('gcNewOtherName')?.focus(), 20);
+      }
+    }
+
+    async function createOtherMemoryFile() {
+      if (!ui.memoryAgentId) return;
+      const inp = document.getElementById('gcNewOtherName');
+      const raw = (inp?.value || '').trim();
+      if (!raw) {
+        toast('请输入主题文件名（如 dessert.txt）', 'warning');
+        return;
+      }
+      const cleanStem = raw.replace(/\.txt$/i, '').replace(/[\\/:*?"<>|]/g, '_');
+      const relPath = `others/${cleanStem}.txt`;
+      try {
+        const res = await api(`/api/chat/memories/${encodeURIComponent(ui.memoryAgentId)}`, {
+          method: 'PUT',
+          body: JSON.stringify({ relPath, content: `# 主题记忆 (${relPath})\n\n` }),
+        });
+        ui.memorySnapshot = res.memory || null;
+        ui.memoryTarget = relPath;
+        ui.newOtherOpen = false;
+        ui.memoryDirty = false;
+        const room = getActiveRoom();
+        const old = document.getElementById('gcMemoryDrawer');
+        if (old && room) old.outerHTML = renderMemoryDrawerHtml(room);
+        toast(`已新建 ${relPath}`, 'success');
+      } catch (err) {
+        toast(err.message || '新建记忆文件失败', 'error');
+      }
     }
 
     function markMemoryDirty() {
@@ -814,31 +894,35 @@
       try {
         const res = await api(`/api/chat/memories/${encodeURIComponent(ui.memoryAgentId)}`, {
           method: 'PUT',
-          body: JSON.stringify({ target: ui.memoryTarget || 'self', content: ta.value }),
+          body: JSON.stringify({ relPath: ui.memoryTarget || 'general.txt', content: ta.value }),
         });
         ui.memorySnapshot = res.memory || ui.memorySnapshot;
         ui.memoryDirty = false;
-        toast('已保存到本地 memory 文件夹', 'success');
+        const room = getActiveRoom();
+        const old = document.getElementById('gcMemoryDrawer');
+        if (old && room) old.outerHTML = renderMemoryDrawerHtml(room);
+        toast('已保存到本地 /memory/ 文件夹', 'success');
       } catch (err) {
         toast(err.message || '保存记忆失败', 'error');
       }
     }
 
-    async function clearCurrentMemory() {
+    async function clearCurrentMemory(deleteFile = false) {
       if (!ui.memoryAgentId) return;
       try {
-        const res = await api(
-          `/api/chat/memories/${encodeURIComponent(ui.memoryAgentId)}?target=${encodeURIComponent(ui.memoryTarget || 'self')}`,
-          { method: 'DELETE' }
-        );
+        const qs = `relPath=${encodeURIComponent(ui.memoryTarget || 'general.txt')}${deleteFile ? '&delete=1' : ''}`;
+        const res = await api(`/api/chat/memories/${encodeURIComponent(ui.memoryAgentId)}?${qs}`, {
+          method: 'DELETE',
+        });
         ui.memorySnapshot = res.memory || null;
+        if (deleteFile) ui.memoryTarget = 'general.txt';
         ui.memoryDirty = false;
         const room = getActiveRoom();
         const old = document.getElementById('gcMemoryDrawer');
         if (old && room) old.outerHTML = renderMemoryDrawerHtml(room);
-        toast('已重置该记忆文件', 'info');
+        toast(deleteFile ? '已删除该主题记忆文件' : '已重置该记忆文件', 'info');
       } catch (err) {
-        toast(err.message || '重置失败', 'error');
+        toast(err.message || '操作失败', 'error');
       }
     }
 
@@ -1011,6 +1095,8 @@
       toggleMemoryDrawer,
       openAgentMemory,
       selectMemoryTarget,
+      toggleNewOtherInput,
+      createOtherMemoryFile,
       markMemoryDirty,
       saveCurrentMemory,
       clearCurrentMemory,
