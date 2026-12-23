@@ -9,6 +9,7 @@ const assetFiles = [
   'web/styles.css',
   'web/ai-avatars.js',
   'web/workflow-canvas.js',
+  'web/group-chat.js',
   'web/app.js',
   'bridge/combazation-bridge.user.js',
   'bridge/extension/manifest.json',

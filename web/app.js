@@ -57,6 +57,7 @@
     x: '<path d="M18 6 6 18"/><path d="m6 6 12 12"/>',
     gitCompare: '<circle cx="18" cy="18" r="3"/><circle cx="6" cy="6" r="3"/><path d="M13 6h3a2 2 0 0 1 2 2v7"/><path d="M11 18H8a2 2 0 0 1-2-2V9"/>',
     wrench: '<path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/>',
+    messageCircle: '<path d="M7.9 20A9 9 0 1 0 4 16.1L2 22Z"/>',
   };
 
   function icon(name, sizeClass = '') {
@@ -162,6 +163,8 @@
     projects: [],
     runs: [],
     trashedRuns: [],
+    chatRooms: [],
+    chatVibePresets: [],
     pendingTasks: [],
     workspaceLocks: [],
     settings: {
@@ -413,6 +416,8 @@
     if (Array.isArray(snap.projects)) state.projects = snap.projects;
     if (Array.isArray(snap.runs)) state.runs = snap.runs;
     if (Array.isArray(snap.trashedRuns)) state.trashedRuns = snap.trashedRuns;
+    if (Array.isArray(snap.chatRooms)) state.chatRooms = snap.chatRooms;
+    if (Array.isArray(snap.chatVibePresets)) state.chatVibePresets = snap.chatVibePresets;
     if (Array.isArray(snap.pendingTasks)) state.pendingTasks = snap.pendingTasks;
     if (Array.isArray(snap.workspaceLocks)) state.workspaceLocks = snap.workspaceLocks;
     if (snap.settings) {
@@ -438,8 +443,8 @@
     ensureDefaultRoleDrafts();
     renderChrome();
     renderResumeBanner();
-    // Never interrupt typing on home or settings
-    if (state.route.page !== 'home' && state.route.page !== 'settings') {
+    // Never interrupt typing on home, settings, or group chat
+    if (state.route.page !== 'home' && state.route.page !== 'settings' && state.route.page !== 'chat') {
       renderCurrentPage();
     } else if (!document.getElementById('mainContent')?.innerHTML.trim()) {
       renderCurrentPage();
@@ -449,6 +454,10 @@
   function handleWsEvent(event, payload) {
     if (event === 'state:snapshot') {
       applySnapshot(payload);
+      return;
+    }
+    if (typeof event === 'string' && event.startsWith('chat:') && window.groupChatUI) {
+      window.groupChatUI.handleWsEvent(event, payload);
       return;
     }
     if (event === 'agents:status' && Array.isArray(payload)) {
@@ -812,7 +821,7 @@
     if (!raw) return { page: 'home', id: null };
     const [page, ...rest] = raw.split('/');
     const id = rest.length ? decodeURIComponent(rest.join('/')) : null;
-    const valid = ['home', 'run', 'delivery', 'projects', 'team', 'workflows', 'history', 'settings'];
+    const valid = ['home', 'chat', 'run', 'delivery', 'projects', 'team', 'workflows', 'history', 'settings'];
     return { page: valid.includes(page) ? page : 'home', id };
   }
 
@@ -946,8 +955,10 @@
     }
 
     const runningCount = state.runs.filter((r) => r.status === 'running').length;
+    const activeChats = (state.chatRooms || []).filter((r) => r.status?.running).length;
     const navItems = [
       { id: 'home', label: '工作台', ic: 'layout' },
+      { id: 'chat', label: 'AI 群聊', ic: 'messageCircle', badge: activeChats > 0 ? '热聊中' : '' },
       { id: 'projects', label: '项目管理', ic: 'folder' },
       { id: 'team', label: 'AI 团队', ic: 'users' },
       { id: 'workflows', label: '工作流', ic: 'workflow' },
@@ -1089,6 +1100,7 @@
     if (titleEl) {
       const titles = {
         home: '工作台',
+        chat: 'AI 群聊',
         projects: '项目管理',
         team: 'AI 团队',
         workflows: '工作流',
@@ -1161,6 +1173,11 @@
     switch (state.route.page) {
       case 'home':
         main.innerHTML = renderHomeView();
+        break;
+      case 'chat':
+        main.innerHTML = window.groupChatUI
+          ? window.groupChatUI.renderView(state.route.id)
+          : '<div class="page-container muted">群聊模块加载中...</div>';
         break;
       case 'run':
         main.innerHTML = renderRunView(state.route.id);
@@ -9587,6 +9604,26 @@
         },
         onUseInHome: (savedId) => {
           window.appUI.usePipelineInHome(savedId);
+        },
+      });
+    }
+    if (typeof window.createGroupChatController === 'function') {
+      window.groupChatUI = window.createGroupChatController({
+        api,
+        getAgents: () => state.agents,
+        getRooms: () => state.chatRooms,
+        setRooms: (next) => {
+          state.chatRooms = Array.isArray(next) ? next : [];
+        },
+        getVibePresets: () => state.chatVibePresets,
+        toast: showToast,
+        openModal,
+        closeModal,
+        onOpenFolder: (dirPath) => {
+          void window.appUI.openLocalFolder(dirPath);
+        },
+        onNavBadgeUpdate: () => {
+          renderChrome();
         },
       });
     }

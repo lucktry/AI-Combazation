@@ -73,6 +73,11 @@ import {
   validateRawPipelineInput,
 } from './pipeline-engine';
 import {
+  CHAT_VIBE_PRESETS,
+  GroupChatManager,
+  type ChatVibeId,
+} from './group-chat';
+import {
   createNativeFolderPicker,
   verifyLocalInteractiveRequest,
 } from './native-folder-picker';
@@ -646,6 +651,7 @@ export async function startServer(
 ): Promise<ServerInstance> {
   const uiClients = new Set<WebSocket>();
   const nativeFolderPicker = createNativeFolderPicker();
+  let groupChat: GroupChatManager;
   const uiWss = new WebSocketServer({ noServer: true });
   const bridgeWss = new WebSocketServer({ noServer: true });
 
@@ -682,6 +688,10 @@ export async function startServer(
   hub.on('run:attention', onRunAttention);
   hub.on('workspace:locks', onWorkspaceLocks);
 
+  groupChat = new GroupChatManager(hub, (event, payload) => {
+    broadcastUi(event, payload);
+  });
+
   const buildStateSnapshot = (reqHost?: string) => {
     const actualAddress = httpServer.address();
     const actualPort =
@@ -702,6 +712,8 @@ export async function startServer(
       workspaceLocks: hub.getWorkspaceLocks(),
       runs: hub.store.listRuns(50),
       trashedRuns: hub.store.listRuns(100, { onlyDeleted: true }),
+      chatRooms: groupChat.listRooms(),
+      chatVibePresets: CHAT_VIBE_PRESETS,
       clipboardCandidate: hub.getLatestClipboardCandidate(),
       serverInfo: {
         url: baseUrl,
@@ -867,6 +879,11 @@ export async function startServer(
       if (method === 'GET' && pathname === '/workflow-canvas.js') {
         const js = getAssetText('web/workflow-canvas.js');
         if (!js) return sendText(res, 404, 'web/workflow-canvas.js not found');
+        return sendText(res, 200, js, 'application/javascript; charset=utf-8');
+      }
+      if (method === 'GET' && pathname === '/group-chat.js') {
+        const js = getAssetText('web/group-chat.js');
+        if (!js) return sendText(res, 404, 'web/group-chat.js not found');
         return sendText(res, 200, js, 'application/javascript; charset=utf-8');
       }
       if (method === 'GET' && pathname === '/bridge/combazation-bridge.user.js') {
@@ -3080,6 +3097,116 @@ export async function startServer(
         });
       }
 
+      // AI Group Chat Rooms & Per-AI Memory Folders
+      if (method === 'GET' && pathname === '/api/chat/rooms') {
+        return sendJson(res, 200, {
+          rooms: groupChat.listRooms(),
+          vibePresets: CHAT_VIBE_PRESETS,
+        });
+      }
+
+      if (method === 'POST' && pathname === '/api/chat/rooms') {
+        const body = await readJsonBody<{
+          name?: string;
+          topic?: string;
+          vibe?: ChatVibeId;
+          customVibePrompt?: string;
+          userNickname?: string;
+          memberIds?: string[];
+          burstLimit?: number;
+        }>(req);
+        const room = groupChat.createRoom(body);
+        return sendJson(res, 201, { room });
+      }
+
+      const chatRoomActionMatch = pathname.match(/^\/api\/chat\/rooms\/([^/]+)\/(messages|start|stop|clear)$/);
+      if (chatRoomActionMatch && method === 'POST') {
+        const roomId = decodeURIComponent(chatRoomActionMatch[1]);
+        const action = chatRoomActionMatch[2];
+        if (action === 'messages') {
+          const body = await readJsonBody<{
+            content?: string;
+            mentions?: string[];
+            autoContinue?: boolean;
+            replyCount?: number;
+          }>(req);
+          const result = groupChat.postUserMessage(roomId, {
+            content: body.content || '',
+            mentions: body.mentions,
+            autoContinue: body.autoContinue,
+            replyCount: body.replyCount,
+          });
+          return sendJson(res, 201, result);
+        }
+        if (action === 'start') {
+          const body = await readJsonBody<{
+            count?: number;
+            topic?: string;
+            priorityAgentIds?: string[];
+          }>(req);
+          const status = groupChat.startBurst(roomId, body);
+          return sendJson(res, 200, { status });
+        }
+        if (action === 'stop') {
+          const status = groupChat.stopBurst(roomId);
+          return sendJson(res, 200, { status });
+        }
+        if (action === 'clear') {
+          const room = groupChat.clearRoomMessages(roomId);
+          return sendJson(res, 200, { room });
+        }
+      }
+
+      const chatRoomIdMatch = pathname.match(/^\/api\/chat\/rooms\/([^/]+)$/);
+      if (chatRoomIdMatch) {
+        const roomId = decodeURIComponent(chatRoomIdMatch[1]);
+        if (method === 'GET') {
+          const room = groupChat.getRoom(roomId);
+          if (!room) return sendJson(res, 404, { error: `群聊房间「${roomId}」不存在` });
+          return sendJson(res, 200, { room });
+        }
+        if (method === 'PUT') {
+          const body = await readJsonBody<{
+            name?: string;
+            topic?: string;
+            vibe?: ChatVibeId;
+            customVibePrompt?: string;
+            userNickname?: string;
+            memberIds?: string[];
+            burstLimit?: number;
+          }>(req);
+          const room = groupChat.updateRoom(roomId, body);
+          return sendJson(res, 200, { room });
+        }
+        if (method === 'DELETE') {
+          groupChat.deleteRoom(roomId);
+          return sendJson(res, 200, { ok: true, roomId });
+        }
+      }
+
+      const chatMemMatch = pathname.match(/^\/api\/chat\/memories\/([^/]+)$/);
+      if (chatMemMatch) {
+        const agentId = decodeURIComponent(chatMemMatch[1]);
+        if (method === 'GET') {
+          const memory = groupChat.getAgentMemorySnapshot(agentId);
+          return sendJson(res, 200, { memory });
+        }
+        if (method === 'PUT') {
+          const body = await readJsonBody<{ target?: string; content?: string }>(req);
+          const memory = groupChat.saveAgentMemoryFile(
+            agentId,
+            body.target || 'self',
+            typeof body.content === 'string' ? body.content : ''
+          );
+          return sendJson(res, 200, { memory });
+        }
+        if (method === 'DELETE') {
+          const target = reqUrl.searchParams.get('target') || 'self';
+          const memory = groupChat.clearAgentMemoryFile(agentId, target);
+          return sendJson(res, 200, { memory });
+        }
+      }
+
       // Settings
       if (method === 'PUT' && pathname === '/api/settings') {
         const body = await readJsonBody<Partial<AppSettings>>(req);
@@ -3166,6 +3293,7 @@ export async function startServer(
     url,
     close: async () => {
       nativeFolderPicker.dispose();
+      groupChat.dispose();
       hub.off('run:updated', onRunUpdated);
       hub.off('run:log', onRunLog);
       hub.off('message:created', onMessageCreated);
