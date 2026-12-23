@@ -5544,18 +5544,20 @@
         </div>
       `;
     } else if (f.adapter === 'mcp') {
-      const mcpTargetId = (f.id || 'claude-code-local').trim() || 'claude-code-local';
+      const isAntigravityMember = /antigravity|gemini/i.test(`${f.id || ''} ${f.name || ''} ${f.systemPrompt || ''}`);
+      const mcpTargetId = (f.id || (isAntigravityMember ? 'gemini-hydrogen' : 'claude-code-local')).trim() || 'gemini-hydrogen';
       channelSectionHtml = `
         <div class="detect-status-bar" style="flex-direction:column;align-items:stretch;gap:8px;">
           <div>
             <div style="display:flex;align-items:center;gap:7px;">
               <span class="dot ${agClient?.installed || claudeDesktop?.installed ? 'dot-success' : 'dot-warning'}"></span>
-              <strong>通用 MCP 通道（支持 Claude 桌面版 / Antigravity / 外部客户端）</strong>
+              <strong>通用 MCP 通道（支持 Antigravity / Claude 桌面版 / 外部客户端）</strong>
             </div>
             <div class="muted" style="font-size:12px;margin-top:3px;">实际授权与登录状态由外部客户端自己管理，Hub 只合并 <code>mcpServers.ai-combazation</code>（自动备份原文件，绝不读取登录凭据）。</div>
           </div>
           <div style="display:flex;gap:6px;flex-wrap:wrap;">
-            <button type="button" class="btn btn-primary btn-xs" onclick="window.appUI.writeClaudeDesktopMcp('desktop_global', ${jsArg(mcpTargetId)})">一键写入 Claude 桌面版全局配置</button>
+            <button type="button" class="btn ${isAntigravityMember ? 'btn-primary' : 'btn-secondary'} btn-xs" onclick="window.appUI.writeAntigravityMcp(${jsArg(mcpTargetId)})">一键写入 Antigravity 全局配置</button>
+            <button type="button" class="btn ${isAntigravityMember ? 'btn-secondary' : 'btn-primary'} btn-xs" onclick="window.appUI.writeClaudeDesktopMcp('desktop_global', ${jsArg(mcpTargetId)})">一键写入 Claude 桌面版全局配置</button>
             <button type="button" class="btn btn-secondary btn-xs" onclick="window.appUI.writeClaudeDesktopMcp('project_mcp', ${jsArg(mcpTargetId)})">写入当前项目 .mcp.json</button>
             <button type="button" class="btn btn-secondary btn-xs" onclick="window.appUI.copyClaudeMcpJson(${jsArg(mcpTargetId)})">${icon('copy', 'svg-icon-sm')}<span>复制 MCP JSON</span></button>
           </div>
@@ -8126,6 +8128,21 @@
         showToast('已复制共享文件接力接入引导（--relay-cli）', 'success');
       } catch (err) {
         showToast(`获取接入引导失败：${err.message}`, 'error');
+      }
+    },
+
+    async writeAntigravityMcp(explicitAgentId = '') {
+      const f = state.agentForm;
+      const agentId = (explicitAgentId || f?.id || 'gemini-hydrogen').trim() || 'gemini-hydrogen';
+      try {
+        const res = await api('/api/clients/antigravity/mcp-config', {
+          method: 'POST',
+          body: JSON.stringify({ agentId }),
+        });
+        await refreshStateSilent();
+        showToast(res.message || '已写入 Antigravity MCP 配置', 'success');
+      } catch (err) {
+        showToast(`写入失败：${err.message}`, 'error');
       }
     },
 

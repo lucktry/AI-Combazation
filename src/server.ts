@@ -26,6 +26,7 @@ import {
   detectCodex,
   detectDeepSeekHarness,
   inspectClaudeDesktopMcpConfig,
+  writeAntigravityMcpConfig,
   writeClaudeDesktopMcpConfig,
 } from './detector';
 import {
@@ -1038,6 +1039,24 @@ export async function startServer(
           agentId,
           target,
           projectDir: body.projectDir,
+          overrideConfigPath: body.overrideConfigPath,
+        });
+        await hub.refreshDetectedClients();
+        broadcastUi('state:snapshot', buildStateSnapshot(req.headers.host));
+        return sendJson(res, 200, result);
+      }
+
+      if (method === 'POST' && pathname === '/api/clients/antigravity/mcp-config') {
+        const body = await readJsonBody<{
+          agentId?: string;
+          overrideConfigPath?: string;
+        }>(req);
+        const agentId = (body.agentId || 'gemini-hydrogen').trim() || 'gemini-hydrogen';
+        const hostHeader = req.headers.host || `${options.host}:${options.port}`;
+        const hubUrl = `http://${hostHeader}`;
+        const result = writeAntigravityMcpConfig({
+          hubUrl,
+          agentId,
           overrideConfigPath: body.overrideConfigPath,
         });
         await hub.refreshDetectedClients();

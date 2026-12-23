@@ -1003,6 +1003,33 @@ process.stdin.on('end', () => {
       const projJson = JSON.parse(fs.readFileSync(projMcp, 'utf8'));
       assert.ok(projJson.mcpServers['ai-combazation'].args.includes('--mcp-stdio'));
       assert.ok(projJson.mcpServers['ai-combazation'].args.includes('--no-auto-start'));
+
+      // Antigravity mcp_config.json safe merge, backup, & invalid JSON rejection
+      const agyCfgPath = path.join(path.dirname(cfgPath), 'agy_mcp_config.json');
+      fs.writeFileSync(
+        agyCfgPath,
+        JSON.stringify({ mcpServers: { existingAgy: { command: 'node', args: ['a.js'] } } }, null, 2),
+        'utf8'
+      );
+      const writeAgy = await apiJson(baseUrl, '/api/clients/antigravity/mcp-config', {
+        method: 'POST',
+        body: JSON.stringify({ agentId: 'gemini-custom-test', overrideConfigPath: agyCfgPath }),
+      });
+      assert.equal(writeAgy.status, 200, JSON.stringify(writeAgy.data));
+      assert.equal(writeAgy.data.ok, true);
+      assert.ok(writeAgy.data.backupPath && fs.existsSync(writeAgy.data.backupPath), 'must create .bak-* backup for Antigravity');
+      const agyMerged = JSON.parse(fs.readFileSync(agyCfgPath, 'utf8'));
+      assert.ok(agyMerged.mcpServers.existingAgy, 'must preserve existing Antigravity mcpServers');
+      assert.ok(agyMerged.mcpServers['ai-combazation'].args.includes('--agent'));
+      assert.ok(agyMerged.mcpServers['ai-combazation'].args.includes('gemini-custom-test'));
+
+      fs.writeFileSync(agyCfgPath, '[invalid', 'utf8');
+      const badAgy = await apiJson(baseUrl, '/api/clients/antigravity/mcp-config', {
+        method: 'POST',
+        body: JSON.stringify({ agentId: 'gemini-custom-test', overrideConfigPath: agyCfgPath }),
+      });
+      assert.equal(badAgy.status, 400);
+      assert.equal(fs.readFileSync(agyCfgPath, 'utf8'), '[invalid', 'corrupt Antigravity config must stay untouched');
     } finally {
       await stopHub(proc);
       rmDirSafe(dataDir);

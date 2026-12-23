@@ -649,6 +649,68 @@ export function writeClaudeDesktopMcpConfig(options: {
   return { ok: true, targetPath, backupPath, entry, snippet, message };
 }
 
+export function writeAntigravityMcpConfig(options: {
+  hubUrl: string;
+  agentId: string;
+  overrideConfigPath?: string;
+}): {
+  ok: true;
+  targetPath: string;
+  backupPath?: string;
+  entry: { command: string; args: string[] };
+  snippet: string;
+  message: string;
+} {
+  const safeAgentId = (options.agentId || 'gemini-hydrogen').trim() || 'gemini-hydrogen';
+  const safeHubUrl = (options.hubUrl || 'http://127.0.0.1:18765').trim().replace(/\/+$/, '');
+  const targetPath = options.overrideConfigPath
+    ? path.resolve(options.overrideConfigPath)
+    : path.join(os.homedir(), '.gemini', 'config', 'mcp_config.json');
+
+  let currentObj: { mcpServers?: Record<string, unknown>; [k: string]: unknown } = {};
+  let backupPath: string | undefined;
+
+  if (fs.existsSync(targetPath)) {
+    const raw = fs.readFileSync(targetPath, 'utf8').trim();
+    if (raw) {
+      try {
+        const parsed = JSON.parse(raw);
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          throw new Error('Root JSON must be an object');
+        }
+        currentObj = parsed as typeof currentObj;
+      } catch {
+        throw new ValidationError(
+          `现有配置文件不是合法 JSON，已拒绝覆盖以保护原数据：${targetPath}`,
+          400,
+          'invalid_mcp_json'
+        );
+      }
+      const ts = new Date().toISOString().replace(/[:.]/g, '-');
+      backupPath = `${targetPath}.bak-${ts}.json`;
+      fs.writeFileSync(backupPath, raw, 'utf8');
+    }
+  } else {
+    fs.mkdirSync(path.dirname(targetPath), { recursive: true });
+  }
+
+  const entry = buildClaudeMcpEntry(safeHubUrl, safeAgentId);
+  currentObj.mcpServers =
+    currentObj.mcpServers && typeof currentObj.mcpServers === 'object' && !Array.isArray(currentObj.mcpServers)
+      ? currentObj.mcpServers
+      : {};
+  currentObj.mcpServers['ai-combazation'] = entry;
+
+  const tmpPath = `${targetPath}.tmp-${process.pid}-${Date.now()}`;
+  fs.writeFileSync(tmpPath, JSON.stringify(currentObj, null, 2) + '\n', 'utf8');
+  fs.renameSync(tmpPath, targetPath);
+
+  const snippet = JSON.stringify({ mcpServers: { 'ai-combazation': entry } }, null, 2);
+  const message = `已写入 Antigravity 全局配置 ${targetPath}（已自动备份原文件），请在 Antigravity 中重新加载 MCP 服务即可生效。`;
+
+  return { ok: true, targetPath, backupPath, entry, snippet, message };
+}
+
 export async function detectClaudeDesktop(): Promise<DetectedClientInfo> {
   const checkedAt = new Date().toISOString();
   const candidates: string[] = [];
@@ -857,32 +919,13 @@ export async function applyOneClickClientConfig(
   });
 
   if (options.writeAntigravityMcpFile) {
-    const mcpPath = path.join(os.homedir(), '.gemini', 'config', 'mcp_config.json');
-    fs.mkdirSync(path.dirname(mcpPath), { recursive: true });
-    let currentObj: { mcpServers?: Record<string, unknown>; [k: string]: unknown } = {};
-    if (fs.existsSync(mcpPath)) {
-      const raw = fs.readFileSync(mcpPath, 'utf8').trim();
-      if (raw) {
-        try {
-          currentObj = JSON.parse(raw) as typeof currentObj;
-        } catch {
-          throw new Error(`现有 ${mcpPath} 不是合法 JSON，请手动检查后再写入。`);
-        }
-      }
-    }
-    const isSea = process.env.AI_COMBAZATION_SEA === '1';
-    const command = process.execPath;
-    const baseArgs = isSea ? [] : [path.resolve(process.argv[1] || 'dist/bundle.cjs')];
-    const hubUrl = options.hubUrl || 'http://127.0.0.1:18765';
-    currentObj.mcpServers = currentObj.mcpServers || {};
-    currentObj.mcpServers['ai-combazation'] = {
-      command,
-      args: [...baseArgs, '--mcp-stdio', '--hub', hubUrl, '--agent', updated.id],
-    };
-    fs.writeFileSync(mcpPath, JSON.stringify(currentObj, null, 2), 'utf8');
+    const wrote = writeAntigravityMcpConfig({
+      hubUrl: options.hubUrl || 'http://127.0.0.1:18765',
+      agentId: updated.id,
+    });
     return {
       ok: true,
-      message: `已将 ai-combazation 写入 ${mcpPath}，请在 Antigravity 中重新加载 MCP 服务即可生效。`,
+      message: wrote.message,
       agent: updated,
       client: await detectAntigravity(hub),
     };
