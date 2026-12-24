@@ -1839,6 +1839,7 @@
               </div>
               <div style="display:flex;gap:8px;">
                 <input id="contextFileInput" type="text" class="input input-sm" style="flex:1;" placeholder="输入项目相对路径或绝对路径（如 src/game.js），回车添加" onkeydown="if(event.key==='Enter'){event.preventDefault();window.appUI.addContextFile();}" />
+                <button type="button" data-folder-pick-btn class="btn btn-secondary btn-sm" onclick="window.appUI.openContextFilePicker()">选择文档</button>
                 <button class="btn btn-secondary btn-sm" onclick="window.appUI.addContextFile()">添加</button>
               </div>
             </div>
@@ -2069,7 +2070,10 @@
               }
               ${
                 d.reviewScope === 'files'
-                  ? `<input type="text" class="input input-sm" placeholder="输入文件路径，逗号分隔，例如：src/auth.ts, src/server.ts" value="${escapeHtml(d.reviewFilesText)}" oninput="window.appUI.setDraft('reviewFilesText', this.value)" />`
+                  ? `<div style="display:flex;gap:8px;align-items:center;">
+                      <input type="text" class="input input-sm" style="flex:1;" placeholder="输入文件路径，逗号分隔，例如：src/auth.ts, src/server.ts" value="${escapeHtml(d.reviewFilesText)}" oninput="window.appUI.setDraft('reviewFilesText', this.value)" />
+                      <button type="button" id="reviewPickFilesBtn" data-folder-pick-btn class="btn btn-secondary btn-sm" onclick="window.appUI.openReviewFilePicker()">${icon('paperclip', 'svg-icon-sm')}<span>选择文件</span></button>
+                    </div>`
                   : ''
               }
             </div>
@@ -2083,7 +2087,7 @@
               ${
                 isGroupChatMode
                   ? ''
-                  : `<button class="btn btn-secondary btn-sm" onclick="window.appUI.toggleFilesInput()">
+                  : `<button type="button" id="pickContextFilesBtn" data-folder-pick-btn class="btn btn-secondary btn-sm" onclick="window.appUI.openContextFilePicker()">
                       ${icon('paperclip', 'svg-icon-sm')}<span>添加文件</span>
                     </button>`
               }
@@ -4977,6 +4981,115 @@
     }
   }
 
+  function normalizePickedFilePath(absPath) {
+    const raw = String(absPath || '').trim();
+    if (!raw) return '';
+    if (state.draft.workspaceMode === 'selected' && state.draft.workspacePath) {
+      const rootClean = String(state.draft.workspacePath).replace(/[\\/]+$/, '');
+      const rootCmp = rootClean.toLowerCase();
+      const rawCmp = raw.toLowerCase();
+      if (rawCmp.startsWith(rootCmp + '\\') || rawCmp.startsWith(rootCmp + '/')) {
+        return raw.slice(rootClean.length + 1).replace(/\\/g, '/');
+      }
+    }
+    return raw;
+  }
+
+  async function pickFilesUnified(purpose = 'context', startPath = '') {
+    if (folderPickerBusy) {
+      showToast('文件或目录选择窗口已打开，请先完成或关闭当前窗口', 'info');
+      return { status: 'busy' };
+    }
+    folderPickerBusy = true;
+    setFolderPickerButtonsBusy(true);
+    try {
+      const res = await fetch('/api/system/pick-files', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'ai-combazation-ui',
+        },
+        body: JSON.stringify({
+          initialDir: String(startPath || '').trim(),
+          purpose: purpose === 'review' ? 'review' : 'context',
+          multiple: true,
+        }),
+      });
+      const text = await res.text();
+      let data = null;
+      try {
+        data = JSON.parse(text);
+      } catch {
+        data = null;
+      }
+
+      if (res.status === 409 || data?.status === 'busy') {
+        showToast(data?.error || '文件或目录选择窗口已打开，请先完成或关闭当前窗口', 'info');
+        return { status: 'busy' };
+      }
+
+      if (!res.ok) {
+        showToast(`${data?.error || '原生文件窗口当前不可用，请手动输入文件路径'}${data?.code ? `（${data.code}）` : ''}`, 'warning');
+        if (purpose !== 'review') state.draft.showFilesInput = true;
+        renderCurrentPage();
+        return { status: 'fallback' };
+      }
+
+      if (data?.status === 'selected' && Array.isArray(data.paths) && data.paths.length > 0) {
+        const normalized = data.paths.map(normalizePickedFilePath).filter(Boolean);
+        let added = 0;
+        if (purpose === 'review') {
+          const existing = (state.draft.reviewFilesText || '')
+            .split(/[,，\n]/)
+            .map((s) => s.trim())
+            .filter(Boolean);
+          const seen = new Set(existing.map((s) => s.toLowerCase()));
+          for (const p of normalized) {
+            if (!seen.has(p.toLowerCase())) {
+              seen.add(p.toLowerCase());
+              existing.push(p);
+              added++;
+            }
+          }
+          state.draft.reviewFilesText = existing.join(', ');
+          writeStorage(LS.draftReviewFiles, state.draft.reviewFilesText);
+          renderCurrentPage();
+          showToast(added > 0 ? `已添加 ${added} 个审查文件` : '所选文件已在列表中', 'success');
+        } else {
+          const seen = new Set(state.draft.contextFiles.map((s) => s.toLowerCase()));
+          for (const p of normalized) {
+            if (!seen.has(p.toLowerCase())) {
+              seen.add(p.toLowerCase());
+              state.draft.contextFiles.push(p);
+              added++;
+            }
+          }
+          state.draft.showFilesInput = true;
+          renderCurrentPage();
+          showToast(added > 0 ? `已添加 ${added} 个文档` : '所选文档已在列表中', 'success');
+        }
+        return { status: 'selected', paths: normalized };
+      }
+
+      if (data?.status === 'cancelled') {
+        return { status: 'cancelled' };
+      }
+
+      showToast(`${data?.reason || '本机原生文件窗口暂不可用，请手动输入文件路径'}${data?.code ? `（${data.code}）` : ''}`, 'info');
+      if (purpose !== 'review') state.draft.showFilesInput = true;
+      renderCurrentPage();
+      return { status: 'fallback' };
+    } catch {
+      showToast('本机原生文件窗口暂不可用，请手动输入文件路径', 'warning');
+      if (purpose !== 'review') state.draft.showFilesInput = true;
+      renderCurrentPage();
+      return { status: 'fallback' };
+    } finally {
+      folderPickerBusy = false;
+      setFolderPickerButtonsBusy(false);
+    }
+  }
+
   async function openFolderPickerModal(purpose = 'select', startPath = '') {
     try {
       const qs = startPath ? `?path=${encodeURIComponent(startPath)}` : '';
@@ -6110,6 +6223,22 @@
       state.roundPopoverOpen = null;
       closeContextMenu();
       return openFolderPickerModal(purpose === 'bind' ? 'bind' : 'select', state.draft.workspacePath || '');
+    },
+
+    openContextFilePicker() {
+      const hp = document.getElementById('homePrompt');
+      if (hp) state.draft.prompt = hp.value;
+      state.roundPopoverOpen = null;
+      closeContextMenu();
+      return pickFilesUnified('context', state.draft.workspacePath || '');
+    },
+
+    openReviewFilePicker() {
+      const hp = document.getElementById('homePrompt');
+      if (hp) state.draft.prompt = hp.value;
+      state.roundPopoverOpen = null;
+      closeContextMenu();
+      return pickFilesUnified('review', state.draft.workspacePath || '');
     },
 
     toggleDirectPathInput() {

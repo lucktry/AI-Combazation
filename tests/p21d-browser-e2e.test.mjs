@@ -3323,12 +3323,20 @@ export { claimRelayHandoff, submitRelayHandoff } from ${JSON.stringify(path.join
     const shotsDir = makeTempDir('comb-p21d-pick-shots-');
     const mockCfgPath = path.join(tmpWorkRoot, 'mock-picker.json');
     const mockLogPath = path.join(tmpWorkRoot, 'mock-picker.jsonl');
+    const mockFileCfgPath = path.join(tmpWorkRoot, 'mock-file-picker.json');
+    const mockFileLogPath = path.join(tmpWorkRoot, 'mock-file-picker.jsonl');
     const trickyDir = path.join(tmpWorkRoot, "中文 项目 O'Brien & Co");
     const projDir2 = path.join(tmpWorkRoot, "项目B & '测试 目录'");
     fs.mkdirSync(trickyDir, { recursive: true });
     fs.mkdirSync(projDir2, { recursive: true });
+    fs.mkdirSync(path.join(trickyDir, 'docs'), { recursive: true });
+    const sampleDoc1 = path.join(trickyDir, 'docs', 'spec.md');
+    const sampleDoc2 = path.join(trickyDir, 'notes.txt');
+    fs.writeFileSync(sampleDoc1, '# spec\n', 'utf8');
+    fs.writeFileSync(sampleDoc2, 'notes\n', 'utf8');
 
     const setMock = (obj) => fs.writeFileSync(mockCfgPath, JSON.stringify(obj), 'utf8');
+    const setFileMock = (obj) => fs.writeFileSync(mockFileCfgPath, JSON.stringify(obj), 'utf8');
     const readMockLog = () =>
       fs.existsSync(mockLogPath)
         ? fs
@@ -3338,11 +3346,23 @@ export { claimRelayHandoff, submitRelayHandoff } from ${JSON.stringify(path.join
             .filter(Boolean)
             .map((l) => JSON.parse(l))
         : [];
+    const readFileMockLog = () =>
+      fs.existsSync(mockFileLogPath)
+        ? fs
+            .readFileSync(mockFileLogPath, 'utf8')
+            .trim()
+            .split('\n')
+            .filter(Boolean)
+            .map((l) => JSON.parse(l))
+        : [];
 
     setMock({ action: 'cancel' });
+    setFileMock({ action: 'cancel' });
     const hubProc = spawnHub(dataDir, {
       AI_COMBAZATION_MOCK_FOLDER_PICKER: mockCfgPath,
       AI_COMBAZATION_MOCK_FOLDER_PICKER_LOG: mockLogPath,
+      AI_COMBAZATION_MOCK_FILE_PICKER: mockFileCfgPath,
+      AI_COMBAZATION_MOCK_FILE_PICKER_LOG: mockFileLogPath,
     });
     const browser = new HeadlessBrowser(browserBin);
     try {
@@ -3527,6 +3547,62 @@ export { claimRelayHandoff, submitRelayHandoff } from ${JSON.stringify(path.join
       await new Promise((r) => setTimeout(r, 150));
       assert.equal((await apiJson(baseUrl, '/api/runs')).data.runs.length, 0, 'Cancelling missing-dir picker must NOT launch run');
       assert.equal(await browser.eval(`document.getElementById('modalRoot')?.classList?.contains('hidden')`), true, 'Cancelling missing-dir picker must NOT open second modal');
+
+      // 3) Native File Explorer Document Picker (/api/system/pick-files) security + UI flow
+      const optFilesRes = await fetch(`${baseUrl}/api/system/pick-files`, {
+        method: 'OPTIONS',
+        headers: { Origin: 'https://evil.example', 'Access-Control-Request-Method': 'POST' },
+      });
+      assert.equal(optFilesRes.status, 403, `pick-files OPTIONS must be 403, got ${optFilesRes.status}`);
+      assert.equal(optFilesRes.headers.get('access-control-allow-origin'), null, 'pick-files must NOT expose wildcard CORS');
+
+      const noHdrFilesRes = await fetch(`${baseUrl}/api/system/pick-files`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ purpose: 'context' }),
+      });
+      assert.equal(noHdrFilesRes.status, 403, 'pick-files without X-Requested-With must be 403');
+
+      // Switch to auto_dev_audit with trickyDir selected, click 「添加文件」 (#pickContextFilesBtn) -> relative paths normalized!
+      await browser.eval(`(async () => {
+        window.appUI.setCollabMode('auto_dev_audit');
+        await window.appUI.confirmFolderPick('select', ${JSON.stringify(trickyDir)});
+      })()`);
+      await waitUntil(
+        () => browser.eval(`(document.querySelector('.workspace-path-text')?.innerText || '') === ${JSON.stringify(trickyDir)}`),
+        'Workspace dir switched to trickyDir before picking files'
+      );
+      await browser.waitForSelector('#pickContextFilesBtn');
+      setFileMock({ action: 'select', paths: [sampleDoc1, sampleDoc2] });
+      await browser.eval(`document.getElementById('pickContextFilesBtn').click()`);
+      await waitUntil(
+        () => browser.eval(`document.body.innerText.includes('docs/spec.md') && document.body.innerText.includes('notes.txt')`),
+        'Selected files appear as normalized relative context chips'
+      );
+      assert.equal(readFileMockLog().length, 1, 'pick-files mock should be invoked once');
+
+      // Cancel preserves existing selected context chips
+      setFileMock({ action: 'cancel' });
+      await browser.eval(`document.getElementById('pickContextFilesBtn').click()`);
+      await waitUntil(() => readFileMockLog().length === 2, 'cancel call logged');
+      assert.equal(
+        await browser.eval(`document.body.innerText.includes('docs/spec.md') && document.body.innerText.includes('notes.txt')`),
+        true,
+        'Cancelling file picker must preserve existing chips'
+      );
+
+      // Read-Only Code Review -> 指定文件 -> #reviewPickFilesBtn fills reviewFilesText
+      await browser.eval(`(() => {
+        window.appUI.setCollabMode('code_review');
+        window.appUI.setDraft('reviewScope', 'files', true);
+      })()`);
+      await browser.waitForSelector('#reviewPickFilesBtn');
+      setFileMock({ action: 'select', paths: [sampleDoc1] });
+      await browser.eval(`document.getElementById('reviewPickFilesBtn').click()`);
+      await waitUntil(
+        () => browser.eval(`Array.from(document.querySelectorAll('input')).some(i => (i.value || '').includes('docs/spec.md'))`),
+        'Review file picker fills normalized path'
+      );
 
       assert.equal(browser.consoleErrors.length, 0, `Console errors: ${browser.consoleErrors.join('; ')}`);
       assert.equal(browser.pageErrors.length, 0, `Page errors: ${browser.pageErrors.join('; ')}`);

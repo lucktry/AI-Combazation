@@ -823,14 +823,16 @@ export async function startServer(
     const pathname = reqUrl.pathname;
     const method = req.method || 'GET';
 
-    if (pathname !== '/api/system/pick-folder') {
+    const isNativePickerPath =
+      pathname === '/api/system/pick-folder' || pathname === '/api/system/pick-files';
+    if (!isNativePickerPath) {
       res.setHeader('Access-Control-Allow-Origin', '*');
       res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
       res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
     }
 
     if (method === 'OPTIONS') {
-      if (pathname === '/api/system/pick-folder') {
+      if (isNativePickerPath) {
         res.writeHead(403);
         res.end();
         return;
@@ -3095,6 +3097,34 @@ export async function startServer(
         const result = await nativeFolderPicker.pickFolder({
           initialDir: typeof body.initialDir === 'string' ? body.initialDir : '',
           purpose: body.purpose === 'bind' ? 'bind' : 'select',
+        });
+        if (result.status === 'busy') {
+          return sendJson(res, 409, result);
+        }
+        return sendJson(res, 200, result);
+      }
+
+      if (method === 'POST' && pathname === '/api/system/pick-files') {
+        const guard = verifyLocalInteractiveRequest(req);
+        if (!guard.allowed) {
+          return sendJson(res, guard.statusCode, {
+            error: guard.error || '禁止触发原生文件选择窗口',
+            code: guard.code || 'forbidden',
+          });
+        }
+        const xrw = String(req.headers['x-requested-with'] || '').trim();
+        const ctype = String(req.headers['content-type'] || '').toLowerCase();
+        if (xrw !== 'ai-combazation-ui' || !ctype.includes('application/json')) {
+          return sendJson(res, 403, {
+            error: '缺少本机界面交互请求头，已拒绝触发原生文件窗口',
+            code: 'invalid_interactive_header',
+          });
+        }
+        const body = await readJsonBody<{ initialDir?: string; purpose?: string; multiple?: boolean }>(req);
+        const result = await nativeFolderPicker.pickFiles({
+          initialDir: typeof body.initialDir === 'string' ? body.initialDir : '',
+          purpose: body.purpose === 'review' ? 'review' : 'context',
+          multiple: body.multiple !== false,
         });
         if (result.status === 'busy') {
           return sendJson(res, 409, result);
