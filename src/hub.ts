@@ -14,6 +14,7 @@ import type {
   AgentRuntimeStatus,
   DetectedClientInfo,
   PendingTask,
+  RunLiveProgress,
   RunLogEntry,
   RunRecord,
   WorkspaceLockInfo,
@@ -60,6 +61,7 @@ export class Hub extends EventEmitter {
   private mcpHeartbeats: Map<string, string> = new Map();
   private pendingTasks: Map<string, PendingTaskEntry> = new Map();
   private runControls: Map<string, RunControl> = new Map();
+  private runLiveProgress: Map<string, RunLiveProgress> = new Map();
   private detectedClients: DetectedClientInfo[] = [];
   private verifiedAgents: Map<string, { verifiedAt: string; detail?: string }> = new Map();
   private agentLastErrors: Map<string, { at: string; message: string }> = new Map();
@@ -141,6 +143,25 @@ export class Hub extends EventEmitter {
     this.store.saveRun(run);
     this.emit('run:log', full);
     return full;
+  }
+
+  setRunLiveProgress(progress: RunLiveProgress): void {
+    const copy: RunLiveProgress = { ...progress };
+    this.runLiveProgress.set(progress.runId, copy);
+    this.emit('run:progress', copy);
+  }
+
+  getRunLiveProgress(runId: string): RunLiveProgress | undefined {
+    const entry = this.runLiveProgress.get(runId);
+    return entry ? { ...entry } : undefined;
+  }
+
+  getAllRunLiveProgress(): Record<string, RunLiveProgress> {
+    const out: Record<string, RunLiveProgress> = {};
+    for (const [k, v] of this.runLiveProgress.entries()) {
+      out[k] = { ...v };
+    }
+    return out;
   }
 
   isShuttingDown(): boolean {
@@ -1050,6 +1071,15 @@ export class Hub extends EventEmitter {
       run.stateRevision = (run.stateRevision ?? 0) + 1;
       run.updatedAt = new Date().toISOString();
       this.store.saveRun(run);
+      const prevProgress = this.runLiveProgress.get(runId);
+      if (prevProgress && !['completed', 'failed', 'aborted'].includes(prevProgress.phase)) {
+        this.setRunLiveProgress({
+          ...prevProgress,
+          phase: 'aborted',
+          updatedAt: run.updatedAt,
+          lastEventText: '任务已中止',
+        });
+      }
       this.emit('run:updated', run);
       return true;
     }

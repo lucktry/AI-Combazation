@@ -620,6 +620,34 @@ export type RunStatus =
   | 'failed'
   | 'aborted';
 
+export type RunProgressPhase =
+  | 'sending'
+  | 'waiting_first_token'
+  | 'streaming'
+  | 'tool_running'
+  | 'completed'
+  | 'failed'
+  | 'aborted';
+
+export interface RunLiveProgress {
+  runId: string;
+  stepId: string;
+  round: number;
+  agentId: string;
+  agentName: string;
+  phase: RunProgressPhase;
+  toolRound?: number;
+  streaming: boolean;
+  startedAt: string;
+  firstTokenAt?: string;
+  updatedAt: string;
+  lastEventText: string;
+  answerPreview?: string;
+  reasoningSummary?: string;
+  reasoningSource?: 'provider_summary';
+  toolActivity?: string;
+}
+
 export interface RunLogEntry {
   id: string;
   runId: string;

@@ -674,6 +674,7 @@ export async function startServer(
 
   const onRunUpdated = (run: unknown) => broadcastUi('run:updated', run);
   const onRunLog = (log: unknown) => broadcastUi('run:log', log);
+  const onRunProgress = (progress: unknown) => broadcastUi('run:progress', progress);
   const onMessageCreated = (data: unknown) => broadcastUi('message:created', data);
   const onTaskCreated = (task: unknown) => broadcastUi('task:created', task);
   const onTaskUpdated = (task: unknown) => broadcastUi('task:updated', task);
@@ -686,6 +687,7 @@ export async function startServer(
 
   hub.on('run:updated', onRunUpdated);
   hub.on('run:log', onRunLog);
+  hub.on('run:progress', onRunProgress);
   hub.on('message:created', onMessageCreated);
   hub.on('task:created', onTaskCreated);
   hub.on('task:updated', onTaskUpdated);
@@ -720,6 +722,7 @@ export async function startServer(
       workspaceLocks: hub.getWorkspaceLocks(),
       runs: hub.store.listRuns(50),
       trashedRuns: hub.store.listRuns(100, { onlyDeleted: true }),
+      liveProgressMap: hub.getAllRunLiveProgress(),
       chatRooms: groupChat.listRooms(),
       chatVibePresets: CHAT_VIBE_PRESETS,
       clipboardCandidate: hub.getLatestClipboardCandidate(),
@@ -2492,7 +2495,10 @@ export async function startServer(
         const runId = decodeURIComponent(runMatch[1]);
         const run = hub.store.getRun(runId);
         if (!run) return sendJson(res, 404, { error: 'Run not found' });
-        return sendJson(res, 200, { run: sanitizeRunForClient(run) });
+        return sendJson(res, 200, {
+          run: sanitizeRunForClient(run),
+          liveProgress: hub.getRunLiveProgress(runId) || null,
+        });
       }
 
       if (runMatch && method === 'PATCH') {
@@ -3382,6 +3388,7 @@ export async function startServer(
       groupChat.dispose();
       hub.off('run:updated', onRunUpdated);
       hub.off('run:log', onRunLog);
+      hub.off('run:progress', onRunProgress);
       hub.off('message:created', onMessageCreated);
       hub.off('task:created', onTaskCreated);
       hub.off('task:updated', onTaskUpdated);

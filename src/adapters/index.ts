@@ -25,21 +25,78 @@ export async function dispatchToAgent(
           systemPrompt: applyPersonaToSystemPrompt(agent.systemPrompt || '', agent, 'workflow'),
         };
 
+  const startedAt = new Date().toISOString();
+  const effectiveCtx: AdapterContext =
+    ctx.fromAgentId === 'group-chat' || ctx.onProgress
+      ? ctx
+      : {
+          ...ctx,
+          onProgress: (update) => {
+            const existingRun = hub.store.getRun(ctx.runId);
+            const prev = hub.getRunLiveProgress(ctx.runId);
+            const now = new Date().toISOString();
+            const isSameCall =
+              prev &&
+              prev.stepId === ctx.stepId &&
+              prev.agentId === effectiveAgent.id &&
+              prev.startedAt === startedAt;
+            hub.setRunLiveProgress({
+              runId: ctx.runId,
+              stepId: ctx.stepId,
+              round: existingRun?.round || 1,
+              agentId: effectiveAgent.id,
+              agentName: effectiveAgent.name,
+              phase: update.phase,
+              toolRound: update.toolRound ?? (isSameCall ? prev.toolRound : undefined),
+              streaming:
+                update.streaming !== undefined
+                  ? update.streaming
+                  : isSameCall
+                    ? prev.streaming
+                    : false,
+              startedAt,
+              firstTokenAt: update.firstTokenAt ?? (isSameCall ? prev.firstTokenAt : undefined),
+              updatedAt: now,
+              lastEventText: update.lastEventText,
+              answerPreview:
+                update.answerPreview !== undefined
+                  ? update.answerPreview
+                  : isSameCall
+                    ? prev.answerPreview
+                    : undefined,
+              reasoningSummary:
+                update.reasoningSummary !== undefined
+                  ? update.reasoningSummary
+                  : isSameCall
+                    ? prev.reasoningSummary
+                    : undefined,
+              reasoningSource:
+                update.reasoningSource ?? (isSameCall ? prev.reasoningSource : undefined),
+              toolActivity:
+                update.toolActivity !== undefined
+                  ? update.toolActivity
+                  : isSameCall
+                    ? prev.toolActivity
+                    : undefined,
+            });
+          },
+        };
+
   switch (effectiveAgent.adapter) {
     case 'api':
-      return runApiAdapter(effectiveAgent, prompt, ctx);
+      return runApiAdapter(effectiveAgent, prompt, effectiveCtx);
     case 'cli':
-      return runCliAdapter(effectiveAgent, prompt, ctx);
+      return runCliAdapter(effectiveAgent, prompt, effectiveCtx);
     case 'mcp':
-      return runMcpAdapter(hub, effectiveAgent, prompt, ctx);
+      return runMcpAdapter(hub, effectiveAgent, prompt, effectiveCtx);
     case 'web_bridge':
-      return runWebBridgeAdapter(hub, effectiveAgent, prompt, ctx);
+      return runWebBridgeAdapter(hub, effectiveAgent, prompt, effectiveCtx);
     case 'clipboard_relay':
-      return runClipboardRelayAdapter(hub, effectiveAgent, prompt, ctx);
+      return runClipboardRelayAdapter(hub, effectiveAgent, prompt, effectiveCtx);
     case 'folder_bridge':
-      return runFolderBridgeAdapter(hub, effectiveAgent, prompt, ctx);
+      return runFolderBridgeAdapter(hub, effectiveAgent, prompt, effectiveCtx);
     case 'file_relay':
-      return runFileRelayAdapter(hub, effectiveAgent, prompt, ctx);
+      return runFileRelayAdapter(hub, effectiveAgent, prompt, effectiveCtx);
     case 'desktop_ui':
       throw new Error(
         `Agent "${effectiveAgent.name}" 使用的是预留备用通道 desktop_ui（桌面模拟尚未启用），请改用原生 CLI、Browser Bridge 或剪贴板中继。`

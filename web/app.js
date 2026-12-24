@@ -199,6 +199,8 @@
     previewViewport: 'desktop',
     testingAgents: new Set(),
     workspaceCache: new Map(), // runId -> workspace API response
+    liveProgressByRun: new Map(), // runId -> RunLiveProgress
+    runReasoningExpanded: new Set(), // runIds whose reasoning summary <details> is open
     pathStatus: null,
     showDirectPathInput: false,
     roundPopoverOpen: null, // 'dev' | 'final' | null
@@ -426,6 +428,9 @@
     if (Array.isArray(snap.projects)) state.projects = snap.projects;
     if (Array.isArray(snap.runs)) state.runs = snap.runs;
     if (Array.isArray(snap.trashedRuns)) state.trashedRuns = snap.trashedRuns;
+    if (snap.liveProgressMap && typeof snap.liveProgressMap === 'object') {
+      state.liveProgressByRun = new Map(Object.entries(snap.liveProgressMap));
+    }
     if (Array.isArray(snap.chatRooms)) state.chatRooms = snap.chatRooms;
     if (Array.isArray(snap.chatVibePresets)) state.chatVibePresets = snap.chatVibePresets;
     if (Array.isArray(snap.pendingTasks)) state.pendingTasks = snap.pendingTasks;
@@ -511,8 +516,17 @@
         }
         renderCurrentPage();
         renderRightInspector();
+        ensureLiveProgressTicker();
       } else if (state.route.page === 'history') {
         renderCurrentPage();
+      }
+      return;
+    }
+    if (event === 'run:progress' && payload && payload.runId) {
+      state.liveProgressByRun.set(payload.runId, payload);
+      if (state.route.page === 'run' && state.route.id === payload.runId) {
+        patchRunLiveProgressPanel(payload.runId);
+        ensureLiveProgressTicker();
       }
       return;
     }
@@ -524,7 +538,7 @@
           run.logs.push(payload);
         }
         if (state.route.page === 'run' && state.route.id === payload.runId) {
-          renderCurrentPage();
+          patchRunActivityListOnly(run);
           renderRightInspector();
         }
       }
@@ -852,6 +866,9 @@
     if ((state.route.page === 'run' || state.route.page === 'delivery') && state.route.id) {
       void fetchRunWorkspace(state.route.id, false);
     }
+    if (state.route.page === 'run' && state.route.id) {
+      void hydrateRunLiveProgress(state.route.id);
+    }
     // Hide inspector on non-run/delivery pages
     if (state.route.page !== 'run' && state.route.page !== 'delivery') {
       state.inspectorOpen = false;
@@ -859,6 +876,7 @@
     renderChrome();
     renderCurrentPage();
     renderRightInspector();
+    ensureLiveProgressTicker();
     window.scrollTo({ top: 0, behavior: 'instant' });
   }
 
@@ -2404,6 +2422,222 @@
     return stages;
   }
 
+  let liveProgressTicker = null;
+
+  const LIVE_PHASE_META = {
+    sending: { label: '正在发送请求', badge: 'badge-primary', dot: 'dot-primary' },
+    waiting_first_token: { label: '等待首个响应', badge: 'badge-warning', dot: 'dot-warning' },
+    streaming: { label: '正在接收', badge: 'badge-primary', dot: 'dot-primary' },
+    tool_running: { label: '执行工具', badge: 'badge-purple', dot: 'dot-primary' },
+    completed: { label: '已完成', badge: 'badge-success', dot: 'dot-success' },
+    failed: { label: '失败', badge: 'badge-danger', dot: 'dot-danger' },
+    aborted: { label: '已中止', badge: 'badge-muted', dot: 'dot-muted' },
+  };
+
+  function getLiveProgressElapsedText(run, progress) {
+    const isTerminal =
+      progress && ['completed', 'failed', 'aborted'].includes(progress.phase);
+    const startRaw = progress?.startedAt || run?.createdAt || '';
+    const startMs = Date.parse(startRaw);
+    if (!Number.isFinite(startMs)) return '0 秒';
+    const endMs = isTerminal
+      ? Date.parse(progress?.updatedAt || run?.updatedAt || '') || Date.now()
+      : Date.now();
+    return formatDuration(Math.max(0, endMs - startMs));
+  }
+
+  function buildLiveProgressInnerHtml(run, progress) {
+    const isRunActive =
+      run && (run.status === 'running' || run.status === 'paused' || run.status === 'waiting_input');
+    if (!progress && !isRunActive) return '';
+
+    const effective = progress || {
+      runId: run.id,
+      round: run.round || 1,
+      agentName: '执行成员',
+      phase: run.status === 'paused' ? 'waiting_first_token' : 'sending',
+      streaming: false,
+      startedAt: run.createdAt,
+      updatedAt: run.updatedAt || run.createdAt,
+      lastEventText: '任务已启动，正在等待 AI 执行动态...',
+    };
+    const meta = LIVE_PHASE_META[effective.phase] || LIVE_PHASE_META.sending;
+    const elapsedText = getLiveProgressElapsedText(run, progress);
+    const isActivePhase =
+      !['completed', 'failed', 'aborted'].includes(effective.phase) && isRunActive;
+    const streamBadge = progress
+      ? progress.streaming
+        ? '<span class="badge badge-primary live-chip">流式 SSE</span>'
+        : '<span class="badge badge-muted live-chip">非流式响应</span>'
+      : '';
+    const roundChip = `<span class="badge badge-muted live-chip">第 ${Number(effective.round || run.round || 1)} 轮${
+      effective.toolRound ? ` · 工具第 ${Number(effective.toolRound)} 轮` : ''
+    }</span>`;
+    const memberLabel = effective.agentName || getAgent(effective.agentId)?.name || 'AI 成员';
+    const summaryText = effective.reasoningSummary ? String(effective.reasoningSummary).trim() : '';
+    const isExpanded = state.runReasoningExpanded.has(run.id);
+    const previewText = effective.answerPreview ? String(effective.answerPreview) : '';
+
+    return `
+      <div class="live-progress-card ${isActivePhase ? 'is-active' : ''}">
+        <div class="live-progress-header">
+          <div class="live-progress-title-row">
+            <span class="badge ${meta.badge} live-phase-badge"><span class="dot ${meta.dot}"></span>${escapeHtml(meta.label)}</span>
+            <strong class="live-progress-member">${escapeHtml(memberLabel)}</strong>
+            ${roundChip}
+            ${streamBadge}
+          </div>
+          <span class="live-progress-elapsed" id="runLiveElapsed">${icon('clock', 'svg-icon-sm')}<span>${isActivePhase ? '已等待 / 耗时 ' : '耗时 '}${escapeHtml(elapsedText)}</span></span>
+        </div>
+        <div class="live-progress-event">${escapeHtml(effective.lastEventText || '等待上游返回...')}</div>
+        ${
+          effective.toolActivity
+            ? `<div class="live-progress-tool">${icon('wrench', 'svg-icon-sm')}<span>${escapeHtml(effective.toolActivity)}</span></div>`
+            : ''
+        }
+        ${
+          summaryText
+            ? `<details id="runReasoningSummaryDetails" class="live-reasoning-details" ${isExpanded ? 'open' : ''} ontoggle="window.appUI.toggleReasoningSummary(${jsArg(run.id)}, this.open)">
+                <summary>可公开思考摘要（由上游服务显式提供）</summary>
+                <div class="live-reasoning-body">${escapeHtml(summaryText)}</div>
+              </details>`
+            : isActivePhase && progress
+              ? `<div class="live-reasoning-hint">上游未提供可公开的思考摘要，当前仅展示真实执行事件与耗时。</div>`
+              : ''
+        }
+        ${
+          previewText && isActivePhase
+            ? `<div class="live-answer-preview">
+                <div class="live-answer-preview-label">实时输出预览</div>
+                <pre class="live-answer-preview-body">${escapeHtml(previewText)}</pre>
+              </div>`
+            : ''
+        }
+      </div>
+    `;
+  }
+
+  function buildActivityListInnerHtml(run) {
+    const activities = extractFriendlyActivities(run.logs, state.runRoundFilter);
+    const isActive =
+      run.status === 'running' || run.status === 'paused' || run.status === 'waiting_input';
+    if (activities.length > 0) {
+      return activities
+        .slice(-8)
+        .map((a) => {
+          const ag = getAgent(a.agentId);
+          return `
+            <div class="activity-item">
+              <span class="activity-item-left">
+                <span class="dot dot-primary"></span>
+                <span class="truncate"><strong>${escapeHtml(ag?.name || (a.agentId === 'hub' ? '系统' : a.agentId))}</strong>：${escapeHtml(a.text)}</span>
+              </span>
+              <span class="subtle" style="font-size:11.5px;flex-shrink:0;">${escapeHtml(formatRelativeTime(a.timestamp))}</span>
+            </div>
+          `;
+        })
+        .join('');
+    }
+    return `<div class="subtle" style="font-size:12.5px;">${
+      isActive
+        ? '任务已启动，正在等待 AI 执行动态...'
+        : '该任务记录未包含细粒度执行事件（已完整保留协作消息与状态）。'
+    }</div>`;
+  }
+
+  function patchRunLiveProgressPanel(runId) {
+    if (state.route.page !== 'run' || state.route.id !== runId) return;
+    const panel = document.getElementById('runLiveProgressPanel');
+    if (!panel) return;
+    const run = getRunById(runId);
+    if (!run) return;
+    const progress = state.liveProgressByRun.get(runId) || null;
+    const nextHtml = buildLiveProgressInnerHtml(run, progress);
+    panel.innerHTML = nextHtml;
+  }
+
+  function patchRunActivityListOnly(run) {
+    if (!run || state.route.page !== 'run' || state.route.id !== run.id) return;
+    const listEl = document.getElementById('runActivityList');
+    if (!listEl) {
+      renderCurrentPage();
+      return;
+    }
+    listEl.innerHTML = buildActivityListInnerHtml(run);
+  }
+
+  function stopLiveProgressTicker() {
+    if (liveProgressTicker) {
+      clearInterval(liveProgressTicker);
+      liveProgressTicker = null;
+    }
+  }
+
+  function ensureLiveProgressTicker() {
+    if (state.route.page !== 'run' || !state.route.id) {
+      stopLiveProgressTicker();
+      return;
+    }
+    const run = getRunById(state.route.id);
+    const progress = state.liveProgressByRun.get(state.route.id);
+    const isRunActive =
+      run && (run.status === 'running' || run.status === 'paused' || run.status === 'waiting_input');
+    const isProgressActive =
+      progress && !['completed', 'failed', 'aborted'].includes(progress.phase);
+    if (!isRunActive && !isProgressActive) {
+      stopLiveProgressTicker();
+      return;
+    }
+    if (liveProgressTicker) return;
+    liveProgressTicker = setInterval(() => {
+      if (state.route.page !== 'run' || !state.route.id) {
+        stopLiveProgressTicker();
+        return;
+      }
+      const activeRun = getRunById(state.route.id);
+      const activeProg = state.liveProgressByRun.get(state.route.id) || null;
+      const stillActive =
+        activeRun &&
+        (activeRun.status === 'running' ||
+          activeRun.status === 'paused' ||
+          activeRun.status === 'waiting_input');
+      if (!stillActive && (!activeProg || ['completed', 'failed', 'aborted'].includes(activeProg.phase))) {
+        stopLiveProgressTicker();
+        return;
+      }
+      const elapsedEl = document.getElementById('runLiveElapsed');
+      if (elapsedEl && activeRun) {
+        const span = elapsedEl.querySelector('span');
+        const text = `已等待 / 耗时 ${getLiveProgressElapsedText(activeRun, activeProg)}`;
+        if (span) span.textContent = text;
+        else elapsedEl.textContent = text;
+      }
+    }, 1000);
+  }
+
+  async function hydrateRunLiveProgress(runId) {
+    if (!runId) return;
+    try {
+      const data = await api(`/api/runs/${encodeURIComponent(runId)}`);
+      if (data?.run) {
+        const idx = state.runs.findIndex((r) => r.id === data.run.id);
+        if (idx >= 0) state.runs[idx] = data.run;
+        else state.runs.unshift(data.run);
+      }
+      if (data?.liveProgress && data.liveProgress.runId) {
+        state.liveProgressByRun.set(data.liveProgress.runId, data.liveProgress);
+      }
+      if (state.route.page === 'run' && state.route.id === runId) {
+        patchRunLiveProgressPanel(runId);
+        const run = getRunById(runId);
+        if (run) patchRunActivityListOnly(run);
+        ensureLiveProgressTicker();
+      }
+    } catch {
+      // ignore transient error
+    }
+  }
+
   function extractFriendlyActivities(logs, roundFilter) {
     const isPro = state.uiMode === 'pro';
     const out = [];
@@ -2426,6 +2660,12 @@
         text = isPro
           ? `正在只读检查：${raw.replace(/^\[codex\]\s*命令检查:\s*/, '').slice(0, 72)}`
           : '正在检查项目代码与测试情况';
+      } else if (/^\[API\]\s*/.test(raw)) {
+        text = raw.replace(/^\[API\]\s*/, '');
+      } else if (/^\[API 文件工具/.test(raw)) {
+        text = raw.replace(/^\[API 文件工具(?:\s*·\s*([^\]]+))?\]\s*/, (_, r) =>
+          r ? `${r} · ` : '文件工具：'
+        );
       } else if (/^\[证据采集\]/.test(raw)) {
         text = raw.replace(/^\[证据采集\]\s*/, '');
       } else if (/^\[测试结果\]/.test(raw)) {
@@ -3226,33 +3466,12 @@
           <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
             <span style="font-size:12.5px;font-weight:600;display:inline-flex;align-items:center;gap:6px;">
               ${icon('terminal', 'svg-icon-sm')}
-              ${state.uiMode === 'pro' ? '实时可验证执行事件（来自真实 CLI 工具调用与系统事件）' : '实时执行动态'}
+              ${state.uiMode === 'pro' ? '实时可验证执行事件（来自真实 API / CLI 工具调用与系统事件）' : '实时执行进度与动态'}
             </span>
             <button class="link-btn" onclick="window.appUI.openInspectorTab(${state.uiMode === 'pro' ? "'terminal'" : "'progress'"})">${state.uiMode === 'pro' ? '查看完整日志' : '展开详情栏'}</button>
           </div>
-          ${
-            activities.length > 0
-              ? activities
-                  .slice(-8)
-                  .map((a) => {
-                    const ag = getAgent(a.agentId);
-                    return `
-                      <div class="activity-item">
-                        <span class="activity-item-left">
-                          <span class="dot dot-primary"></span>
-                          <span class="truncate"><strong>${escapeHtml(ag?.name || (a.agentId === 'hub' ? '系统' : a.agentId))}</strong>：${escapeHtml(a.text)}</span>
-                        </span>
-                        <span class="subtle" style="font-size:11.5px;flex-shrink:0;">${escapeHtml(formatRelativeTime(a.timestamp))}</span>
-                      </div>
-                    `;
-                  })
-                  .join('')
-              : `<div class="subtle" style="font-size:12.5px;">${
-                  isActive
-                    ? '任务已启动，正在等待 AI 执行动态...'
-                    : '该任务记录未包含细粒度执行事件（已完整保留协作消息与状态）。'
-                }</div>`
-          }
+          <div id="runLiveProgressPanel">${buildLiveProgressInnerHtml(run, state.liveProgressByRun.get(run.id) || null)}</div>
+          <div id="runActivityList" class="activity-list">${buildActivityListInnerHtml(run)}</div>
         </div>
 
         <!-- AI GROUP CHAT STREAM -->
@@ -6045,6 +6264,12 @@
     dismissResumeBanner() {
       state.resumeBannerDismissed = true;
       renderResumeBanner();
+    },
+
+    toggleReasoningSummary(runId, isOpen) {
+      if (!runId) return;
+      if (isOpen) state.runReasoningExpanded.add(runId);
+      else state.runReasoningExpanded.delete(runId);
     },
 
     setDraft(key, val, rerender = false) {
