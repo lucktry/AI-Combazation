@@ -58,14 +58,14 @@ export function detectAgentPersonaKey(
   if (/claude|anthropic|sonnet|opus|haiku/.test(hay)) return 'claude';
   if (/gemini|hydrogen|google|antigravity/.test(hay)) return 'gemini';
   if (/deepseek|dsh|whale|鲸|大肥鱼|fish/.test(hay)) return 'deepseek';
-  if (/codex|gpt|openai|chatgpt|astra|\bo1\b|\bo3\b|\bo4\b/.test(hay)) return 'gpt';
-  if (/\bglm\b|zhipu|chatglm|智谱|bigmodel/.test(hay)) return 'glm';
-  if (/grok|\bxai\b/.test(hay)) return 'grok';
+  if (/codex|gpt|openai|chatgpt|astra|(?<![a-z])o[134](?![a-z0-9])/.test(hay)) return 'gpt';
+  if (/(?<![a-z])glm(?![a-z])|zhipu|chatglm|智谱|bigmodel/.test(hay)) return 'glm';
+  if (/grok|(?<![a-z])xai(?![a-z])/.test(hay)) return 'grok';
   if (/kimi|moonshot|月之暗面/.test(hay)) return 'kimi';
   if (/llama|meta-llama/.test(hay)) return 'llama';
   if (/minimax|abab|海螺/.test(hay)) return 'minimax';
   if (/qwen|tongyi|通义|千问|dashscope/.test(hay)) return 'qwen';
-  if (/\bseed\b|doubao|豆包|bytedance|volc|火山/.test(hay)) return 'seed';
+  if (/(?<![a-z])seed(?![a-z])|doubao|豆包|bytedance|volc|火山/.test(hay)) return 'seed';
   return null;
 }
 

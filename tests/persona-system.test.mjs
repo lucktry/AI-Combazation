@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -296,9 +297,92 @@ async function runHeadlessUiCheck(baseUrl) {
 
     await send('Runtime.enable');
     await send('Page.enable');
+    await send('Emulation.setDeviceMetricsOverride', { width: 1366, height: 900, deviceScaleFactor: 1, mobile: false });
     await send('Page.navigate', { url: `${baseUrl}/#/team` });
 
     await waitUntil(() => evalJs(`Boolean(window.appUI && window.aiAvatars && document.querySelector('.agent-card'))`), 'Team page ready');
+
+    // #53/#54 anti-regression: verify NO default cartoon SVG avatars, exact member names load real artwork pack images with matching SHA-256, & error fallback is neutral placeholder!
+    await waitUntil(
+      () => evalJs(`Array.from(document.querySelectorAll('.agent-card .ai-avatar-img')).every(img => img.complete)`),
+      'Team page avatar images finished loading',
+      15000,
+      150
+    );
+    const avatarAudit = await evalJs(`(() => {
+      const cards = Array.from(document.querySelectorAll('.agent-card')).map(card => {
+        const name = card.querySelector('.agent-card-head .truncate')?.innerText?.trim() || '';
+        const wrap = card.querySelector('.ai-avatar-wrap');
+        const img = card.querySelector('.ai-avatar-img');
+        const ph = card.querySelector('.ai-avatar-placeholder');
+        return {
+          name,
+          persona: wrap?.dataset.persona || '',
+          source: wrap?.dataset.avatarSource || '',
+          packKey: wrap?.dataset.packKey || '',
+          src: img?.getAttribute('src') || '',
+          complete: Boolean(img?.complete),
+          naturalW: img?.naturalWidth || 0,
+          hasPlaceholder: Boolean(ph),
+        };
+      });
+      const anySvgDataUri = Array.from(document.querySelectorAll('img')).some(i => (i.getAttribute('src') || '').startsWith('data:image/svg+xml'));
+      return { cards, anySvgDataUri };
+    })()`);
+    assert.equal(avatarAudit.anySvgDataUri, false, 'NO img on Team page may use data:image/svg+xml cartoon avatar!');
+    for (const [exactName, expectedKey] of [
+      ['Gemini 4 Neon', 'gemini'],
+      ['DeepSeek-V4.1-Flash', 'deepseek'],
+      ['GPT 6.3 Astra', 'gpt'],
+      ['GLM 5.4', 'glm'],
+      ['GLM5.4', 'glm'],
+    ]) {
+      const found = avatarAudit.cards.find((c) => c.name === exactName);
+      assert.ok(found, `Missing team card for "${exactName}"`);
+      assert.equal(found.persona, expectedKey, `${exactName} persona mismatch`);
+      assert.equal(found.source, 'pack', `${exactName} must render artwork pack image`);
+      assert.equal(found.packKey, expectedKey, `${exactName} packKey mismatch`);
+      assert.ok(found.complete && found.naturalW > 0, `${exactName} image failed to load`);
+      assert.ok(found.src.startsWith(`/assets/ai-girls/${expectedKey}`), `Unexpected src for ${exactName}: ${found.src}`);
+    }
+    const unkCard = avatarAudit.cards.find((c) => c.name === 'Mystery-Model-99');
+    assert.ok(unkCard && unkCard.source === 'placeholder' && unkCard.hasPlaceholder && unkCard.src === '', `Unknown member must show neutral placeholder: ${JSON.stringify(unkCard)}`);
+
+    // Verify SHA-256 of loaded artwork bytes against manifest
+    const packMeta = (await apiJson(baseUrl, '/api/avatar-pack')).data;
+    assert.equal(packMeta.enabled, true, 'Artwork pack must be enabled for local delivery');
+    for (const k of ['gpt', 'gemini', 'deepseek', 'glm']) {
+      const item = packMeta.items.find((x) => x.key === k);
+      const buf = Buffer.from(await (await fetch(`${baseUrl}${item.url}`)).arrayBuffer());
+      const actualSha = crypto.createHash('sha256').update(buf).digest('hex');
+      assert.equal(actualSha, item.sha256, `SHA-256 mismatch for /assets/ai-girls/${k}`);
+    }
+
+    // Save Team page screenshot outside repo
+    const shotPath = process.env.PERSONA_SHOT_PATH || path.join(os.tmpdir(), 'comb-team-avatars-verified.png');
+    const shot = await send('Page.captureScreenshot', { format: 'png' });
+    fs.writeFileSync(shotPath, Buffer.from(shot.data, 'base64'));
+    console.log(`PASS AVATARS: Verified real pack images, SHA-256 & 0 SVG on Team page (shot=${shotPath})`);
+
+    // Verify image load failure switches to neutral text placeholder (NOT cartoon SVG!)
+    const errTest = await evalJs(`(() => {
+      const img = document.querySelector('.agent-card .ai-avatar-wrap[data-pack-key="glm"] img');
+      if (!img) return { ok: false, reason: 'no_glm_img' };
+      const wrap = img.closest('.ai-avatar-wrap');
+      img.dispatchEvent(new Event('error'));
+      const hasPh = Boolean(wrap.querySelector('.ai-avatar-placeholder-error'));
+      const hasImg = Boolean(wrap.querySelector('img'));
+      return {
+        ok: hasPh && !hasImg && wrap.dataset.avatarError === '1' && wrap.dataset.avatarSource === 'error',
+        source: wrap.dataset.avatarSource,
+        title: wrap.title,
+      };
+    })()`);
+    assert.equal(errTest.ok, true, `Image error must degrade to neutral text placeholder: ${JSON.stringify(errTest)}`);
+    assert.ok(errTest.title.includes('头像加载失败'), `Error tooltip must inform user: ${errTest.title}`);
+    await send('Page.reload', { ignoreCache: true });
+    await waitUntil(() => evalJs(`Boolean(window.appUI && window.aiAvatars && document.querySelector('.agent-card'))`), 'Team page restored');
+    console.log('PASS ERROR FALLBACK: Broken image degrades to neutral text placeholder with warning tooltip');
 
     // Open Notices modal -> verify HABAI182 / AI Girls Atlas & CC BY 4.0
     await evalJs(`window.aiAvatars.openNoticesModal()`);
@@ -427,6 +511,46 @@ async function main() {
       adapter: 'api',
       systemPrompt: 'USER_CUSTOM_RULE_ALPHA',
       config: { apiFormat: 'openai', apiBaseUrl: mock.baseUrl, apiKey: 'sk-mock', model: 'deepseek-test' },
+    });
+    await addAgent({
+      id: 'p-glm-54-nospace',
+      name: 'GLM5.4',
+      role: '代码审计员',
+      adapter: 'api',
+      systemPrompt: '',
+      config: { apiFormat: 'openai', apiBaseUrl: mock.baseUrl, apiKey: 'sk-mock', model: 'glm-5.4' },
+    });
+    await addAgent({
+      id: 'p-glm-54-space',
+      name: 'GLM 5.4',
+      role: '开发工程师',
+      adapter: 'api',
+      systemPrompt: '',
+      config: { apiFormat: 'openai', apiBaseUrl: mock.baseUrl, apiKey: 'sk-mock', model: 'glm-5.4' },
+    });
+    await addAgent({
+      id: 'p-exact-neon',
+      name: 'Gemini 4 Neon',
+      role: '统筹师',
+      adapter: 'api',
+      systemPrompt: '',
+      config: { apiFormat: 'gemini', apiBaseUrl: mock.baseUrl, apiKey: 'sk-mock', model: 'gemini-4' },
+    });
+    await addAgent({
+      id: 'p-exact-ds',
+      name: 'DeepSeek-V4.1-Flash',
+      role: '开发工程师',
+      adapter: 'api',
+      systemPrompt: '',
+      config: { apiFormat: 'openai', apiBaseUrl: mock.baseUrl, apiKey: 'sk-mock', model: 'deepseek-flash' },
+    });
+    await addAgent({
+      id: 'p-exact-gpt',
+      name: 'GPT 6.3 Astra',
+      role: '代码审计员',
+      adapter: 'api',
+      systemPrompt: '',
+      config: { apiFormat: 'openai', apiBaseUrl: mock.baseUrl, apiKey: 'sk-mock', model: 'gpt-6.3-astra' },
     });
     await addAgent({
       id: 'p-unknown',

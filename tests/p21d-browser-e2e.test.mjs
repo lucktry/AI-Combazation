@@ -1336,10 +1336,14 @@ export { claimRelayHandoff, submitRelayHandoff } from ${JSON.stringify(path.join
         assert.ok(r.status === 200 || r.status === 201);
       }
 
-      // Inspect /api/avatar-pack (works cleanly for BOTH artwork-pack build AND ordinary fallback build)
+      // Inspect /api/avatar-pack (local artwork-pack deliveries FAIL by default if pack is missing; plain builds opt out with ALLOW_NO_ARTWORK_PACK=1)
       const packRes = await apiJson(baseUrl, '/api/avatar-pack');
       assert.equal(packRes.status, 200);
       const avatarPack = packRes.data;
+      if (process.env.ALLOW_NO_ARTWORK_PACK !== '1') {
+        assert.equal(avatarPack.enabled, true, 'Missing embedded artwork pack! Build with --ai-girls-dir or set ALLOW_NO_ARTWORK_PACK=1 for plain builds.');
+        assert.equal(avatarPack.count, 11, `Expected 11 embedded artworks, got ${avatarPack.count}`);
+      }
       const expectedKeys = ['gpt', 'gemini', 'claude', 'deepseek', 'glm', 'grok', 'kimi', 'llama', 'minimax', 'qwen', 'seed'];
       if (avatarPack.enabled) {
         assert.equal(avatarPack.count, 11, `Expected 11 embedded artworks, got ${avatarPack.count}`);
@@ -1511,10 +1515,11 @@ export { claimRelayHandoff, submitRelayHandoff } from ${JSON.stringify(path.join
       assert.ok(blankBanner.hintText.includes('从左侧拖入一位 AI 成员开始'), `Unexpected blank hint text: ${blankBanner.hintText}`);
       assert.equal(blankBanner.hasRawTerms, false, 'Blank canvas must NOT expose raw technical fields (sourcePort / work / audit / notify)');
 
-      // Check all 11 matched vendors + custom local PNG override + unknown vendor SVG fallback in sidebar
+      // Check all 11 matched vendors + custom local PNG override + unknown vendor neutral placeholder (NO default cartoon SVG!)
       const personas = await browser.eval(`Array.from(document.querySelectorAll('.wfc-member-btn')).map(b => {
         const wrap = b.querySelector('.ai-avatar-wrap');
         const img = b.querySelector('.ai-avatar-img');
+        const ph = b.querySelector('.ai-avatar-placeholder');
         return {
           id: b.dataset.agentId,
           persona: wrap?.dataset.persona,
@@ -1522,6 +1527,7 @@ export { claimRelayHandoff, submitRelayHandoff } from ${JSON.stringify(path.join
           custom: wrap?.dataset.customAvatar,
           packKey: wrap?.dataset.packKey || '',
           src: img?.getAttribute('src') || '',
+          hasPlaceholder: Boolean(ph),
           complete: Boolean(img?.complete),
           naturalW: img?.naturalWidth || 0,
           hasPackClass: Boolean(img?.classList?.contains('ai-avatar-pack-img')),
@@ -1543,8 +1549,9 @@ export { claimRelayHandoff, submitRelayHandoff } from ${JSON.stringify(path.join
       assert.equal(byId['qa-qwen'].persona, 'qwen');
       assert.equal(byId['qa-seed'].persona, 'seed');
       assert.equal(byId['qa-custom'].persona, 'generic');
-      assert.equal(byId['qa-custom'].source, 'svg');
-      assert.ok(byId['qa-custom'].src.startsWith('data:image/svg+xml'));
+      assert.equal(byId['qa-custom'].source, 'placeholder');
+      assert.equal(byId['qa-custom'].hasPlaceholder, true, 'Unknown member must render neutral text placeholder');
+      assert.equal(byId['qa-custom'].src, '', 'Unknown member must NOT use default cartoon SVG');
       if (avatarPack.enabled) {
         for (const [id, key] of [
           ['qa-codex', 'gpt'],
@@ -1560,15 +1567,19 @@ export { claimRelayHandoff, submitRelayHandoff } from ${JSON.stringify(path.join
         ]) {
           assert.equal(byId[id].source, 'pack', `${id} must use local embedded artwork pack`);
           assert.equal(byId[id].packKey, key);
-          assert.equal(byId[id].src, `/assets/ai-girls/${key}`);
+          assert.ok(
+            byId[id].src === `/assets/ai-girls/${key}` || byId[id].src.startsWith(`/assets/ai-girls/${key}?v=`),
+            `Unexpected artwork URL for ${id}: ${byId[id].src}`
+          );
           assert.equal(byId[id].hasPackClass, true, `${id} must apply per-character face-framing class`);
           assert.ok(byId[id].complete && byId[id].naturalW > 0, `${id} image must load offline cleanly`);
         }
       } else {
-        assert.equal(byId['qa-codex'].source, 'svg');
-        assert.ok(byId['qa-codex'].src.startsWith('data:image/svg+xml'));
-        assert.notEqual(byId['qa-codex'].src, byId['qa-gemini'].src);
-        assert.notEqual(byId['qa-gemini'].src, byId['qa-deepseek'].src);
+        assert.equal(byId['qa-codex'].source, 'placeholder');
+        assert.equal(byId['qa-codex'].hasPlaceholder, true, 'Without pack, must render neutral text placeholder instead of SVG');
+        assert.equal(byId['qa-codex'].src, '');
+        assert.equal(byId['qa-gemini'].source, 'placeholder');
+        assert.equal(byId['qa-deepseek'].source, 'placeholder');
       }
 
       // Verify right inspector starts collapsed for concise 1366x768 workspace
@@ -1632,13 +1643,19 @@ export { claimRelayHandoff, submitRelayHandoff } from ${JSON.stringify(path.join
       const portraitInfo = await browser.eval(`(() => {
         const m = document.getElementById('aiPortraitModal');
         const img = m?.querySelector('.ai-portrait-full-img');
+        const ph = m?.querySelector('.ai-portrait-placeholder');
         return {
           text: m?.innerText || '',
           imgLoaded: Boolean(img && img.complete && img.naturalWidth > 0),
+          hasPlaceholder: Boolean(ph),
           nodeCount: document.querySelectorAll('#wfcStage .wfc-node').length,
         };
       })()`);
-      assert.equal(portraitInfo.imgLoaded, true, 'Full portrait image must load inside modal');
+      if (avatarPack.enabled) {
+        assert.equal(portraitInfo.imgLoaded, true, 'Full portrait image must load inside modal');
+      } else {
+        assert.equal(portraitInfo.hasPlaceholder, true, 'Without pack, portrait modal must show neutral placeholder');
+      }
       assert.equal(portraitInfo.nodeCount, 2, 'Clicking avatar for portrait must NOT add a canvas node');
       if (avatarPack.enabled) {
         assert.ok(

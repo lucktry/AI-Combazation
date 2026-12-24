@@ -882,7 +882,7 @@ export async function startServer(
         res.writeHead(200, {
           'Content-Type': asset.mime,
           'Content-Length': asset.buffer.length,
-          'Cache-Control': 'public, max-age=86400',
+          'Cache-Control': 'no-store',
           'X-Content-Type-Options': 'nosniff',
           ETag: `"${asset.sha256}"`,
         });
