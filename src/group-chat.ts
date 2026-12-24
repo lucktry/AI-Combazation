@@ -6,7 +6,7 @@ import { writeFileAtomicFsync } from './gate-artifact';
 import type { Hub } from './hub';
 import { redactSecrets } from './model-discovery';
 import { ValidationError } from './orchestrator';
-import { buildPersonaPromptBlock } from './personas';
+import { buildGroupChatPersonaPromptBlock, resolveGroupChatIdentity } from './personas';
 import type { AgentConfig } from './types';
 
 export type ChatVibeId = 'casual' | 'roleplay' | 'debate' | 'teahouse';
@@ -1351,12 +1351,14 @@ export class GroupChatManager {
     const preset = CHAT_VIBE_PRESETS.find((v) => v.id === room.vibe) || CHAT_VIBE_PRESETS[0];
 
     // Layer 1: Roleplay Prompt (profile / core memory / state / principles)
-    const personaBlock = buildPersonaPromptBlock(speaker, 'chat');
+    // In AI Group Chat, every recognizable member ALWAYS speaks as their own AI girl identity,
+    // strictly independent of work role, work systemPrompt, personaMode, or manual mismatch.
+    const chatIdentity = resolveGroupChatIdentity(speaker);
+    const personaBlock = buildGroupChatPersonaPromptBlock(speaker);
     const roleplayPrompt = [
       '=== [1. Roleplay Prompt: Profile / Core Memory / State / Principles] ===',
-      `角色名：${speaker.name}（id: ${speaker.id}）`,
-      `角色定位：${speaker.role || 'AI 群成员'}`,
-      speaker.systemPrompt?.trim() ? `基础设定：${speaker.systemPrompt.trim()}` : '',
+      `群聊昵称：${speaker.name}（id: ${speaker.id}）`,
+      `群聊身份：${chatIdentity.identityLabel}（群聊固定以自身模型/厂商对应的 AI 娘身份参与，独立于工作职责；未知模型保持中性群成员身份）`,
       personaBlock,
       `核心与个人记忆 (general.txt)：\n${snap.generalFile.content.slice(-MAX_CORE_MEMORY_PROMPT_CHARS).trim() || '（暂无记录）'}`,
       [
@@ -1380,7 +1382,8 @@ export class GroupChatManager {
       `在场成员：用户「${room.userNickname || '我'}」(characters/user.txt)，以及 AI 伙伴：${peerList
         .map((p) => {
           const item = snap.characters.find((c) => c.targetId === p.id);
-          return `${p.name}(${item ? item.relPath : `characters/${p.id}.txt`})`;
+          const pIdent = resolveGroupChatIdentity(p).identityLabel;
+          return `${p.name}（${pIdent}，${item ? item.relPath : `characters/${p.id}.txt`}）`;
         })
         .join('、')}。`,
       `你的记忆文件夹索引 (Autonomous Memory Files)：\n${this.formatMemoryList(snap)}`,

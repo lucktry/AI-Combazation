@@ -24,6 +24,39 @@
     generic: '未匹配角色',
   };
 
+  const IDENTITY_LABELS = {
+    gpt: 'GPT 娘',
+    gemini: 'Gemini 娘',
+    claude: 'Claude 娘',
+    deepseek: 'DeepSeek 娘',
+    glm: 'GLM 娘',
+    grok: 'Grok 娘',
+    kimi: 'Kimi 娘',
+    llama: 'Llama 娘',
+    minimax: 'MiniMax 娘',
+    qwen: 'Qwen 娘',
+    seed: 'Seed 娘',
+  };
+
+  function getIdentityLabel(key) {
+    if (!key) return null;
+    const norm = key === 'codex' ? 'gpt' : String(key).trim().toLowerCase();
+    return IDENTITY_LABELS[norm] || null;
+  }
+
+  function getOwnIdentityOption(agent) {
+    const key = detectPersona(agent);
+    if (!key || key === 'generic') return null;
+    const label = getIdentityLabel(key);
+    return label ? { key, label } : null;
+  }
+
+  function getGroupChatIdentityLabel(agent) {
+    const key = detectPersona(agent);
+    if (!key || key === 'generic') return '群成员';
+    return getIdentityLabel(key) || '群成员';
+  }
+
   // Per-character CSS face framing for the 11 full-body artworks so avatars focus cleanly on faces
   const FACE_FRAMING = {
     gpt: { pos: '49% 11%', origin: '49% 16%', scale: 1.75 },
@@ -592,6 +625,9 @@
     getAvatarInfo,
     getAvatarSrc,
     getPersonaLabel,
+    getIdentityLabel,
+    getOwnIdentityOption,
+    getGroupChatIdentityLabel,
     renderAvatarHtml,
     handleImgError,
     openPortraitModal,

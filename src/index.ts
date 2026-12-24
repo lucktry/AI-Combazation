@@ -57,7 +57,8 @@ function parseArgs(argv: string[]): CliArgs {
         args.dataDir = argv[++i];
         break;
       }
-      case '--no-open': {
+      case '--no-open':
+      case '--no-browser': {
         args.noOpen = true;
         break;
       }

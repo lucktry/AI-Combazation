@@ -48,6 +48,13 @@
     return `<span class="ai-avatar-wrap ${extraClass}" style="width:${size}px;height:${size}px;display:inline-flex;align-items:center;justify-content:center;font-weight:700;font-size:12px;">${initials}</span>`;
   }
 
+  function chatIdentityLabel(agent) {
+    if (window.aiAvatars && typeof window.aiAvatars.getGroupChatIdentityLabel === 'function') {
+      return window.aiAvatars.getGroupChatIdentityLabel(agent);
+    }
+    return '群成员';
+  }
+
   function createGroupChatController(opts) {
     const { api, getAgents, getRooms, setRooms, getVibePresets, toast, openModal, closeModal, onOpenFolder, onNavBadgeUpdate } = opts;
 
@@ -59,6 +66,9 @@
       memorySnapshot: null,
       memoryLoading: false,
       memoryDirty: false,
+      memoryLoadSeq: 0,
+      memoryScroll: { tabsScrollLeft: 0, treeScrollTop: 0 },
+      memoryDraft: null, // { agentId, target, value }
       newOtherOpen: false,
       composerDraftByRoom: new Map(),
       autoContinueAfterSend: true,
@@ -115,10 +125,88 @@
       scrollMessagesToBottom(true);
     }
 
+    function captureMemoryUiState() {
+      const tabsEl = document.querySelector('#gcMemoryDrawer .gc-mem-agent-tabs');
+      if (tabsEl) ui.memoryScroll.tabsScrollLeft = tabsEl.scrollLeft;
+      const treeEl = document.querySelector('#gcMemoryDrawer .gc-mem-tree');
+      if (treeEl) ui.memoryScroll.treeScrollTop = treeEl.scrollTop;
+      if (ui.memoryDirty && ui.memoryAgentId) {
+        const ta = document.getElementById('gcMemoryTextarea');
+        if (ta) {
+          ui.memoryDraft = {
+            agentId: ui.memoryAgentId,
+            target: ui.memoryTarget || 'general.txt',
+            value: ta.value,
+          };
+        }
+      }
+    }
+
+    function ensureVisibleHorizontal(container, el) {
+      if (!container || !el) return;
+      const cRect = container.getBoundingClientRect();
+      const eRect = el.getBoundingClientRect();
+      if (eRect.left < cRect.left) {
+        container.scrollLeft -= cRect.left - eRect.left + 8;
+      } else if (eRect.right > cRect.right) {
+        container.scrollLeft += eRect.right - cRect.right + 8;
+      }
+    }
+
+    function ensureVisibleVertical(container, el) {
+      if (!container || !el) return;
+      const cRect = container.getBoundingClientRect();
+      const eRect = el.getBoundingClientRect();
+      if (eRect.top < cRect.top) {
+        container.scrollTop -= cRect.top - eRect.top + 6;
+      } else if (eRect.bottom > cRect.bottom) {
+        container.scrollTop += eRect.bottom - cRect.bottom + 6;
+      }
+    }
+
+    function restoreMemoryUiState(optsRestore = {}) {
+      const { ensureActiveTabVisible = false, ensureActiveFileVisible = false } = optsRestore;
+      const tabsEl = document.querySelector('#gcMemoryDrawer .gc-mem-agent-tabs');
+      if (tabsEl) {
+        tabsEl.scrollLeft = ui.memoryScroll.tabsScrollLeft || 0;
+        if (ensureActiveTabVisible) {
+          const activeTab = tabsEl.querySelector('.gc-mem-agent-tab.active');
+          ensureVisibleHorizontal(tabsEl, activeTab);
+        }
+        ui.memoryScroll.tabsScrollLeft = tabsEl.scrollLeft;
+      }
+      const treeEl = document.querySelector('#gcMemoryDrawer .gc-mem-tree');
+      if (treeEl) {
+        treeEl.scrollTop = ui.memoryScroll.treeScrollTop || 0;
+        if (ensureActiveFileVisible) {
+          const activeBtn = treeEl.querySelector('.gc-mem-file-btn.active');
+          ensureVisibleVertical(treeEl, activeBtn);
+        }
+        ui.memoryScroll.treeScrollTop = treeEl.scrollTop;
+      }
+      if (ui.memoryDirty && ui.memoryDraft && ui.memoryDraft.agentId === ui.memoryAgentId && ui.memoryDraft.target === (ui.memoryTarget || 'general.txt')) {
+        const ta = document.getElementById('gcMemoryTextarea');
+        if (ta && ta.value !== ui.memoryDraft.value) {
+          ta.value = ui.memoryDraft.value;
+        }
+      }
+    }
+
+    function replaceMemoryDrawerInPlace(room, optsRestore = {}) {
+      const old = document.getElementById('gcMemoryDrawer');
+      if (!old || !room) return false;
+      captureMemoryUiState();
+      old.outerHTML = renderMemoryDrawerHtml(room);
+      restoreMemoryUiState(optsRestore);
+      return true;
+    }
+
     function rerenderFull() {
       const main = document.getElementById('mainContent');
       if (!main || !isMounted()) return;
+      captureMemoryUiState();
       main.innerHTML = renderView(ui.activeRoomId);
+      restoreMemoryUiState({ ensureActiveTabVisible: false, ensureActiveFileVisible: false });
       scrollMessagesToBottom(true);
     }
 
@@ -242,7 +330,7 @@
               <div class="gc-msg-body">
                 <div class="gc-msg-meta">
                   <strong>${esc(m.senderName || ag.name)}</strong>
-                  ${ag.role ? `<span class="subtle gc-role-tag">${esc(ag.role.split(' ')[0])}</span>` : ''}
+                  <span class="subtle gc-role-tag">${esc(chatIdentityLabel(ag))}</span>
                   <span class="subtle">${esc(formatTime(m.createdAt))}</span>
                 </div>
                 <div class="gc-bubble gc-bubble-agent">${esc(m.content).replaceAll('\n', '<br />')}</div>
@@ -567,9 +655,8 @@
       }
       if (optsPatch.memory && ui.memoryDrawerOpen) {
         const shell = document.getElementById('gcShell');
-        const oldDrawer = document.getElementById('gcMemoryDrawer');
         if (shell && !ui.memoryDirty) {
-          if (oldDrawer) oldDrawer.outerHTML = renderMemoryDrawerHtml(room);
+          replaceMemoryDrawerInPlace(room, { ensureActiveTabVisible: false, ensureActiveFileVisible: false });
         }
       }
     }
@@ -795,19 +882,38 @@
     // -----------------------------------------------------------------------
     async function loadAgentMemory(agentId) {
       if (!agentId) return;
+      const seq = ++ui.memoryLoadSeq;
       ui.memoryLoading = true;
       try {
         const res = await api(`/api/chat/memories/${encodeURIComponent(agentId)}`);
-        ui.memorySnapshot = res.memory || null;
-        ui.memoryDirty = false;
+        if (seq !== ui.memoryLoadSeq || ui.memoryAgentId !== agentId) {
+          return; // discard stale async response
+        }
+        const incoming = res.memory || null;
+        if (ui.memoryDirty && ui.memoryDraft && ui.memoryDraft.agentId === agentId) {
+          // Keep user's unsaved textarea edits intact while refreshing metadata
+          ui.memorySnapshot = incoming;
+        } else {
+          ui.memorySnapshot = incoming;
+          ui.memoryDirty = false;
+          ui.memoryDraft = null;
+        }
       } catch (err) {
-        toast(err.message || '读取记忆失败', 'error');
+        if (seq === ui.memoryLoadSeq && ui.memoryAgentId === agentId) {
+          toast(err.message || '读取记忆失败', 'error');
+        }
       } finally {
-        ui.memoryLoading = false;
-        if (isMounted() && ui.memoryDrawerOpen) {
-          const old = document.getElementById('gcMemoryDrawer');
-          const room = getActiveRoom();
-          if (old && room) old.outerHTML = renderMemoryDrawerHtml(room);
+        if (seq === ui.memoryLoadSeq) {
+          ui.memoryLoading = false;
+          if (isMounted() && ui.memoryDrawerOpen && ui.memoryAgentId === agentId) {
+            const room = getActiveRoom();
+            if (room) {
+              replaceMemoryDrawerInPlace(room, {
+                ensureActiveTabVisible: false,
+                ensureActiveFileVisible: false,
+              });
+            }
+          }
         }
       }
     }
@@ -820,43 +926,79 @@
         if (!ui.memoryAgentId || !room.memberIds.includes(ui.memoryAgentId)) {
           ui.memoryAgentId = room.memberIds[0] || null;
           ui.memoryTarget = 'general.txt';
+          ui.memoryScroll.treeScrollTop = 0;
         }
         ui.memoryDirty = false;
+        ui.memoryDraft = null;
         if (ui.memoryAgentId) void loadAgentMemory(ui.memoryAgentId);
       }
       rerenderFull();
+      if (ui.memoryDrawerOpen) {
+        restoreMemoryUiState({ ensureActiveTabVisible: true, ensureActiveFileVisible: true });
+      }
     }
 
     function openAgentMemory(agentId, target = 'general.txt') {
+      captureMemoryUiState();
+      const wasOpen = ui.memoryDrawerOpen;
+      const switchedAgent = ui.memoryAgentId !== agentId;
       ui.memoryDrawerOpen = true;
       ui.memoryAgentId = agentId;
       ui.memoryTarget = target || 'general.txt';
       ui.memoryDirty = false;
+      ui.memoryDraft = null;
       ui.newOtherOpen = false;
+      if (switchedAgent) {
+        ui.memoryScroll.treeScrollTop = 0;
+      }
       void loadAgentMemory(agentId);
-      rerenderFull();
+      const room = getActiveRoom();
+      if (wasOpen && room && document.getElementById('gcMemoryDrawer')) {
+        replaceMemoryDrawerInPlace(room, {
+          ensureActiveTabVisible: true,
+          ensureActiveFileVisible: true,
+        });
+      } else {
+        rerenderFull();
+        restoreMemoryUiState({
+          ensureActiveTabVisible: true,
+          ensureActiveFileVisible: true,
+        });
+      }
     }
 
     function selectMemoryTarget(target) {
+      captureMemoryUiState();
       ui.memoryTarget = target || 'general.txt';
       ui.memoryDirty = false;
+      ui.memoryDraft = null;
       const room = getActiveRoom();
-      const old = document.getElementById('gcMemoryDrawer');
-      if (old && room) old.outerHTML = renderMemoryDrawerHtml(room);
+      if (room) {
+        replaceMemoryDrawerInPlace(room, {
+          ensureActiveTabVisible: false,
+          ensureActiveFileVisible: true,
+        });
+      }
     }
 
     function toggleNewOtherInput() {
+      captureMemoryUiState();
       ui.newOtherOpen = !ui.newOtherOpen;
       const room = getActiveRoom();
-      const old = document.getElementById('gcMemoryDrawer');
-      if (old && room) old.outerHTML = renderMemoryDrawerHtml(room);
+      if (room) {
+        replaceMemoryDrawerInPlace(room, {
+          ensureActiveTabVisible: false,
+          ensureActiveFileVisible: false,
+        });
+      }
       if (ui.newOtherOpen) {
         setTimeout(() => document.getElementById('gcNewOtherName')?.focus(), 20);
       }
     }
 
     async function createOtherMemoryFile() {
-      if (!ui.memoryAgentId) return;
+      const targetAgentId = ui.memoryAgentId;
+      if (!targetAgentId) return;
       const inp = document.getElementById('gcNewOtherName');
       const raw = (inp?.value || '').trim();
       if (!raw) {
@@ -866,17 +1008,24 @@
       const cleanStem = raw.replace(/\.txt$/i, '').replace(/[\\/:*?"<>|]/g, '_');
       const relPath = `others/${cleanStem}.txt`;
       try {
-        const res = await api(`/api/chat/memories/${encodeURIComponent(ui.memoryAgentId)}`, {
+        const res = await api(`/api/chat/memories/${encodeURIComponent(targetAgentId)}`, {
           method: 'PUT',
           body: JSON.stringify({ relPath, content: `# 主题记忆 (${relPath})\n\n` }),
         });
-        ui.memorySnapshot = res.memory || null;
-        ui.memoryTarget = relPath;
-        ui.newOtherOpen = false;
-        ui.memoryDirty = false;
-        const room = getActiveRoom();
-        const old = document.getElementById('gcMemoryDrawer');
-        if (old && room) old.outerHTML = renderMemoryDrawerHtml(room);
+        if (ui.memoryAgentId === targetAgentId) {
+          ui.memorySnapshot = res.memory || null;
+          ui.memoryTarget = relPath;
+          ui.newOtherOpen = false;
+          ui.memoryDirty = false;
+          ui.memoryDraft = null;
+          const room = getActiveRoom();
+          if (room) {
+            replaceMemoryDrawerInPlace(room, {
+              ensureActiveTabVisible: false,
+              ensureActiveFileVisible: true,
+            });
+          }
+        }
         toast(`已新建 ${relPath}`, 'success');
       } catch (err) {
         toast(err.message || '新建记忆文件失败', 'error');
@@ -885,22 +1034,42 @@
 
     function markMemoryDirty() {
       ui.memoryDirty = true;
+      const ta = document.getElementById('gcMemoryTextarea');
+      if (ta && ui.memoryAgentId) {
+        ui.memoryDraft = {
+          agentId: ui.memoryAgentId,
+          target: ui.memoryTarget || 'general.txt',
+          value: ta.value,
+        };
+      }
     }
 
     async function saveCurrentMemory() {
-      if (!ui.memoryAgentId) return;
+      const targetAgentId = ui.memoryAgentId;
+      const targetRelPath = ui.memoryTarget || 'general.txt';
+      if (!targetAgentId) return;
       const ta = document.getElementById('gcMemoryTextarea');
       if (!ta) return;
+      const valueToSave = ta.value;
       try {
-        const res = await api(`/api/chat/memories/${encodeURIComponent(ui.memoryAgentId)}`, {
+        const res = await api(`/api/chat/memories/${encodeURIComponent(targetAgentId)}`, {
           method: 'PUT',
-          body: JSON.stringify({ relPath: ui.memoryTarget || 'general.txt', content: ta.value }),
+          body: JSON.stringify({ relPath: targetRelPath, content: valueToSave }),
         });
-        ui.memorySnapshot = res.memory || ui.memorySnapshot;
-        ui.memoryDirty = false;
-        const room = getActiveRoom();
-        const old = document.getElementById('gcMemoryDrawer');
-        if (old && room) old.outerHTML = renderMemoryDrawerHtml(room);
+        if (ui.memoryAgentId === targetAgentId) {
+          ui.memorySnapshot = res.memory || ui.memorySnapshot;
+          if ((ui.memoryTarget || 'general.txt') === targetRelPath) {
+            ui.memoryDirty = false;
+            ui.memoryDraft = null;
+          }
+          const room = getActiveRoom();
+          if (room) {
+            replaceMemoryDrawerInPlace(room, {
+              ensureActiveTabVisible: false,
+              ensureActiveFileVisible: false,
+            });
+          }
+        }
         toast('已保存到本地 /memory/ 文件夹', 'success');
       } catch (err) {
         toast(err.message || '保存记忆失败', 'error');
@@ -908,18 +1077,31 @@
     }
 
     async function clearCurrentMemory(deleteFile = false) {
-      if (!ui.memoryAgentId) return;
+      const targetAgentId = ui.memoryAgentId;
+      const targetRelPath = ui.memoryTarget || 'general.txt';
+      if (!targetAgentId) return;
       try {
-        const qs = `relPath=${encodeURIComponent(ui.memoryTarget || 'general.txt')}${deleteFile ? '&delete=1' : ''}`;
-        const res = await api(`/api/chat/memories/${encodeURIComponent(ui.memoryAgentId)}?${qs}`, {
+        const qs = `relPath=${encodeURIComponent(targetRelPath)}${deleteFile ? '&delete=1' : ''}`;
+        const res = await api(`/api/chat/memories/${encodeURIComponent(targetAgentId)}?${qs}`, {
           method: 'DELETE',
         });
-        ui.memorySnapshot = res.memory || null;
-        if (deleteFile) ui.memoryTarget = 'general.txt';
-        ui.memoryDirty = false;
-        const room = getActiveRoom();
-        const old = document.getElementById('gcMemoryDrawer');
-        if (old && room) old.outerHTML = renderMemoryDrawerHtml(room);
+        if (ui.memoryAgentId === targetAgentId) {
+          ui.memorySnapshot = res.memory || null;
+          if (deleteFile && (ui.memoryTarget || 'general.txt') === targetRelPath) {
+            ui.memoryTarget = 'general.txt';
+          }
+          if ((ui.memoryTarget || 'general.txt') === targetRelPath || deleteFile) {
+            ui.memoryDirty = false;
+            ui.memoryDraft = null;
+          }
+          const room = getActiveRoom();
+          if (room) {
+            replaceMemoryDrawerInPlace(room, {
+              ensureActiveTabVisible: false,
+              ensureActiveFileVisible: false,
+            });
+          }
+        }
         toast(deleteFile ? '已删除该主题记忆文件' : '已重置该记忆文件', 'info');
       } catch (err) {
         toast(err.message || '操作失败', 'error');
@@ -1000,7 +1182,7 @@
                       ${avatarHtml(ag, 32, '', false)}
                       <div class="gc-member-pick-info">
                         <strong class="truncate">${esc(ag.name)}</strong>
-                        <span class="subtle truncate" style="font-size:11px;">${esc(ag.role || 'AI')} · ${autoCapable ? '支持自动群聊' : ag.adapter}</span>
+                        <span class="subtle truncate" style="font-size:11px;">${esc(chatIdentityLabel(ag))} · ${autoCapable ? '支持自动群聊' : ag.adapter}</span>
                       </div>
                     </label>
                   `;

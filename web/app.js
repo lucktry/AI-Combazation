@@ -2033,7 +2033,7 @@
                               ${av}
                               <span class="home-gc-member-meta">
                                 <strong class="truncate">${escapeHtml(ag.name)}</strong>
-                                <span class="subtle truncate">${escapeHtml(ag.role || 'AI 成员')}</span>
+                                <span class="subtle truncate">${escapeHtml(window.aiAvatars?.getGroupChatIdentityLabel?.(ag) || '群成员')}</span>
                               </span>
                               <span class="home-gc-member-flag">${isSel ? '✓ 已加入' : '+ 加入'}</span>
                             </button>
@@ -4266,19 +4266,25 @@
                       <div style="min-width:0;">
                         <div style="font-weight:650;font-size:15.5px;" class="truncate">${escapeHtml(agent.name)}</div>
                         <div style="display:flex;align-items:center;gap:6px;margin-top:2px;">
-                          <select class="select select-sm" style="padding:2px 6px;font-size:12px;" onchange="window.appUI.quickUpdateAgentRole(${jsArg(agent.id)}, this.value)" aria-label="成员角色">
-                            ${
-                              presetRoles.includes(agent.role)
-                                ? ''
-                                : `<option value="${escapeHtml(agent.role)}" selected>${escapeHtml(agent.role || '自定义角色')}</option>`
-                            }
-                            ${presetRoles
-                              .map(
-                                (r) =>
-                                  `<option value="${r}" ${agent.role === r ? 'selected' : ''}>${r}</option>`
-                              )
-                              .join('')}
-                          </select>
+                          ${(() => {
+                            const ownOpt = window.aiAvatars?.getOwnIdentityOption?.(agent) || null;
+                            const cardRoleOptions = ownOpt ? [ownOpt.label, ...presetRoles] : [...presetRoles];
+                            return `
+                              <select class="select select-sm" style="padding:2px 6px;font-size:12px;" data-agent-role-select="${escapeHtml(agent.id)}" onchange="window.appUI.quickUpdateAgentRole(${jsArg(agent.id)}, this.value)" aria-label="成员角色">
+                                ${
+                                  cardRoleOptions.includes(agent.role)
+                                    ? ''
+                                    : `<option value="${escapeHtml(agent.role)}" selected>${escapeHtml(agent.role || '自定义角色')}</option>`
+                                }
+                                ${cardRoleOptions
+                                  .map(
+                                    (r) =>
+                                      `<option value="${escapeHtml(r)}" ${agent.role === r ? 'selected' : ''}>${escapeHtml(r)}</option>`
+                                  )
+                                  .join('')}
+                              </select>
+                            `;
+                          })()}
                         </div>
                       </div>
                     </div>
@@ -6097,10 +6103,27 @@
           }
           <div class="field-group" ${showEffortRow ? '' : 'style="grid-column:span 2;"'}>
             <label class="field-label">成员角色</label>
-            <select class="select select-sm" onchange="window.appUI.updateAgentForm('role', this.value, false)">
-              ${presetRoles.includes(f.role) ? '' : `<option value="${escapeHtml(f.role)}" selected>${escapeHtml(f.role || '自定义角色')}</option>`}
-              ${presetRoles.map((r) => `<option value="${r}" ${f.role === r ? 'selected' : ''}>${r}</option>`).join('')}
-            </select>
+            ${(() => {
+              const modalPreviewAgent = {
+                id: f.id || '',
+                name: f.name || '',
+                config: {
+                  cliPreset: f.adapter === 'cli' ? f.cliPreset : undefined,
+                  apiFormat: f.adapter === 'api' ? f.apiFormat : undefined,
+                  model: f.model || undefined,
+                  cliModel: f.model || undefined,
+                  modelDisplayName: f.modelDisplayName || undefined,
+                },
+              };
+              const modalOwnOpt = window.aiAvatars?.getOwnIdentityOption?.(modalPreviewAgent) || null;
+              const modalRoleOptions = modalOwnOpt ? [modalOwnOpt.label, ...presetRoles] : [...presetRoles];
+              return `
+                <select id="agentModalRoleSelect" class="select select-sm" onchange="window.appUI.onAgentModalRoleChange(this.value)">
+                  ${modalRoleOptions.includes(f.role) ? '' : `<option value="${escapeHtml(f.role)}" selected>${escapeHtml(f.role || '自定义角色')}</option>`}
+                  ${modalRoleOptions.map((r) => `<option value="${escapeHtml(r)}" ${f.role === r ? 'selected' : ''}>${escapeHtml(r)}</option>`).join('')}
+                </select>
+              `;
+            })()}
           </div>
         </div>
 
@@ -8040,15 +8063,50 @@
     },
 
     async quickUpdateAgentRole(agentId, newRole) {
+      const agent = getAgent(agentId);
+      const ownOpt = window.aiAvatars?.getOwnIdentityOption?.(agent) || null;
+      const isOwnIdentity = Boolean(ownOpt && newRole === ownOpt.label);
+      const payload = isOwnIdentity
+        ? { role: ownOpt.label, personaMode: 'manual', personaId: ownOpt.key }
+        : { role: newRole };
       try {
         await api(`/api/agents/${encodeURIComponent(agentId)}`, {
           method: 'PUT',
-          body: JSON.stringify({ role: newRole }),
+          body: JSON.stringify(payload),
         });
         await refreshStateSilent();
-        showToast(`已更新成员角色为「${newRole}」`, 'success');
+        showToast(
+          isOwnIdentity
+            ? `已切换为「${ownOpt.label}」身份并同步人设`
+            : `已更新成员角色为「${newRole}」`,
+          'success'
+        );
       } catch (err) {
-        showToast(err.message, 'error');
+        renderCurrentPage(); // roll back select value to persisted state
+        showToast(err.message || '保存角色失败，已恢复原选项', 'error');
+      }
+    },
+
+    onAgentModalRoleChange(newRole) {
+      if (!state.agentForm) return;
+      const f = state.agentForm;
+      f.role = newRole;
+      const previewAgent = {
+        id: f.id || '',
+        name: f.name || '',
+        config: {
+          cliPreset: f.adapter === 'cli' ? f.cliPreset : undefined,
+          apiFormat: f.adapter === 'api' ? f.apiFormat : undefined,
+          model: f.model || undefined,
+          cliModel: f.model || undefined,
+          modelDisplayName: f.modelDisplayName || undefined,
+        },
+      };
+      const ownOpt = window.aiAvatars?.getOwnIdentityOption?.(previewAgent) || null;
+      if (ownOpt && newRole === ownOpt.label) {
+        f.personaMode = 'manual';
+        f.personaId = ownOpt.key;
+        renderAgentModal();
       }
     },
 

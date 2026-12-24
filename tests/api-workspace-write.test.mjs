@@ -292,7 +292,7 @@ async function startMockOpenAiServer() {
 }
 
 async function startHub(dataDir) {
-  const child = spawn(EXE_PATH, ['--data-dir', dataDir, '--port', '0', '--no-browser'], {
+  const child = spawn(EXE_PATH, ['--data-dir', dataDir, '--port', '0', '--no-open'], {
     stdio: ['ignore', 'pipe', 'pipe'],
     windowsHide: true,
   });

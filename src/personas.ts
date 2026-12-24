@@ -16,6 +16,26 @@ export const KNOWN_PERSONA_KEYS = [
   'llama',
 ] as const;
 
+export const AI_GIRL_IDENTITY_LABELS: Record<string, string> = {
+  gpt: 'GPT 娘',
+  gemini: 'Gemini 娘',
+  deepseek: 'DeepSeek 娘',
+  claude: 'Claude 娘',
+  grok: 'Grok 娘',
+  kimi: 'Kimi 娘',
+  glm: 'GLM 娘',
+  qwen: 'Qwen 娘',
+  seed: 'Seed 娘',
+  minimax: 'MiniMax 娘',
+  llama: 'Llama 娘',
+};
+
+export function getAiGirlIdentityLabel(key: string | null | undefined): string | null {
+  if (!key) return null;
+  const norm = key === 'codex' ? 'gpt' : key.trim().toLowerCase();
+  return AI_GIRL_IDENTITY_LABELS[norm] || null;
+}
+
 export const PERSONA_BLOCK_MARKER = '[AI_GIRLS_PERSONA:';
 
 export function normalizePersonaMode(raw: unknown, fallback: AgentPersonaMode = 'auto'): AgentPersonaMode {
@@ -137,6 +157,69 @@ export function resolveAgentPersona(agent: AgentConfig | null | undefined): Reso
     available: true,
     profile,
   };
+}
+
+export interface GroupChatIdentity {
+  key: string | null;
+  identityLabel: string;
+  profile: EmbeddedAiGirlPersonaItem | null;
+}
+
+/**
+ * Resolves a member's universal AI group-chat identity strictly from their own
+ * model/vendor/name — completely independent of work role, personaMode, or manual
+ * personaId mismatch. Unknown models receive a neutral '群成员' identity with no persona.
+ */
+export function resolveGroupChatIdentity(
+  agent: Pick<AgentConfig, 'id' | 'name' | 'config'> | null | undefined
+): GroupChatIdentity {
+  const key = detectAgentPersonaKey(agent);
+  if (!key) {
+    return { key: null, identityLabel: '群成员', profile: null };
+  }
+  const identityLabel = AI_GIRL_IDENTITY_LABELS[key] || '群成员';
+  const manifest = getEmbeddedAiGirlsPersonasManifest();
+  const profile =
+    manifest.enabled && Array.isArray(manifest.items)
+      ? manifest.items.find((it) => it && it.key === key) || null
+      : null;
+  return { key, identityLabel, profile };
+}
+
+export function buildGroupChatPersonaPromptBlock(
+  agent: Pick<AgentConfig, 'id' | 'name' | 'config'> | null | undefined
+): string {
+  const resolved = resolveGroupChatIdentity(agent);
+  const p = resolved.profile;
+  if (!p) return '';
+
+  const o = p.original;
+  const header = `${PERSONA_BLOCK_MARKER}${p.key}:chat] ${resolved.identityLabel}（来源：HABAI182 / AI Girls Atlas · CC BY 4.0）`;
+  const priorityNote =
+    '优先级声明：群聊中所有可识别成员固定使用各自对应的 AI 娘身份参与互动，独立于工作职责；用户明确设定的群聊话题、群规与成员自身记忆内容高于风格参考。以下仅属原创角色设定草案，与真实模型能力评测严格区分。';
+  const dialogueLines =
+    p.dialogues && p.dialogues.length > 0
+      ? [
+          '示范对白（仅作口吻参考，勿机械照抄，非真实模型输出）：',
+          ...p.dialogues.map((d) => `- 「${d.text}」`),
+        ].join('\n')
+      : '';
+
+  return [
+    header,
+    priorityNote,
+    `角色定位：${o.role}`,
+    `核心动机：${o.motivation}`,
+    `性格反差：${o.tension}`,
+    `说话口吻：${o.speech}`,
+    `工作方式：${o.workflow}`,
+    `澄清方式：${o.clarification}`,
+    `纠错方式：${o.correction}`,
+    `关怀方式：${o.care}`,
+    dialogueLines,
+  ]
+    .filter(Boolean)
+    .join('\n');
 }
 
 export function buildPersonaPromptBlock(
