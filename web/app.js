@@ -3306,7 +3306,11 @@
 
               return `
                 <div class="chat-msg">
-                  <div class="chat-avatar" style="background:${escapeHtml(avatarBg)};">${escapeHtml(avatarText)}</div>
+                  ${
+                    !isUser && msg.fromAgentId !== 'hub' && window.aiAvatars
+                      ? window.aiAvatars.renderAvatarHtml(sender || { id: msg.fromAgentId, name: senderName }, { size: 36, interactive: true })
+                      : `<div class="chat-avatar" style="background:${escapeHtml(avatarBg)};">${escapeHtml(avatarText)}</div>`
+                  }
                   <div class="chat-bubble ${isUser ? 'user-bubble' : ''} ${isPrivate ? 'private-bubble' : ''} ${isSummary ? 'summary-bubble' : ''}">
                     <div class="chat-bubble-head">
                       <div class="chat-sender">
