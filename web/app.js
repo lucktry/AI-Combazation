@@ -4096,6 +4096,19 @@
                       <div class="agent-meta-v">${escapeHtml(st.activeTaskTitle || '空闲')}</div>
                     </div>
                     <div class="agent-meta-cell">
+                      <div class="agent-meta-k">AI 娘人设</div>
+                      <div class="agent-meta-v">${escapeHtml(
+                        (() => {
+                          if (!window.aiAvatars?.resolvePersonaPreview) return '—';
+                          const rp = window.aiAvatars.resolvePersonaPreview(agent);
+                          if (rp.mode === 'off') return '已关闭';
+                          if (rp.profile) return `${rp.profile.displayName}（${rp.mode === 'manual' ? '手动' : '自动'}）`;
+                          if (rp.matchedBy === 'none') return '未强配（未知）';
+                          return rp.manifest?.enabled ? '未匹配' : '无图集构建';
+                        })()
+                      )}</div>
+                    </div>
+                    <div class="agent-meta-cell">
                       <div class="agent-meta-k">最后活动 / 验证</div>
                       <div class="agent-meta-v">${escapeHtml(formatRelativeTime(st.lastSeen || st.verifiedAt))}</div>
                     </div>
@@ -5347,6 +5360,8 @@
       cliReuseSession: Boolean(cfg.cliReuseSession),
       customDiscoveryCommand: cfg.customDiscoveryCommand || '',
       systemPrompt: existing ? existing.systemPrompt || '' : seed.systemPrompt || '',
+      personaMode: existing?.personaMode || seed.personaMode || 'auto',
+      personaId: existing?.personaId || seed.personaId || '',
       showAdvanced: false,
       manualModelMode: false,
       modelSearch: '',
@@ -5871,6 +5886,84 @@
         </div>
 
         ${f.effortNotice ? `<div class="effort-hint-box">${escapeHtml(f.effortNotice)}</div>` : ''}
+
+        ${(() => {
+          const pManifest = window.aiAvatars?.getPersonasManifest?.() || { enabled: false, items: [], attribution: 'HABAI182 / AI Girls Atlas', license: 'CC BY 4.0' };
+          const previewAgent = {
+            id: f.id || '',
+            name: f.name || '',
+            personaMode: f.personaMode || 'auto',
+            personaId: f.personaId || '',
+            config: {
+              cliPreset: f.adapter === 'cli' ? f.cliPreset : undefined,
+              apiFormat: f.adapter === 'api' ? f.apiFormat : undefined,
+              model: f.model || undefined,
+              cliModel: f.model || undefined,
+              modelDisplayName: f.modelDisplayName || undefined,
+            },
+          };
+          const resolvedP = window.aiAvatars?.resolvePersonaPreview?.(previewAgent) || { mode: f.personaMode || 'auto', profile: null, matchedBy: 'none' };
+          const pProfile = resolvedP.profile;
+          const pItems = Array.isArray(pManifest.items) ? pManifest.items : [];
+          return `
+            <div class="detect-status-bar" id="agentPersonaBox" style="flex-direction:column;align-items:stretch;gap:8px;">
+              <div class="form-row-2" style="align-items:end;">
+                <div class="field-group">
+                  <label class="field-label">AI 娘人设风格（仅影响口吻，不覆盖职责与提示词）</label>
+                  <select id="agentPersonaMode" class="select select-sm" onchange="window.appUI.updateAgentForm('personaMode', this.value, true)">
+                    <option value="auto" ${(f.personaMode || 'auto') === 'auto' ? 'selected' : ''}>自动匹配（按名称/模型）</option>
+                    <option value="manual" ${f.personaMode === 'manual' ? 'selected' : ''}>手动指定人设</option>
+                    <option value="off" ${f.personaMode === 'off' ? 'selected' : ''}>关闭人设注入</option>
+                  </select>
+                </div>
+                ${
+                  f.personaMode === 'manual'
+                    ? `
+                  <div class="field-group">
+                    <label class="field-label">选择人设角色</label>
+                    <select id="agentPersonaId" class="select select-sm" onchange="window.appUI.updateAgentForm('personaId', this.value, true)">
+                      ${pItems.length > 0
+                        ? pItems
+                            .map(
+                              (it) =>
+                                `<option value="${escapeHtml(it.key)}" ${f.personaId === it.key ? 'selected' : ''}>${escapeHtml(it.displayName)}（${escapeHtml(it.key)}）</option>`
+                            )
+                            .join('')
+                        : `<option value="">当前构建未内嵌人设资料</option>`}
+                    </select>
+                  </div>
+                `
+                    : `<div class="muted" style="font-size:12px;padding-bottom:6px;">
+                        ${f.personaMode === 'off'
+                          ? '已关闭：群聊与工作流均不附加 AI 娘人设提示。'
+                          : pProfile
+                            ? `当前自动匹配：<strong>${escapeHtml(pProfile.displayName)}</strong>`
+                            : pManifest.enabled
+                              ? '未识别到对应厂商，不强配人设。'
+                              : '无图集构建（未内嵌人设资料）。'}
+                      </div>`
+                }
+              </div>
+              <div id="agentPersonaSummary" class="muted" style="font-size:12px;line-height:1.55;">
+                ${
+                  pProfile
+                    ? `<div><strong>${escapeHtml(pProfile.name)}</strong> · 定位：${escapeHtml(pProfile.original.role)}</div>
+                       <div>口吻：${escapeHtml(pProfile.original.speech)}</div>
+                       <div>反差：${escapeHtml(pProfile.original.tension)}</div>
+                       <div>工作/纠错：${escapeHtml(pProfile.original.workflow)} / ${escapeHtml(pProfile.original.correction)}</div>`
+                    : f.personaMode === 'off'
+                      ? '仅使用你在下方填写的系统提示词、角色职责与成员记忆。'
+                      : pManifest.enabled
+                        ? '可选择「手动指定人设」选用 11 位 AI 娘之一，或保持自动匹配不对未知成员强配。'
+                        : '当前为普通构建，未内嵌 AI Girls Atlas 人设资料；不影响正常对话与工作流。'
+                }
+                <div class="subtle" style="font-size:11px;margin-top:4px;">
+                  来源：${escapeHtml(pManifest.attribution || 'HABAI182 / AI Girls Atlas')} · ${escapeHtml(pManifest.license || 'CC BY 4.0')}（原创设定草案，非真实模型能力评测；切换人设不会覆盖自定义头像、职责、提示词与记忆）
+                </div>
+              </div>
+            </div>
+          `;
+        })()}
 
         <div class="field-group">
           <label class="field-label">系统提示词（决定该成员的专业职责与风格）</label>
@@ -8321,6 +8414,19 @@
     updateAgentForm(key, value, rerender = false) {
       if (!state.agentForm) return;
       const f = state.agentForm;
+      if (key === 'personaMode' && value === 'manual' && !f.personaId && window.aiAvatars?.getPersonasManifest) {
+        const detected = window.aiAvatars.detectPersona?.({
+          id: f.id || '',
+          name: f.name || '',
+          config: { cliPreset: f.cliPreset, apiFormat: f.apiFormat, model: f.model, cliModel: f.model },
+        });
+        const items = window.aiAvatars.getPersonasManifest().items || [];
+        const pickedKey =
+          detected && detected !== 'generic' && items.some((x) => x.key === detected)
+            ? detected
+            : items[0]?.key || '';
+        f.personaId = pickedKey;
+      }
       f[key] = value;
       if (key === 'adapter' || key === 'cliPreset' || key === 'dshProvider' || key === 'apiFormat') {
         f.model = '';
@@ -8666,6 +8772,8 @@
               role: f.role,
               color: f.color,
               adapter: f.adapter,
+              personaMode: f.personaMode || 'auto',
+              personaId: f.personaMode === 'manual' ? (f.personaId || undefined) : undefined,
               systemPrompt: f.systemPrompt || '',
               config,
             }),
@@ -8679,6 +8787,8 @@
               role: f.role,
               color: f.color,
               adapter: f.adapter,
+              personaMode: f.personaMode || 'auto',
+              personaId: f.personaMode === 'manual' ? (f.personaId || undefined) : undefined,
               systemPrompt: f.systemPrompt || '',
               config,
             }),

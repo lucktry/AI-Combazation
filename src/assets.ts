@@ -3,8 +3,10 @@ import path from 'node:path';
 import {
   EMBEDDED_AI_GIRLS_BINARY,
   EMBEDDED_AI_GIRLS_MANIFEST,
+  EMBEDDED_AI_GIRLS_PERSONAS,
   EMBEDDED_ASSETS,
   type EmbeddedAiGirlsManifest,
+  type EmbeddedAiGirlsPersonasManifest,
 } from './generated/assets';
 
 const decodedAiGirlCache = new Map<string, { buffer: Buffer; mime: string; sha256: string }>();
@@ -31,8 +33,12 @@ export function getEmbeddedAiGirlsManifest(): EmbeddedAiGirlsManifest {
   return EMBEDDED_AI_GIRLS_MANIFEST;
 }
 
+export function getEmbeddedAiGirlsPersonasManifest(): EmbeddedAiGirlsPersonasManifest {
+  return EMBEDDED_AI_GIRLS_PERSONAS;
+}
+
 export function getEmbeddedAiGirlsManifestScript(): string {
-  return `window.__AI_GIRLS_PACK__ = ${JSON.stringify(EMBEDDED_AI_GIRLS_MANIFEST)};\n`;
+  return `window.__AI_GIRLS_PACK__ = ${JSON.stringify(EMBEDDED_AI_GIRLS_MANIFEST)};\nwindow.__AI_GIRLS_PERSONAS__ = ${JSON.stringify(EMBEDDED_AI_GIRLS_PERSONAS)};\n`;
 }
 
 export function getEmbeddedAiGirlAsset(key: string): { buffer: Buffer; mime: string; sha256: string } | null {

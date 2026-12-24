@@ -242,11 +242,17 @@
 
   function detectPersona(agent) {
     if (!agent) return 'generic';
+    const apiFormatHint =
+      agent.config?.apiFormat &&
+      agent.config.apiFormat !== 'openai' &&
+      agent.config.apiFormat !== 'ollama'
+        ? agent.config.apiFormat
+        : '';
     const hay = [
       agent.id,
       agent.name,
       agent.config?.cliPreset,
-      agent.config?.apiFormat,
+      apiFormatHint,
       agent.config?.model,
       agent.config?.cliModel,
       agent.config?.modelDisplayName,
@@ -504,6 +510,52 @@
     });
   }
 
+  function getPersonasManifest() {
+    const raw = window.__AI_GIRLS_PERSONAS__;
+    if (raw && typeof raw === 'object') return raw;
+    return {
+      enabled: false,
+      count: 0,
+      attribution: 'HABAI182 / AI Girls Atlas',
+      license: 'CC BY 4.0',
+      licenseUrl: 'https://creativecommons.org/licenses/by/4.0/',
+      scopeNote: '当前为无图集普通构建，未内嵌 AI 娘人设资料，不影响正常使用。',
+      adaptationNote: '',
+      items: [],
+    };
+  }
+
+  function detectPersonaNullable(agent) {
+    const p = detectPersona(agent);
+    return p === 'generic' ? null : p;
+  }
+
+  function resolvePersonaPreview(agent) {
+    const manifest = getPersonasManifest();
+    const rawMode = agent?.personaMode;
+    const mode = rawMode === 'manual' || rawMode === 'off' ? rawMode : 'auto';
+    const rawId = String(agent?.personaId || '').trim().toLowerCase();
+    const reqId = rawId === 'codex' ? 'gpt' : rawId;
+    if (mode === 'off') {
+      return { mode: 'off', resolvedKey: null, matchedBy: 'off', profile: null, manifest };
+    }
+    const key = mode === 'manual' ? reqId : detectPersonaNullable(agent);
+    if (!key) {
+      return { mode, resolvedKey: null, matchedBy: 'none', profile: null, manifest };
+    }
+    const profile =
+      manifest.enabled && Array.isArray(manifest.items)
+        ? manifest.items.find((it) => it && it.key === key) || null
+        : null;
+    return {
+      mode,
+      resolvedKey: profile ? profile.key : key,
+      matchedBy: profile ? mode : 'unavailable',
+      profile,
+      manifest,
+    };
+  }
+
   function openNoticesModal() {
     hideHoverPreview();
     closeNoticesModal();
@@ -555,6 +607,21 @@
           ${escHtml(manifest.disclaimer)}
           ${manifest.noticesHeader ? `<div class="muted" style="margin-top:4px;font-size:11.5px;white-space:pre-line;">${escHtml(manifest.noticesHeader)}</div>` : ''}
         </div>
+        ${(() => {
+          const pm = getPersonasManifest();
+          return `
+            <div class="ai-notices-disclaimer" style="margin-top:8px;border-color:rgba(59,130,246,0.35);">
+              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:4px;">
+                <strong>AI 娘人设资料署名与许可</strong>
+                <span class="badge ${pm.enabled ? 'badge-primary' : 'badge-muted'}">${pm.enabled ? `已内嵌 ${pm.count} 位人设` : '普通构建（未内嵌）'}</span>
+              </div>
+              <div class="muted" style="font-size:12px;line-height:1.55;">
+                署名：<strong>${escHtml(pm.attribution || 'HABAI182 / AI Girls Atlas')}</strong> · 许可：<strong>${escHtml(pm.license || 'CC BY 4.0')}</strong>（<a href="${escHtml(pm.licenseUrl || 'https://creativecommons.org/licenses/by/4.0/')}" target="_blank" rel="noopener">${escHtml(pm.licenseUrl || 'https://creativecommons.org/licenses/by/4.0/')}</a>）<br />
+                ${escHtml(pm.scopeNote || '')}${pm.adaptationNote ? `<br />改编说明：${escHtml(pm.adaptationNote)}` : ''}
+              </div>
+            </div>
+          `;
+        })()}
         ${listHtml}
       </div>
     `;
@@ -632,6 +699,8 @@
     detectPersona,
     getPackManifest,
     getPackItem,
+    getPersonasManifest,
+    resolvePersonaPreview,
     getSvgDataUri,
     getAvatarInfo,
     getAvatarSrc,

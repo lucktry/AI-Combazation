@@ -213,6 +213,8 @@ export interface AgentAdapterConfig {
   webUrlHint?: string;
 }
 
+export type AgentPersonaMode = 'auto' | 'manual' | 'off';
+
 export interface AgentConfig {
   id: string;
   name: string;
@@ -221,6 +223,8 @@ export interface AgentConfig {
   avatar: string;
   avatarFile?: string;
   avatarUpdatedAt?: string;
+  personaMode?: AgentPersonaMode;
+  personaId?: string;
   adapter: AdapterType;
   systemPrompt: string;
   config: AgentAdapterConfig;

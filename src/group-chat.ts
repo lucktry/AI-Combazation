@@ -6,6 +6,7 @@ import { writeFileAtomicFsync } from './gate-artifact';
 import type { Hub } from './hub';
 import { redactSecrets } from './model-discovery';
 import { ValidationError } from './orchestrator';
+import { buildPersonaPromptBlock } from './personas';
 import type { AgentConfig } from './types';
 
 export type ChatVibeId = 'casual' | 'roleplay' | 'debate' | 'teahouse';
@@ -1350,11 +1351,13 @@ export class GroupChatManager {
     const preset = CHAT_VIBE_PRESETS.find((v) => v.id === room.vibe) || CHAT_VIBE_PRESETS[0];
 
     // Layer 1: Roleplay Prompt (profile / core memory / state / principles)
+    const personaBlock = buildPersonaPromptBlock(speaker, 'chat');
     const roleplayPrompt = [
       '=== [1. Roleplay Prompt: Profile / Core Memory / State / Principles] ===',
       `角色名：${speaker.name}（id: ${speaker.id}）`,
       `角色定位：${speaker.role || 'AI 群成员'}`,
       speaker.systemPrompt?.trim() ? `基础设定：${speaker.systemPrompt.trim()}` : '',
+      personaBlock,
       `核心与个人记忆 (general.txt)：\n${snap.generalFile.content.slice(-MAX_CORE_MEMORY_PROMPT_CHARS).trim() || '（暂无记录）'}`,
       [
         '行为准则 (Principles)：',

@@ -11,7 +11,9 @@ import {
   getEmbeddedAiGirlAsset,
   getEmbeddedAiGirlsManifest,
   getEmbeddedAiGirlsManifestScript,
+  getEmbeddedAiGirlsPersonasManifest,
 } from './assets';
+import { normalizePersonaId, normalizePersonaMode } from './personas';
 import {
   createWorkspaceCheckpoint,
   diffCheckpointWithCurrent,
@@ -870,6 +872,9 @@ export async function startServer(
       if (method === 'GET' && pathname === '/api/avatar-pack') {
         return sendJson(res, 200, getEmbeddedAiGirlsManifest());
       }
+      if (method === 'GET' && pathname === '/api/personas') {
+        return sendJson(res, 200, getEmbeddedAiGirlsPersonasManifest());
+      }
       if (method === 'GET' && pathname.startsWith('/assets/ai-girls/')) {
         const key = decodeURIComponent(pathname.slice('/assets/ai-girls/'.length)).replace(/\.(jpg|jpeg|webp|png)$/i, '');
         const asset = getEmbeddedAiGirlAsset(key);
@@ -1157,6 +1162,17 @@ export async function startServer(
           return sendJson(res, 400, { error: 'id, name, and adapter are required' });
         }
         const existing = hub.store.getAgent(body.id.trim());
+        const hasPersonaMode = Object.prototype.hasOwnProperty.call(body, 'personaMode');
+        const hasPersonaId = Object.prototype.hasOwnProperty.call(body, 'personaId');
+        const personaMode = hasPersonaMode
+          ? normalizePersonaMode(body.personaMode, existing?.personaMode || 'auto')
+          : normalizePersonaMode(existing?.personaMode, 'auto');
+        const personaId =
+          personaMode === 'manual'
+            ? hasPersonaId
+              ? normalizePersonaId(body.personaId)
+              : normalizePersonaId(existing?.personaId)
+            : undefined;
         const saved = hub.store.upsertAgent({
           id: body.id.trim(),
           name: body.name.trim(),
@@ -1165,6 +1181,8 @@ export async function startServer(
           avatar: body.avatar || body.name.slice(0, 2).toUpperCase(),
           avatarFile: existing?.avatarFile,
           avatarUpdatedAt: existing?.avatarUpdatedAt,
+          personaMode,
+          personaId,
           adapter: body.adapter,
           systemPrompt: body.systemPrompt || '',
           config: resolveProtectedAgentConfig(hub, body.config || {}, existing),
@@ -1267,12 +1285,25 @@ export async function startServer(
           const body = await readJsonBody<Partial<AgentConfig>>(req);
           const existing = hub.store.getAgent(agentId);
           if (!existing) return sendJson(res, 404, { error: 'Agent not found' });
+          const hasPersonaMode = Object.prototype.hasOwnProperty.call(body, 'personaMode');
+          const hasPersonaId = Object.prototype.hasOwnProperty.call(body, 'personaId');
+          const personaMode = hasPersonaMode
+            ? normalizePersonaMode(body.personaMode, existing.personaMode || 'auto')
+            : normalizePersonaMode(existing.personaMode, 'auto');
+          const personaId =
+            personaMode === 'manual'
+              ? hasPersonaId
+                ? normalizePersonaId(body.personaId)
+                : normalizePersonaId(existing.personaId)
+              : undefined;
           const updated = hub.store.upsertAgent({
             ...existing,
             ...body,
             id: agentId,
             avatarFile: existing.avatarFile,
             avatarUpdatedAt: existing.avatarUpdatedAt,
+            personaMode,
+            personaId,
             config: resolveProtectedAgentConfig(hub, body.config ?? {}, existing),
           });
           broadcastUi('state:snapshot', buildStateSnapshot(req.headers.host));
