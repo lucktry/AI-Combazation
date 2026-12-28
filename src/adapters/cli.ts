@@ -9,6 +9,7 @@ import {
   detectDeepSeekHarness,
   detectNodeExecutable,
 } from '../detector';
+import { buildMinimalSubprocessEnv } from '../env-sanitize';
 import type { AgentConfig, CodexSandboxMode } from '../types';
 import type { AdapterContext } from './api';
 
@@ -44,14 +45,42 @@ async function spawnAndStream(params: {
   stdinText?: string;
   timeoutMs: number;
   signal: AbortSignal;
+  cliPreset?: string;
   extraEnv?: Record<string, string>;
+  onProgress?: AdapterContext['onProgress'];
   onStdoutLine?: (line: string) => void;
   onStderrLine?: (line: string) => void;
 }): Promise<ProcessRunResult> {
   return new Promise((resolve, reject) => {
+    const startMs = Date.now();
+    let firstOutSeen = false;
+    let lastEmitMs = 0;
+    const waitTimer = params.onProgress
+      ? setInterval(() => {
+          if (firstOutSeen) return;
+          const waited = Math.max(0, Math.floor((Date.now() - startMs) / 1000));
+          params.onProgress?.({
+            phase: 'waiting_first_token',
+            streaming: true,
+            lastEventText: `CLI 任务运行中，等待首个输出（已等待 ${waited} 秒）`,
+          });
+        }, 2000)
+      : undefined;
+    waitTimer?.unref?.();
+
+    params.onProgress?.({
+      phase: 'waiting_first_token',
+      streaming: true,
+      lastEventText: `CLI 任务已启动（${path.basename(params.command)}），等待输出...`,
+    });
+
     const child = spawn(params.command, params.args, {
       cwd: params.cwd,
-      env: params.extraEnv ? { ...process.env, ...params.extraEnv } : process.env,
+      env: buildMinimalSubprocessEnv({
+        purpose: 'cli',
+        cliPreset: params.cliPreset,
+        extraEnv: params.extraEnv,
+      }),
       windowsHide: true,
       stdio: ['pipe', 'pipe', 'pipe'],
     });
@@ -77,6 +106,7 @@ async function spawnAndStream(params: {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      if (waitTimer) clearInterval(waitTimer);
       params.signal.removeEventListener('abort', onAbort);
       reject(err);
     };
@@ -114,6 +144,23 @@ async function spawnAndStream(params: {
     child.stdout.on('data', (chunk: Buffer) => {
       const text = chunk.toString('utf8');
       stdout += text;
+      if (params.onProgress && text.trim()) {
+        if (!firstOutSeen) {
+          firstOutSeen = true;
+          if (waitTimer) clearInterval(waitTimer);
+        }
+        const nowMs = Date.now();
+        if (nowMs - lastEmitMs >= 150) {
+          lastEmitMs = nowMs;
+          const tail = stdout.length > 1000 ? `…${stdout.slice(-1000)}` : stdout;
+          params.onProgress({
+            phase: 'streaming',
+            streaming: true,
+            lastEventText: `CLI 正在输出（${stdout.length} 字符）`,
+            answerPreview: tail,
+          });
+        }
+      }
       outBuf = flushLines(outBuf + text, false, params.onStdoutLine);
     });
 
@@ -131,9 +178,17 @@ async function spawnAndStream(params: {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      if (waitTimer) clearInterval(waitTimer);
       params.signal.removeEventListener('abort', onAbort);
       flushLines(outBuf, true, params.onStdoutLine);
       flushLines(errBuf, true, params.onStderrLine);
+      if (code === 0 && params.onProgress) {
+        params.onProgress({
+          phase: 'completed',
+          streaming: true,
+          lastEventText: `CLI 执行完成（${stdout.length} 字符）`,
+        });
+      }
       resolve({ code, stdout, stderr });
     });
 
@@ -242,6 +297,8 @@ async function runDshCli(
       stdinText: formatPromptWithSystem(agent, prompt),
       timeoutMs,
       signal: ctx.signal,
+      cliPreset: 'dsh',
+      onProgress: ctx.onProgress,
       onStdoutLine: (line) => {
         if (!useJson) {
           ctx.onLog?.('stdout', line);
@@ -418,6 +475,8 @@ async function runCodexCli(
       stdinText: formatPromptWithSystem(agent, prompt),
       timeoutMs,
       signal: ctx.signal,
+      cliPreset: 'codex',
+      onProgress: ctx.onProgress,
       onStdoutLine: (line) => {
         if (!useJson) {
           ctx.onLog?.('stdout', line);
@@ -564,6 +623,8 @@ async function runGenericCli(
     stdinText: inputMode === 'stdin' ? fullPrompt : undefined,
     timeoutMs,
     signal: ctx.signal,
+    cliPreset: 'generic',
+    onProgress: ctx.onProgress,
     extraEnv: Object.keys(extraEnv).length > 0 ? extraEnv : undefined,
     onStdoutLine: (line) => ctx.onLog?.('stdout', line),
     onStderrLine: (line) => ctx.onLog?.('stderr', line),
@@ -643,13 +704,11 @@ async function runClaudeCli(
     args.push('--resume', sessionId);
   }
 
-  // Strictly keep CLI auth separate from any Hub API keys; do not inject ANTHROPIC_API_KEY
-  const cleanEnv: Record<string, string> = {};
-  for (const [k, v] of Object.entries(process.env)) {
-    if (v === undefined) continue;
-    if (/^AI_COMBAZATION_/i.test(k)) continue;
-    cleanEnv[k] = v;
-  }
+  // Strictly keep CLI auth separate from unrelated Hub secrets and API keys
+  const cleanEnv = buildMinimalSubprocessEnv({
+    purpose: 'cli',
+    cliPreset: 'claude',
+  });
 
   ctx.onLog?.(
     'info',

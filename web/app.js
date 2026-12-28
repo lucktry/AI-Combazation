@@ -134,7 +134,40 @@
     draftReviewFiles: 'combazation.draft.reviewFiles',
     selectedPipelineId: 'combazation.selectedPipelineId',
     selectedPipelineVersion: 'combazation.selectedPipelineVersion',
+    expandedProjectIds: 'combazation.expandedProjectIds',
+    lastNewProjectParentDir: 'combazation.lastNewProjectParentDir',
   };
+
+  function normalizePathForMatch(p) {
+    const s = String(p || '').trim().replace(/\//g, '\\');
+    if (!s) return '';
+    const cleaned = /^[a-zA-Z]:\\+$/.test(s) ? `${s.slice(0, 2)}\\` : s.replace(/\\+$/, '');
+    return cleaned.toLowerCase();
+  }
+
+  function loadExpandedProjectsState() {
+    try {
+      const raw = readStorage(LS.expandedProjectIds, null);
+      if (raw === null) return { set: new Set(), hasStored: false };
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        return {
+          set: new Set(parsed.filter((x) => typeof x === 'string' && x.trim())),
+          hasStored: true,
+        };
+      }
+    } catch {
+      // ignore corrupted storage
+    }
+    return { set: new Set(), hasStored: false };
+  }
+
+  function saveExpandedProjects() {
+    state.hasStoredExpandedProjects = true;
+    writeStorage(LS.expandedProjectIds, JSON.stringify([...state.expandedProjects]));
+  }
+
+  const initialExpandedProjects = loadExpandedProjectsState();
 
   function readStorage(key, fallback) {
     try {
@@ -192,14 +225,20 @@
     inspectorTab: 'progress',
     resumeBannerDismissed: false,
     sidebarQuery: '',
+    expandedProjects: initialExpandedProjects.set,
+    hasStoredExpandedProjects: initialExpandedProjects.hasStored,
+    expandedProjectAllRuns: new Set(),
+    newProjectDraft: null,
     historyFilter: 'all',
     historyQuery: '',
     selectedRunIds: new Set(),
     runRoundFilter: 'all',
     previewViewport: 'desktop',
     testingAgents: new Set(),
+    testingAllAgents: null,
     workspaceCache: new Map(), // runId -> workspace API response
     liveProgressByRun: new Map(), // runId -> RunLiveProgress
+    liveNodeStatusByRun: new Map(), // runId -> Map<stepId, nodeStatus>
     runReasoningExpanded: new Set(), // runIds whose reasoning summary <details> is open
     pathStatus: null,
     showDirectPathInput: false,
@@ -527,6 +566,18 @@
       if (state.route.page === 'run' && state.route.id === payload.runId) {
         patchRunLiveProgressPanel(payload.runId);
         ensureLiveProgressTicker();
+      }
+      return;
+    }
+    if (event === 'node:status' && payload && payload.runId && payload.stepId) {
+      let map = state.liveNodeStatusByRun.get(payload.runId);
+      if (!map) {
+        map = new Map();
+        state.liveNodeStatusByRun.set(payload.runId, map);
+      }
+      map.set(payload.stepId, payload);
+      if (state.route.page === 'run' && state.route.id === payload.runId) {
+        refreshReplayPanel(payload.runId);
       }
       return;
     }
@@ -992,6 +1043,7 @@
       { id: 'workflows', label: '工作流', ic: 'workflow' },
       { id: 'history', label: '任务中心', ic: 'history', badge: runningCount > 0 ? `${runningCount} 运行中` : '' },
       { id: 'delivery', label: '文件与成果', ic: 'package' },
+      { id: 'observability', label: '用量与诊断', ic: 'history' },
       { id: 'settings', label: '系统设置', ic: 'settings' },
     ];
 
@@ -1021,39 +1073,153 @@
 
   function renderSidebarLists() {
     const q = (state.sidebarQuery || '').trim().toLowerCase();
+    const runMatchesQuery = (r) =>
+      !q ||
+      (r.title || '').toLowerCase().includes(q) ||
+      (r.input || '').toLowerCase().includes(q) ||
+      (r.pipelineName || '').toLowerCase().includes(q) ||
+      r.id.toLowerCase().includes(q);
+    const projMatchesQuery = (p) =>
+      !q || p.name.toLowerCase().includes(q) || p.path.toLowerCase().includes(q);
+
+    const allActiveRuns = state.runs.filter((r) => !r.archived && !r.deletedAt);
+    const allVisibleProjects = state.projects.filter((p) => !p.archived && !p.hiddenFromRecent);
+
+    if (!state.hasStoredExpandedProjects && state.expandedProjects.size === 0 && allVisibleProjects.length > 0) {
+      const activeNorm = normalizePathForMatch(state.draft.workspacePath);
+      const matched = activeNorm
+        ? allVisibleProjects.find((p) => normalizePathForMatch(p.path) === activeNorm)
+        : null;
+      state.expandedProjects.add((matched || allVisibleProjects[0]).id);
+    }
+
+    const runsByProjectId = new Map();
+    const assignedRunIds = new Set();
+    for (const p of allVisibleProjects) {
+      const pNorm = normalizePathForMatch(p.path);
+      const grouped = allActiveRuns.filter((r) => {
+        if (r.projectId === p.id) return true;
+        if (pNorm && r.workspaceDir && normalizePathForMatch(r.workspaceDir) === pNorm) return true;
+        return false;
+      });
+      runsByProjectId.set(p.id, grouped);
+      for (const r of grouped) assignedRunIds.add(r.id);
+    }
+
+    const renderSidebarRunRow = (r, isChild = false) => {
+      const meta = runStatusMeta(r);
+      const active = (state.route.page === 'run' || state.route.page === 'delivery') && state.route.id === r.id;
+      const title = r.title || r.pipelineName;
+      return `
+        <div
+          class="sidebar-entry ${isChild ? 'sidebar-run-child' : ''} ${active ? 'active' : ''}"
+          style="cursor:pointer;"
+          onclick="window.appUI.navigate('run', ${jsArg(r.id)})"
+          oncontextmenu="event.preventDefault();event.stopPropagation();window.appUI.openRunContextMenu(event, ${jsArg(r.id)})"
+          title="${escapeHtml(title)} (${escapeHtml(r.id)})"
+        >
+          <span class="sidebar-entry-main">
+            <span class="dot ${meta.dot}"></span>
+            <span class="truncate">${escapeHtml(title)}</span>
+          </span>
+          <span class="sidebar-entry-actions">
+            ${r.pinned ? `<span class="subtle" style="font-size:11px;color:var(--primary);">置顶</span>` : ''}
+            <button
+              class="sidebar-mini-btn"
+              title="更多操作"
+              onclick="event.stopPropagation();window.appUI.openRunContextMenu(event, ${jsArg(r.id)})"
+            >⋯</button>
+          </span>
+        </div>
+      `;
+    };
 
     const projEl = document.getElementById('sidebarProjects');
     if (projEl) {
-      const visibleProjects = state.projects
-        .filter((p) => !p.archived && !p.hiddenFromRecent)
-        .filter((p) => !q || p.name.toLowerCase().includes(q) || p.path.toLowerCase().includes(q))
-        .slice(0, 6);
+      const visibleProjects = allVisibleProjects
+        .filter((p) => {
+          if (!q) return true;
+          if (projMatchesQuery(p)) return true;
+          const pRuns = runsByProjectId.get(p.id) || [];
+          return pRuns.some(runMatchesQuery);
+        })
+        .slice(0, 12);
       if (visibleProjects.length === 0) {
-        projEl.innerHTML = `<div class="subtle" style="font-size:12px;padding:4px 8px;">暂无最近项目</div>`;
+        projEl.innerHTML = `<div class="subtle" style="font-size:12px;padding:4px 8px;">${q ? '无匹配项目' : '暂无最近项目'}</div>`;
       } else {
+        const activeNorm = normalizePathForMatch(state.draft.workspacePath);
         projEl.innerHTML = visibleProjects
           .map((p) => {
-            const isSel = state.draft.workspacePath === p.path;
+            const pNorm = normalizePathForMatch(p.path);
+            const isSel = Boolean(activeNorm && pNorm && activeNorm === pNorm);
+            const pRuns = runsByProjectId.get(p.id) || [];
+            const pSelfMatch = projMatchesQuery(p);
+            const matchingRuns = q && !pSelfMatch ? pRuns.filter(runMatchesQuery) : pRuns;
+            const autoExpandForSearch = Boolean(q && !pSelfMatch && matchingRuns.length > 0);
+            const isExpanded = autoExpandForSearch || state.expandedProjects.has(p.id);
+            const showAll = state.expandedProjectAllRuns.has(p.id) || autoExpandForSearch;
+            const maxVisible = showAll ? matchingRuns.length : 8;
+            const shownRuns = matchingRuns.slice(0, maxVisible);
+            const hiddenCount = matchingRuns.length - shownRuns.length;
+
+            const childrenHtml = isExpanded
+              ? `
+                <div class="sidebar-project-children" data-project-children="${escapeHtml(p.id)}">
+                  ${
+                    shownRuns.length === 0
+                      ? `<div class="sidebar-tree-empty">暂无对话 · <button type="button" class="link-btn" style="font-size:11.5px;" onclick="window.appUI.startNewTaskInProject(${jsArg(p.id)})">新建</button></div>`
+                      : shownRuns.map((r) => renderSidebarRunRow(r, true)).join('')
+                  }
+                  ${
+                    hiddenCount > 0
+                      ? `<button type="button" class="sidebar-tree-more" onclick="window.appUI.toggleSidebarProjectShowAll(${jsArg(p.id)})">展开其余 ${hiddenCount} 条对话</button>`
+                      : showAll && matchingRuns.length > 8 && !autoExpandForSearch
+                        ? `<button type="button" class="sidebar-tree-more" onclick="window.appUI.toggleSidebarProjectShowAll(${jsArg(p.id)})">收起部分对话</button>`
+                        : ''
+                  }
+                </div>
+              `
+              : '';
+
             return `
-              <div
-                class="sidebar-entry ${isSel ? 'active' : ''}"
-                style="cursor:pointer;"
-                onclick="window.appUI.selectProject(${jsArg(p.id)})"
-                oncontextmenu="event.preventDefault();event.stopPropagation();window.appUI.openProjectContextMenu(event, ${jsArg(p.id)})"
-                title="${escapeHtml(p.path)}"
-              >
-                <span class="sidebar-entry-main">
-                  ${icon('folder', 'svg-icon-sm')}
-                  <span class="truncate">${escapeHtml(p.name)}</span>
-                </span>
-                <span class="sidebar-entry-actions">
-                  ${p.pinned ? `<span class="subtle" style="font-size:11px;color:var(--primary);">置顶</span>` : ''}
-                  <button
-                    class="sidebar-mini-btn"
-                    title="项目更多操作"
-                    onclick="event.stopPropagation();window.appUI.openProjectContextMenu(event, ${jsArg(p.id)})"
-                  >⋯</button>
-                </span>
+              <div class="sidebar-project-group" data-project-id="${escapeHtml(p.id)}">
+                <div
+                  class="sidebar-entry sidebar-project-row ${isSel ? 'active' : ''}"
+                  style="cursor:pointer;"
+                  onclick="window.appUI.handleSidebarProjectClick(${jsArg(p.id)})"
+                  oncontextmenu="event.preventDefault();event.stopPropagation();window.appUI.openProjectContextMenu(event, ${jsArg(p.id)})"
+                  title="${escapeHtml(p.path)}"
+                >
+                  <span class="sidebar-entry-main">
+                    <button
+                      type="button"
+                      class="sidebar-tree-chevron ${isExpanded ? 'expanded' : ''}"
+                      title="${isExpanded ? '折叠子对话' : '展开子对话'}"
+                      aria-label="${isExpanded ? '折叠子对话' : '展开子对话'}"
+                      onclick="event.stopPropagation();window.appUI.toggleSidebarProjectExpand(${jsArg(p.id)})"
+                    >${icon('chevronRight', 'svg-icon-xs')}</button>
+                    ${icon(isExpanded ? 'folderOpen' : 'folder', 'svg-icon-sm')}
+                    <span class="truncate">${escapeHtml(p.name)}</span>
+                  </span>
+                  <span class="sidebar-entry-actions">
+                    ${pRuns.length > 0 ? `<span class="sidebar-count-badge" title="${pRuns.length} 条对话">${pRuns.length}</span>` : ''}
+                    ${p.pinned ? `<span class="subtle" style="font-size:11px;color:var(--primary);">置顶</span>` : ''}
+                    <button
+                      type="button"
+                      class="sidebar-mini-btn sidebar-add-btn"
+                      title="在此项目下新建对话"
+                      aria-label="在此项目下新建对话"
+                      onclick="event.stopPropagation();window.appUI.startNewTaskInProject(${jsArg(p.id)})"
+                    >${icon('plus', 'svg-icon-xs')}</button>
+                    <button
+                      type="button"
+                      class="sidebar-mini-btn"
+                      title="项目更多操作"
+                      onclick="event.stopPropagation();window.appUI.openProjectContextMenu(event, ${jsArg(p.id)})"
+                    >⋯</button>
+                  </span>
+                </div>
+                ${childrenHtml}
               </div>
             `;
           })
@@ -1061,50 +1227,27 @@
       }
     }
 
+    const runsHeaderEl = document.getElementById('sidebarRunsHeaderLabel');
     const runsEl = document.getElementById('sidebarRuns');
+    if (runsHeaderEl) {
+      runsHeaderEl.textContent = allVisibleProjects.length > 0 ? '未归类任务' : '最近任务';
+    }
     if (runsEl) {
-      const visibleRuns = state.runs
-        .filter((r) => !r.archived && !r.deletedAt)
-        .filter(
-          (r) =>
-            !q ||
-            (r.title || '').toLowerCase().includes(q) ||
-            (r.input || '').toLowerCase().includes(q) ||
-            r.id.toLowerCase().includes(q)
-        )
+      const targetRuns = (
+        allVisibleProjects.length > 0
+          ? allActiveRuns.filter((r) => !assignedRunIds.has(r.id))
+          : allActiveRuns
+      )
+        .filter(runMatchesQuery)
         .slice(0, 8);
-      if (visibleRuns.length === 0) {
-        runsEl.innerHTML = `<div class="subtle" style="font-size:12px;padding:4px 8px;">暂无历史任务</div>`;
+      if (targetRuns.length === 0) {
+        const emptyText =
+          allVisibleProjects.length > 0
+            ? (q ? '无匹配的未归类任务' : '全部任务已按项目归类')
+            : (q ? '无匹配的历史任务' : '暂无历史任务');
+        runsEl.innerHTML = `<div class="subtle" style="font-size:12px;padding:4px 8px;">${emptyText}</div>`;
       } else {
-        runsEl.innerHTML = visibleRuns
-          .map((r) => {
-            const meta = runStatusMeta(r);
-            const active = (state.route.page === 'run' || state.route.page === 'delivery') && state.route.id === r.id;
-            const title = r.title || r.pipelineName;
-            return `
-              <div
-                class="sidebar-entry ${active ? 'active' : ''}"
-                style="cursor:pointer;"
-                onclick="window.appUI.navigate('run', ${jsArg(r.id)})"
-                oncontextmenu="event.preventDefault();event.stopPropagation();window.appUI.openRunContextMenu(event, ${jsArg(r.id)})"
-                title="${escapeHtml(title)} (${escapeHtml(r.id)})"
-              >
-                <span class="sidebar-entry-main">
-                  <span class="dot ${meta.dot}"></span>
-                  <span class="truncate">${escapeHtml(title)}</span>
-                </span>
-                <span class="sidebar-entry-actions">
-                  ${r.pinned ? `<span class="subtle" style="font-size:11px;color:var(--primary);">置顶</span>` : ''}
-                  <button
-                    class="sidebar-mini-btn"
-                    title="更多操作"
-                    onclick="event.stopPropagation();window.appUI.openRunContextMenu(event, ${jsArg(r.id)})"
-                  >⋯</button>
-                </span>
-              </div>
-            `;
-          })
-          .join('');
+        runsEl.innerHTML = targetRuns.map((r) => renderSidebarRunRow(r, false)).join('');
       }
     }
   }
@@ -1212,6 +1355,13 @@
         break;
       case 'delivery':
         main.innerHTML = renderDeliveryView(state.route.id);
+        break;
+      case 'observability':
+        if (window.observabilityUI) {
+          void window.observabilityUI.renderView(main);
+        } else {
+          main.innerHTML = '<div class="page-container muted">用量统计模块加载中...</div>';
+        }
         break;
       case 'projects':
         main.innerHTML = renderProjectsView();
@@ -2545,6 +2695,14 @@
     }</div>`;
   }
 
+  function refreshReplayPanel(runId) {
+    const panel = document.getElementById('runReplayPanel');
+    if (!panel || !window.runReplayUI) return;
+    const run = state.runs.find((r) => r.id === runId);
+    if (!run) return;
+    panel.innerHTML = window.runReplayUI.renderPanel(run, state.liveNodeStatusByRun.get(runId));
+  }
+
   function patchRunLiveProgressPanel(runId) {
     if (state.route.page !== 'run' || state.route.id !== runId) return;
     const panel = document.getElementById('runLiveProgressPanel');
@@ -3471,6 +3629,7 @@
             <button class="link-btn" onclick="window.appUI.openInspectorTab(${state.uiMode === 'pro' ? "'terminal'" : "'progress'"})">${state.uiMode === 'pro' ? '查看完整日志' : '展开详情栏'}</button>
           </div>
           <div id="runLiveProgressPanel">${buildLiveProgressInnerHtml(run, state.liveProgressByRun.get(run.id) || null)}</div>
+          <div id="runReplayPanel">${window.runReplayUI ? window.runReplayUI.renderPanel(run, state.liveNodeStatusByRun.get(run.id)) : ''}</div>
           <div id="runActivityList" class="activity-list">${buildActivityListInnerHtml(run)}</div>
         </div>
 
@@ -4479,6 +4638,13 @@
           </div>
           <div style="display:flex;gap:8px;flex-wrap:wrap;">
             <button id="teamAvatarNoticesBtn" class="btn btn-ghost btn-sm" onclick="window.aiAvatars && window.aiAvatars.openNoticesModal()" title="查看本地 AI 拟人立绘署名与第三方许可">立绘署名</button>
+            <button
+              id="teamTestAllBtn"
+              class="btn btn-secondary btn-sm"
+              ${state.testingAllAgents ? 'disabled' : ''}
+              onclick="window.appUI.testAllAgentConnections()"
+              title="一键测试全部已启用 AI 成员的连接状态"
+            >${icon('zap', 'svg-icon-sm')}<span>${state.testingAllAgents ? `测试中 (${state.testingAllAgents.done}/${state.testingAllAgents.total})...` : '一键测试连接'}</span></button>
             <button class="btn btn-secondary btn-sm" onclick="window.appUI.redetectClients()">${icon('refresh', 'svg-icon-sm')}<span>重新检测客户端</span></button>
             <button class="btn btn-primary btn-sm" onclick="window.appUI.openAgentModal(null)">${icon('plus', 'svg-icon-sm')}<span>添加 AI 成员</span></button>
           </div>
@@ -5145,6 +5311,11 @@
   function closeModal() {
     state.agentForm = null;
     state.pipelineEditor = null;
+    state.newProjectDraft = null;
+    if (newProjectCheckTimer) {
+      clearTimeout(newProjectCheckTimer);
+      newProjectCheckTimer = null;
+    }
     const root = document.getElementById('modalRoot');
     if (root) {
       root.classList.add('hidden');
@@ -5370,46 +5541,368 @@
           </div>
         </div>
       `;
+      const isParentPick = purpose === 'new-project-parent';
       openModal(
-        '选择本机项目目录',
+        isParentPick ? '选择项目保存位置（父目录）' : '选择本机项目目录',
         listHtml,
-        `
-          <button class="btn btn-secondary btn-sm" onclick="window.appUI.closeModal()">取消</button>
-          <button class="btn btn-primary btn-sm" onclick="window.appUI.confirmFolderPick('${purpose}', document.getElementById('pickerDirectPath').value)">选择此目录</button>
-        `
+        isParentPick
+          ? `
+            <button class="btn btn-secondary btn-sm" onclick="window.appUI.returnToNewProjectModal()">返回</button>
+            <button class="btn btn-primary btn-sm" onclick="window.appUI.confirmNewProjectParentPick(document.getElementById('pickerDirectPath').value)">选择此位置</button>
+          `
+          : `
+            <button class="btn btn-secondary btn-sm" onclick="window.appUI.closeModal()">取消</button>
+            <button class="btn btn-primary btn-sm" onclick="window.appUI.confirmFolderPick('${purpose}', document.getElementById('pickerDirectPath').value)">选择此目录</button>
+          `
       );
     } catch (err) {
       showToast(err.message, 'error');
     }
   }
 
-  function openNewProjectModal() {
-    const defaultBase = state.serverInfo?.dataDir
-      ? `${state.serverInfo.dataDir}\\workspaces\\my-project`
-      : '';
+  let newProjectCheckTimer = null;
+  let newProjectCheckSeq = 0;
+
+  function getParentDirPath(dirPath) {
+    const raw = String(dirPath || '').trim();
+    if (!raw) return '';
+    if (/^[a-zA-Z]:[\\/]*$/.test(raw)) return `${raw.slice(0, 2)}\\`;
+    if (/^\/+$/.test(raw)) return '/';
+    const stripped = raw.replace(/[\\/]+$/, '');
+    const idx = Math.max(stripped.lastIndexOf('\\'), stripped.lastIndexOf('/'));
+    if (idx < 0) return stripped;
+    if (idx === 0) return '/';
+    const parent = stripped.slice(0, idx);
+    if (/^[a-zA-Z]:$/.test(parent)) return `${parent}\\`;
+    return parent;
+  }
+
+  function joinPathSmart(parentDir, childName) {
+    const parent = String(parentDir || '').trim();
+    const child = String(childName || '').trim();
+    if (!parent) return child;
+    if (!child) return parent;
+    const isWin = parent.includes('\\') || /^[a-zA-Z]:/.test(parent);
+    const sep = isWin ? '\\' : '/';
+    if (/^[a-zA-Z]:[\\/]*$/.test(parent)) return `${parent.slice(0, 2)}\\${child}`;
+    if (/^\/+$/.test(parent)) return `/${child}`;
+    return `${parent.replace(/[\\/]+$/, '')}${sep}${child}`;
+  }
+
+  function sanitizeFolderName(rawName) {
+    let s = String(rawName || '')
+      .replace(/[<>:"/\\|?*\x00-\x1f]/g, '-')
+      .replace(/\s+/g, ' ')
+      .replace(/-+/g, '-')
+      .trim()
+      .replace(/\.+$/, '')
+      .trim();
+    if (!s) return '';
+    if (/^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i.test(s)) s = `${s}-dir`;
+    return s.slice(0, 64).trim();
+  }
+
+  function getDefaultWorkspacesRoot() {
+    const configured = String(state.settings?.defaultWorkspaceDir || '').trim();
+    if (configured) return configured;
+    return state.serverInfo?.dataDir ? `${state.serverInfo.dataDir}\\workspaces` : '';
+  }
+
+  function getRankedProjectParentDirs() {
+    const counts = new Map();
+    for (const p of state.projects || []) {
+      if (!p || p.archived || !p.path) continue;
+      const parent = getParentDirPath(p.path);
+      const norm = normalizePathForMatch(parent);
+      if (!parent || !norm) continue;
+      const ts = Date.parse(p.lastUsedAt || p.createdAt || '') || 0;
+      const existing = counts.get(norm);
+      if (existing) {
+        existing.count += 1;
+        if (ts > existing.lastUsed) existing.lastUsed = ts;
+      } else {
+        counts.set(norm, { path: parent, count: 1, lastUsed: ts });
+      }
+    }
+    return [...counts.values()].sort((a, b) => b.count - a.count || b.lastUsed - a.lastUsed);
+  }
+
+  function getDefaultNewProjectParentDir() {
+    const lastUsed = readStorage(LS.lastNewProjectParentDir, '').trim();
+    if (lastUsed) return lastUsed;
+    if (state.draft.workspaceMode === 'selected' && state.draft.workspacePath) {
+      const curParent = getParentDirPath(state.draft.workspacePath);
+      if (curParent) return curParent;
+    }
+    const ranked = getRankedProjectParentDirs();
+    if (ranked.length > 0) return ranked[0].path;
+    return getDefaultWorkspacesRoot();
+  }
+
+  function getFrequentParentDirs() {
+    const items = [];
+    const seen = new Set();
+    const defaultRoot = getDefaultWorkspacesRoot();
+    const defaultNorm = normalizePathForMatch(defaultRoot);
+    const pushItem = (dirPath, customLabel = '') => {
+      const p = String(dirPath || '').trim();
+      const norm = normalizePathForMatch(p);
+      if (!p || !norm || seen.has(norm)) return;
+      seen.add(norm);
+      const label = customLabel || (defaultNorm && norm === defaultNorm ? '默认工作区' : p);
+      items.push({ path: p, label });
+    };
+
+    const lastUsed = readStorage(LS.lastNewProjectParentDir, '').trim();
+    if (lastUsed) pushItem(lastUsed);
+    if (state.draft.workspaceMode === 'selected' && state.draft.workspacePath) {
+      pushItem(getParentDirPath(state.draft.workspacePath));
+    }
+    for (const r of getRankedProjectParentDirs()) {
+      pushItem(r.path);
+    }
+    if (defaultRoot) pushItem(defaultRoot, '默认工作区');
+    return items.slice(0, 3);
+  }
+
+  function computeNewProjectTargetPath(draft) {
+    if (!draft) return '';
+    const parentDir = String(draft.parentDir || '').trim();
+    const effectiveFolder = draft.folderCustomized
+      ? sanitizeFolderName(draft.folderName)
+      : sanitizeFolderName(draft.name);
+    if (!parentDir || !effectiveFolder) return '';
+    return joinPathSmart(parentDir, effectiveFolder);
+  }
+
+  function renderNewProjectPathHint(draft, targetPath) {
+    const hintEl = document.getElementById('newProjPathHint');
+    if (!hintEl) return;
+    if (!String(draft?.parentDir || '').trim()) {
+      hintEl.innerHTML = `<span class="dot dot-warning"></span><span>请选择或填写保存位置（父目录）</span>`;
+      return;
+    }
+    if (!targetPath) {
+      hintEl.innerHTML = `<span class="subtle">输入项目名称后将自动生成子目录路径</span>`;
+      return;
+    }
+    if (draft.pathCheckPath !== targetPath || !draft.pathCheck) {
+      hintEl.innerHTML = `<span class="subtle">正在检查目标目录...</span>`;
+      return;
+    }
+    const res = draft.pathCheck;
+    if (!res.exists && res.writable) {
+      hintEl.innerHTML = `<span class="dot dot-success"></span><span style="color:var(--success);">将自动创建新目录</span>`;
+    } else if (!res.exists && !res.writable) {
+      hintEl.innerHTML = `<span class="dot dot-error"></span><span style="color:var(--error);">上级路径不可写，请更换保存位置</span>`;
+    } else if (res.exists && res.isDir) {
+      hintEl.innerHTML = `<span class="dot dot-warning"></span><span style="color:var(--warning);">该目录已存在，确认后将直接绑定此目录（不会清空现有文件）</span>`;
+    } else if (res.exists && !res.isDir) {
+      hintEl.innerHTML = `<span class="dot dot-error"></span><span style="color:var(--error);">目标路径已被同名文件占用，请更换文件夹名</span>`;
+    } else {
+      hintEl.innerHTML = `<span class="subtle">${escapeHtml(res.message || '')}</span>`;
+    }
+  }
+
+  function updateNewProjectPreview(immediateCheck = false) {
+    const draft = state.newProjectDraft;
+    if (!draft) return;
+    const effectiveFolder = draft.folderCustomized
+      ? sanitizeFolderName(draft.folderName)
+      : sanitizeFolderName(draft.name);
+    const targetPath = computeNewProjectTargetPath(draft);
+
+    const finalEl = document.getElementById('newProjFinalPath');
+    if (finalEl) {
+      if (targetPath) {
+        finalEl.textContent = targetPath;
+        finalEl.classList.remove('subtle');
+      } else if (draft.parentDir.trim()) {
+        finalEl.textContent = joinPathSmart(draft.parentDir.trim(), '<项目名称>');
+        finalEl.classList.add('subtle');
+      } else {
+        finalEl.textContent = '请先选择保存位置并输入项目名称';
+        finalEl.classList.add('subtle');
+      }
+    }
+
+    const hiddenPathEl = document.getElementById('newProjPath');
+    if (hiddenPathEl) hiddenPathEl.value = targetPath;
+
+    const folderInput = document.getElementById('newProjFolderName');
+    if (folderInput && !draft.folderCustomized && document.activeElement !== folderInput) {
+      folderInput.value = effectiveFolder;
+    }
+
+    const resetBtn = document.getElementById('newProjResetFolderBtn');
+    if (resetBtn) resetBtn.classList.toggle('hidden', !draft.folderCustomized);
+
+    const parentNorm = normalizePathForMatch(draft.parentDir);
+    document.querySelectorAll('.new-proj-preset-chip').forEach((btn) => {
+      const chipNorm = normalizePathForMatch(btn.getAttribute('data-preset-path') || '');
+      btn.classList.toggle('active', Boolean(parentNorm && chipNorm && parentNorm === chipNorm));
+    });
+
+    if (newProjectCheckTimer) {
+      clearTimeout(newProjectCheckTimer);
+      newProjectCheckTimer = null;
+    }
+
+    if (!targetPath || !draft.parentDir.trim()) {
+      draft.pathCheck = null;
+      draft.pathCheckPath = '';
+      renderNewProjectPathHint(draft, targetPath);
+      return;
+    }
+
+    if (draft.pathCheckPath === targetPath && draft.pathCheck) {
+      renderNewProjectPathHint(draft, targetPath);
+      return;
+    }
+
+    renderNewProjectPathHint(draft, targetPath);
+    const seq = ++newProjectCheckSeq;
+    const runCheck = async () => {
+      try {
+        const res = await api('/api/system/check-path', {
+          method: 'POST',
+          body: JSON.stringify({ path: targetPath }),
+        });
+        if (seq !== newProjectCheckSeq || !state.newProjectDraft) return;
+        state.newProjectDraft.pathCheck = res;
+        state.newProjectDraft.pathCheckPath = targetPath;
+        renderNewProjectPathHint(state.newProjectDraft, computeNewProjectTargetPath(state.newProjectDraft));
+      } catch (err) {
+        if (seq !== newProjectCheckSeq || !state.newProjectDraft) return;
+        state.newProjectDraft.pathCheck = { ok: false, exists: false, isDir: false, writable: false, message: err.message };
+        state.newProjectDraft.pathCheckPath = targetPath;
+        renderNewProjectPathHint(state.newProjectDraft, computeNewProjectTargetPath(state.newProjectDraft));
+      }
+    };
+
+    if (immediateCheck) {
+      void runCheck();
+    } else {
+      newProjectCheckTimer = setTimeout(() => {
+        newProjectCheckTimer = null;
+        void runCheck();
+      }, 220);
+    }
+  }
+
+  function openNewProjectModal(initialDraft = null) {
+    const defaultParent = getDefaultNewProjectParentDir();
+    const draft = initialDraft
+      ? { ...initialDraft }
+      : {
+          name: '',
+          parentDir: defaultParent,
+          folderName: '',
+          folderCustomized: false,
+          customFolderOpen: false,
+          description: '',
+          pathCheck: null,
+          pathCheckPath: '',
+        };
+    state.newProjectDraft = draft;
+    const presets = getFrequentParentDirs();
+    const parentNorm = normalizePathForMatch(draft.parentDir);
+
     openModal(
       '新建项目目录',
       `
         <div style="display:flex;flex-direction:column;gap:12px;">
           <div class="field-group">
-            <label class="field-label">项目名称</label>
-            <input id="newProjName" type="text" class="input" placeholder="例如：扫雷网页版" />
+            <label class="field-label">项目名称 <span style="color:var(--error);">*</span></label>
+            <input
+              id="newProjName"
+              type="text"
+              class="input"
+              value="${escapeHtml(draft.name)}"
+              placeholder="例如：扫雷网页版"
+              oninput="window.appUI.onNewProjectNameInput(this.value)"
+              onkeydown="window.appUI.onNewProjectKeydown(event)"
+            />
           </div>
+
           <div class="field-group">
-            <label class="field-label">项目保存路径（不存在时将自动创建）</label>
-            <input id="newProjPath" type="text" class="input mono" value="${escapeHtml(defaultBase)}" placeholder="例如：I:\\Projects\\minesweeper" />
+            <label class="field-label">保存位置（父目录）</label>
+            <div class="new-proj-parent-row">
+              <input
+                id="newProjParentDir"
+                type="text"
+                class="input mono"
+                style="flex:1;min-width:0;"
+                value="${escapeHtml(draft.parentDir)}"
+                placeholder="例如：I:\\workspaces"
+                oninput="window.appUI.onNewProjectParentInput(this.value)"
+                onkeydown="window.appUI.onNewProjectKeydown(event)"
+              />
+              <button type="button" id="newProjPickParentBtn" data-folder-pick-btn class="btn btn-secondary btn-sm" onclick="window.appUI.pickNewProjectParentFolder()">选择位置...</button>
+              <button type="button" id="newProjBrowseParentBtn" class="btn btn-ghost btn-sm" title="使用应用内置目录浏览弹窗" onclick="window.appUI.browseNewProjectParentFolder()">内置浏览</button>
+            </div>
+            ${
+              presets.length > 0
+                ? `<div id="newProjParentPresets" class="new-proj-presets">
+                    <span class="subtle" style="font-size:11.5px;">常用位置：</span>
+                    ${presets
+                      .map((item) => {
+                        const isAct = Boolean(parentNorm && normalizePathForMatch(item.path) === parentNorm);
+                        return `<button type="button" class="new-proj-preset-chip ${isAct ? 'active' : ''}" data-preset-path="${escapeHtml(item.path)}" title="${escapeHtml(item.path)}" onclick="window.appUI.selectNewProjectParentPreset(${jsArg(item.path)})">${escapeHtml(item.label)}</button>`;
+                      })
+                      .join('')}
+                  </div>`
+                : ''
+            }
           </div>
+
+          <div class="new-proj-preview-box">
+            <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:8px;">
+              <div style="display:flex;align-items:baseline;gap:6px;min-width:0;flex:1;">
+                <span class="subtle" style="font-size:12px;flex-shrink:0;">最终目录：</span>
+                <code id="newProjFinalPath" class="mono new-proj-final-path"></code>
+              </div>
+              <button type="button" id="newProjToggleFolderBtn" class="link-btn" style="font-size:12px;flex-shrink:0;" onclick="window.appUI.toggleNewProjectCustomFolder()">${draft.customFolderOpen ? '收起文件夹名' : '自定义文件夹名'}</button>
+            </div>
+            <input id="newProjPath" type="hidden" value="" />
+            <div id="newProjCustomFolderRow" class="${draft.customFolderOpen ? '' : 'hidden'}" style="display:flex;align-items:center;gap:8px;">
+              <input
+                id="newProjFolderName"
+                type="text"
+                class="input input-sm mono"
+                style="flex:1;min-width:0;"
+                value="${escapeHtml(draft.folderCustomized ? draft.folderName : sanitizeFolderName(draft.name))}"
+                placeholder="例如：minesweeper"
+                oninput="window.appUI.onNewProjectFolderInput(this.value)"
+                onkeydown="window.appUI.onNewProjectKeydown(event)"
+              />
+              <button type="button" id="newProjResetFolderBtn" class="link-btn ${draft.folderCustomized ? '' : 'hidden'}" style="font-size:11.5px;flex-shrink:0;" onclick="window.appUI.resetNewProjectFolderName()">恢复跟随项目名</button>
+            </div>
+            <div id="newProjPathHint" class="new-proj-path-hint"></div>
+          </div>
+
           <div class="field-group">
             <label class="field-label">项目简述（可选）</label>
-            <input id="newProjDesc" type="text" class="input" placeholder="例如：纯前端 HTML/JS 扫雷小游戏" />
+            <input
+              id="newProjDesc"
+              type="text"
+              class="input"
+              value="${escapeHtml(draft.description)}"
+              placeholder="例如：纯前端 HTML/JS 扫雷小游戏"
+              oninput="window.appUI.onNewProjectDescInput(this.value)"
+              onkeydown="window.appUI.onNewProjectKeydown(event)"
+            />
           </div>
         </div>
       `,
       `
         <button class="btn btn-secondary btn-sm" onclick="window.appUI.closeModal()">取消</button>
-        <button class="btn btn-primary btn-sm" onclick="window.appUI.submitNewProject()">创建并使用</button>
+        <button id="newProjSubmitBtn" class="btn btn-primary btn-sm" onclick="window.appUI.submitNewProject()">创建并使用</button>
       `
     );
+
+    updateNewProjectPreview(true);
+    requestAnimationFrame(() => document.getElementById('newProjName')?.focus());
   }
 
   const API_PROVIDER_PRESETS = [
@@ -6271,6 +6764,7 @@
   // 15. Interactive Handlers (Exposed cleanly on window.appUI)
   // ------------------------------------------------------------------------
   window.appUI = {
+    refreshReplayPanel,
     navigate,
     applyTheme,
     setUiMode,
@@ -6739,6 +7233,209 @@
       else if (state.route.page === 'home' || state.route.page === 'projects') renderCurrentPage();
     },
 
+    toggleSidebarProjectExpand(projectId) {
+      if (!projectId) return;
+      if (state.expandedProjects.has(projectId)) state.expandedProjects.delete(projectId);
+      else state.expandedProjects.add(projectId);
+      saveExpandedProjects();
+      renderSidebarLists();
+    },
+
+    handleSidebarProjectClick(projectId) {
+      const p = state.projects.find((x) => x.id === projectId);
+      if (!p) return;
+      const isAlreadySelected =
+        Boolean(state.draft.workspacePath) &&
+        normalizePathForMatch(state.draft.workspacePath) === normalizePathForMatch(p.path);
+      if (isAlreadySelected) {
+        if (state.expandedProjects.has(projectId)) state.expandedProjects.delete(projectId);
+        else state.expandedProjects.add(projectId);
+        saveExpandedProjects();
+        renderSidebarLists();
+      } else {
+        state.expandedProjects.add(projectId);
+        saveExpandedProjects();
+        this.selectProject(projectId, false);
+      }
+    },
+
+    toggleSidebarProjectShowAll(projectId) {
+      if (!projectId) return;
+      if (state.expandedProjectAllRuns.has(projectId)) state.expandedProjectAllRuns.delete(projectId);
+      else state.expandedProjectAllRuns.add(projectId);
+      renderSidebarLists();
+    },
+
+    startNewTaskInProject(projectId) {
+      const p = state.projects.find((x) => x.id === projectId);
+      if (!p) return;
+      state.expandedProjects.add(projectId);
+      saveExpandedProjects();
+      this.selectProject(projectId, false);
+      navigate('home');
+      requestAnimationFrame(() => document.getElementById('homePrompt')?.focus());
+    },
+
+    onNewProjectNameInput(val) {
+      if (!state.newProjectDraft) return;
+      state.newProjectDraft.name = val;
+      updateNewProjectPreview(false);
+    },
+
+    onNewProjectParentInput(val) {
+      if (!state.newProjectDraft) return;
+      state.newProjectDraft.parentDir = val;
+      updateNewProjectPreview(false);
+    },
+
+    onNewProjectFolderInput(val) {
+      if (!state.newProjectDraft) return;
+      state.newProjectDraft.folderName = val;
+      state.newProjectDraft.folderCustomized = true;
+      updateNewProjectPreview(false);
+    },
+
+    onNewProjectDescInput(val) {
+      if (!state.newProjectDraft) return;
+      state.newProjectDraft.description = val;
+    },
+
+    onNewProjectKeydown(e) {
+      if (e && e.key === 'Enter') {
+        e.preventDefault();
+        void this.submitNewProject();
+      }
+    },
+
+    toggleNewProjectCustomFolder() {
+      const draft = state.newProjectDraft;
+      if (!draft) return;
+      draft.customFolderOpen = !draft.customFolderOpen;
+      const row = document.getElementById('newProjCustomFolderRow');
+      const btn = document.getElementById('newProjToggleFolderBtn');
+      if (row) row.classList.toggle('hidden', !draft.customFolderOpen);
+      if (btn) btn.textContent = draft.customFolderOpen ? '收起文件夹名' : '自定义文件夹名';
+      if (draft.customFolderOpen) {
+        const input = document.getElementById('newProjFolderName');
+        if (input) {
+          if (!draft.folderCustomized) input.value = sanitizeFolderName(draft.name);
+          requestAnimationFrame(() => input.focus());
+        }
+      }
+    },
+
+    resetNewProjectFolderName() {
+      const draft = state.newProjectDraft;
+      if (!draft) return;
+      draft.folderCustomized = false;
+      draft.folderName = sanitizeFolderName(draft.name);
+      const input = document.getElementById('newProjFolderName');
+      if (input) input.value = draft.folderName;
+      updateNewProjectPreview(true);
+    },
+
+    selectNewProjectParentPreset(dirPath) {
+      const draft = state.newProjectDraft;
+      if (!draft) return;
+      draft.parentDir = String(dirPath || '').trim();
+      const input = document.getElementById('newProjParentDir');
+      if (input) input.value = draft.parentDir;
+      updateNewProjectPreview(true);
+    },
+
+    async pickNewProjectParentFolder() {
+      const draft = state.newProjectDraft;
+      if (!draft) return;
+      const parentEl = document.getElementById('newProjParentDir');
+      if (parentEl) draft.parentDir = parentEl.value.trim();
+      if (folderPickerBusy) {
+        showToast('目录选择窗口已打开，请先完成或关闭当前窗口', 'info');
+        return;
+      }
+      folderPickerBusy = true;
+      setFolderPickerButtonsBusy(true);
+      try {
+        const res = await fetch('/api/system/pick-folder', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Requested-With': 'ai-combazation-ui',
+          },
+          body: JSON.stringify({
+            initialDir: draft.parentDir || '',
+            purpose: 'select',
+          }),
+        });
+        const text = await res.text();
+        let data = null;
+        try {
+          data = JSON.parse(text);
+        } catch {
+          data = null;
+        }
+        if (res.status === 409 || data?.status === 'busy') {
+          showToast(data?.error || '目录选择窗口已打开，请先完成或关闭当前窗口', 'info');
+          return;
+        }
+        if (data?.status === 'selected' && typeof data.path === 'string' && data.path.trim()) {
+          if (state.newProjectDraft) {
+            state.newProjectDraft.parentDir = data.path.trim();
+            const inp = document.getElementById('newProjParentDir');
+            if (inp) inp.value = state.newProjectDraft.parentDir;
+            updateNewProjectPreview(true);
+          }
+          return;
+        }
+        if (data?.status === 'cancelled') {
+          return;
+        }
+        showToast(`${data?.reason || data?.error || '本机原生目录窗口暂不可用，已切换到内置目录浏览'}${data?.code ? `（${data.code}）` : ''}`, 'info');
+        await openFolderPickerModal('new-project-parent', draft.parentDir);
+      } catch {
+        showToast('本机原生目录窗口暂不可用，已切换到内置目录浏览', 'warning');
+        await openFolderPickerModal('new-project-parent', draft.parentDir);
+      } finally {
+        folderPickerBusy = false;
+        setFolderPickerButtonsBusy(false);
+      }
+    },
+
+    browseNewProjectParentFolder() {
+      const draft = state.newProjectDraft;
+      if (!draft) return;
+      const nameEl = document.getElementById('newProjName');
+      const parentEl = document.getElementById('newProjParentDir');
+      const folderEl = document.getElementById('newProjFolderName');
+      const descEl = document.getElementById('newProjDesc');
+      if (nameEl) draft.name = nameEl.value;
+      if (parentEl) draft.parentDir = parentEl.value.trim();
+      if (folderEl && draft.folderCustomized) draft.folderName = folderEl.value;
+      if (descEl) draft.description = descEl.value;
+      void openFolderPickerModal('new-project-parent', draft.parentDir);
+    },
+
+    returnToNewProjectModal() {
+      if (state.newProjectDraft) {
+        openNewProjectModal(state.newProjectDraft);
+      } else {
+        closeModal();
+      }
+    },
+
+    confirmNewProjectParentPick(pickedPath) {
+      const dir = String(pickedPath || '').trim();
+      if (state.newProjectDraft) {
+        if (dir) {
+          state.newProjectDraft.parentDir = dir;
+          state.newProjectDraft.pathCheck = null;
+          state.newProjectDraft.pathCheckPath = '';
+        }
+        openNewProjectModal(state.newProjectDraft);
+      } else {
+        closeModal();
+      }
+    },
+
     async confirmFolderPick(purpose, pickedPath) {
       const dir = (pickedPath || '').trim();
       if (!dir) return;
@@ -6757,20 +7454,50 @@
     },
 
     async submitNewProject() {
-      const name = document.getElementById('newProjName')?.value?.trim();
-      const dirPath = document.getElementById('newProjPath')?.value?.trim();
-      const description = document.getElementById('newProjDesc')?.value?.trim();
-      if (!dirPath) {
-        showToast('请填写项目保存路径', 'error');
+      const draft = state.newProjectDraft;
+      const name = (document.getElementById('newProjName')?.value ?? draft?.name ?? '').trim();
+      const parentDir = (document.getElementById('newProjParentDir')?.value ?? draft?.parentDir ?? '').trim();
+      const folderInputVal = (document.getElementById('newProjFolderName')?.value ?? draft?.folderName ?? '').trim();
+      const description = (document.getElementById('newProjDesc')?.value ?? draft?.description ?? '').trim();
+      if (!parentDir) {
+        showToast('请选择或填写保存位置（父目录）', 'error');
+        document.getElementById('newProjParentDir')?.focus();
         return;
+      }
+      const effectiveFolder = draft?.folderCustomized
+        ? sanitizeFolderName(folderInputVal)
+        : sanitizeFolderName(name);
+      if (!effectiveFolder) {
+        showToast('请填写项目名称或自定义文件夹名', 'error');
+        document.getElementById(draft?.customFolderOpen ? 'newProjFolderName' : 'newProjName')?.focus();
+        return;
+      }
+      const dirPath = joinPathSmart(parentDir, effectiveFolder);
+      if (draft && draft.pathCheckPath === dirPath && draft.pathCheck) {
+        if (!draft.pathCheck.exists && !draft.pathCheck.writable) {
+          showToast('上级路径不可写，请更换保存位置', 'error');
+          return;
+        }
+        if (draft.pathCheck.exists && !draft.pathCheck.isDir) {
+          showToast('目标路径已被同名文件占用，请更换文件夹名', 'error');
+          return;
+        }
       }
       try {
         const res = await api('/api/projects', {
           method: 'POST',
-          body: JSON.stringify({ name, path: dirPath, description, createDir: true }),
+          body: JSON.stringify({
+            name: name || effectiveFolder,
+            path: dirPath,
+            description,
+            createDir: true,
+          }),
         });
+        writeStorage(LS.lastNewProjectParentDir, parentDir);
         closeModal();
         await refreshStateSilent();
+        state.expandedProjects.add(res.project.id);
+        saveExpandedProjects();
         this.selectProject(res.project.id, false);
         showToast(`已新建项目目录：${res.project.name}`, 'success');
       } catch (err) {
@@ -8046,6 +8773,73 @@
       } finally {
         state.testingAgents.delete(agentId);
         renderCurrentPage();
+      }
+    },
+
+    async testAllAgentConnections() {
+      if (state.testingAllAgents) return;
+      const targets = state.agents.filter((a) => a.enabled !== false);
+      if (targets.length === 0) {
+        showToast('暂无可测试的 AI 成员', 'info');
+        return;
+      }
+      state.testingAllAgents = { total: targets.length, done: 0, passed: 0, failed: 0 };
+      const failedNames = [];
+      renderCurrentPage();
+
+      let cursor = 0;
+      const concurrency = Math.min(3, targets.length);
+      const runOne = async (agent) => {
+        state.testingAgents.add(agent.id);
+        if (state.route.page === 'team') renderCurrentPage();
+        try {
+          const res = await api(`/api/agents/${encodeURIComponent(agent.id)}/test`, {
+            method: 'POST',
+            body: JSON.stringify({}),
+          });
+          if (res.ok) {
+            state.testingAllAgents.passed += 1;
+          } else {
+            state.testingAllAgents.failed += 1;
+            failedNames.push(agent.name);
+          }
+        } catch {
+          state.testingAllAgents.failed += 1;
+          failedNames.push(agent.name);
+        } finally {
+          state.testingAgents.delete(agent.id);
+          if (state.testingAllAgents) {
+            state.testingAllAgents.done += 1;
+          }
+          await refreshStateSilent();
+          renderTopBar();
+          if (state.route.page === 'team') renderCurrentPage();
+        }
+      };
+
+      try {
+        await Promise.all(
+          Array.from({ length: concurrency }, async () => {
+            while (cursor < targets.length) {
+              const next = targets[cursor++];
+              await runOne(next);
+            }
+          })
+        );
+      } finally {
+        const summary = state.testingAllAgents || { total: targets.length, passed: 0, failed: 0 };
+        state.testingAllAgents = null;
+        await refreshStateSilent();
+        renderTopBar();
+        renderCurrentPage();
+        if (summary.failed === 0) {
+          showToast(`一键测试完成：全部 ${summary.passed}/${summary.total} 位成员连接正常`, 'success');
+        } else {
+          showToast(
+            `一键测试完成：${summary.passed}/${summary.total} 通过，${summary.failed} 未通过（${failedNames.slice(0, 3).join('、')}${failedNames.length > 3 ? ' 等' : ''}）`,
+            summary.passed > 0 ? 'info' : 'error'
+          );
+        }
       }
     },
 

@@ -76,7 +76,59 @@ execFileSync(process.execPath, ['--experimental-sea-config', seaConfigPath], {
 console.log('[build] 4/5 Creating standalone executable and injecting SEA blob...');
 const isWin = process.platform === 'win32';
 const safeBase = outBaseName.replace(/\.exe$/i, '');
-const outExe = path.join(distDir, isWin ? `${safeBase}.exe` : safeBase);
+const ext = isWin ? '.exe' : '';
+const outExe = path.join(distDir, `${safeBase}${ext}`);
+
+function cleanupStalePrevBinaries(dir, base, binExt) {
+  const prefix = `${base}.prev-`;
+  let removed = 0;
+  let freedBytes = 0;
+  for (const name of fs.readdirSync(dir)) {
+    if (!name.startsWith(prefix)) continue;
+    if (binExt && !(name.endsWith(binExt) || name.endsWith(`${binExt}.sha256`))) continue;
+    const fullPath = path.join(dir, name);
+    try {
+      const size = fs.statSync(fullPath).size;
+      fs.unlinkSync(fullPath);
+      removed += 1;
+      freedBytes += size;
+    } catch (err) {
+      const code = err && typeof err === 'object' ? err.code : '';
+      if (code === 'EBUSY' || code === 'EPERM' || code === 'EACCES') {
+        // Still locked by a running process; leave it for the next build
+        continue;
+      }
+      throw err;
+    }
+  }
+  if (removed > 0) {
+    console.log(
+      `[build] Cleaned ${removed} stale .prev- binary file(s) (${(freedBytes / (1024 * 1024)).toFixed(1)} MB freed)`
+    );
+  }
+}
+
+function prepareOutputBinary(targetExe, base, binExt) {
+  if (!fs.existsSync(targetExe)) return;
+  try {
+    fs.unlinkSync(targetExe);
+  } catch (err) {
+    const code = err && typeof err === 'object' ? err.code : '';
+    if (code === 'EBUSY' || code === 'EPERM' || code === 'EACCES') {
+      const now = new Date();
+      const pad = (n) => String(n).padStart(2, '0');
+      const ts = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
+      const backupPath = path.join(path.dirname(targetExe), `${base}.prev-${ts}${binExt}`);
+      fs.renameSync(targetExe, backupPath);
+      console.log(`[build] Existing binary is in use; renamed to ${path.basename(backupPath)}`);
+      return;
+    }
+    throw err;
+  }
+}
+
+cleanupStalePrevBinaries(distDir, safeBase, ext);
+prepareOutputBinary(outExe, safeBase, ext);
 fs.copyFileSync(process.execPath, outExe);
 
 if (!isWin) {

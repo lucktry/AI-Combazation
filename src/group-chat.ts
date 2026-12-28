@@ -321,9 +321,20 @@ interface AgentMemoryMeta {
   updatedAt: string;
 }
 
+function stripMemToolForPreview(text: string): string {
+  if (!text) return '';
+  let cleaned = text.replace(/<mem_tool\b[\s\S]*?<\/mem_tool>/gi, '');
+  const unclosedIdx = cleaned.search(/<mem_tool\b/i);
+  if (unclosedIdx >= 0) {
+    cleaned = cleaned.slice(0, unclosedIdx);
+  }
+  return cleaned.trim();
+}
+
 export class GroupChatManager {
   private readonly hub: Hub;
-  private readonly roomsFile: string;
+  private readonly roomsDir: string;
+  private readonly legacyRoomsFile: string;
   private readonly memoriesRoot: string;
   private readonly sandboxDir: string;
   private rooms: ChatRoom[] = [];
@@ -334,12 +345,19 @@ export class GroupChatManager {
   constructor(hub: Hub, onBroadcast?: (event: string, payload: unknown) => void) {
     this.hub = hub;
     this.onBroadcast = onBroadcast;
-    this.roomsFile = path.join(hub.store.dataDir, 'chat-rooms.json');
+    this.roomsDir = path.join(hub.store.dataDir, 'chat-rooms');
+    this.legacyRoomsFile = path.join(hub.store.dataDir, 'chat-rooms.json');
     this.memoriesRoot = path.join(hub.store.dataDir, 'chat-memories');
     this.sandboxDir = path.join(hub.store.dataDir, 'chat-sandbox');
+    fs.mkdirSync(this.roomsDir, { recursive: true });
     fs.mkdirSync(this.memoriesRoot, { recursive: true });
     fs.mkdirSync(this.sandboxDir, { recursive: true });
     this.loadRooms();
+  }
+
+  private roomFilePath(roomId: string): string {
+    const safeId = String(roomId || '').replace(/[^a-zA-Z0-9._-]/g, '_');
+    return path.join(this.roomsDir, `${safeId}.json`);
   }
 
   private emitEvent(event: string, payload: unknown): void {
@@ -349,22 +367,67 @@ export class GroupChatManager {
   }
 
   private loadRooms(): void {
-    try {
-      if (fs.existsSync(this.roomsFile)) {
-        const parsed = JSON.parse(fs.readFileSync(this.roomsFile, 'utf8'));
+    fs.mkdirSync(this.roomsDir, { recursive: true });
+    const loaded: ChatRoom[] = [];
+
+    // Migrate legacy monolithic chat-rooms.json to per-room files safely
+    if (fs.existsSync(this.legacyRoomsFile)) {
+      try {
+        const raw = fs.readFileSync(this.legacyRoomsFile, 'utf8');
+        const parsed = JSON.parse(raw);
         if (Array.isArray(parsed)) {
-          this.rooms = parsed;
-          return;
+          const ts = Date.now();
+          const tmpBak = path.join(this.hub.store.dataDir, `chat-rooms.legacy.bak-${ts}.tmp.json`);
+          const finalBak = path.join(this.hub.store.dataDir, `chat-rooms.legacy.bak-${ts}.json`);
+          fs.writeFileSync(tmpBak, raw, 'utf8');
+          if (fs.readFileSync(tmpBak, 'utf8') !== raw) {
+            try { fs.unlinkSync(tmpBak); } catch { /* ignore */ }
+            throw new Error('Legacy chat-rooms backup verification mismatch');
+          }
+          fs.renameSync(tmpBak, finalBak);
+          for (const room of parsed) {
+            if (room && typeof room.id === 'string' && room.id.trim()) {
+              writeFileAtomicFsync(this.roomFilePath(room.id), JSON.stringify(room, null, 2));
+            }
+          }
+          fs.unlinkSync(this.legacyRoomsFile);
+        }
+      } catch (err) {
+        console.error('[group-chat] Failed to migrate legacy chat-rooms.json; keeping original:', err);
+      }
+    }
+
+    try {
+      const files = fs.readdirSync(this.roomsDir).filter((f) => f.endsWith('.json'));
+      for (const file of files) {
+        try {
+          const room = JSON.parse(fs.readFileSync(path.join(this.roomsDir, file), 'utf8')) as ChatRoom;
+          if (room && typeof room.id === 'string' && room.id.trim()) {
+            room.messages = Array.isArray(room.messages) ? room.messages : [];
+            loaded.push(room);
+          }
+        } catch {
+          // Skip malformed room file
         }
       }
     } catch {
       // Fallback to empty rooms list
     }
-    this.rooms = [];
+
+    loaded.sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')));
+    this.rooms = loaded;
   }
 
-  private saveRooms(): void {
-    writeFileAtomicFsync(this.roomsFile, JSON.stringify(this.rooms, null, 2));
+  private saveRoom(room: ChatRoom): void {
+    fs.mkdirSync(this.roomsDir, { recursive: true });
+    writeFileAtomicFsync(this.roomFilePath(room.id), JSON.stringify(room, null, 2));
+  }
+
+  private deleteRoomFile(roomId: string): void {
+    const filePath = this.roomFilePath(roomId);
+    if (fs.existsSync(filePath)) {
+      fs.unlinkSync(filePath);
+    }
   }
 
   private getAgent(agentId: string): AgentConfig | undefined {
@@ -1054,7 +1117,7 @@ export class GroupChatManager {
       updatedAt: now,
     };
     this.rooms.unshift(room);
-    this.saveRooms();
+    this.saveRoom(room);
 
     const peerObjs = memberIds
       .map((id) => this.getAgent(id))
@@ -1110,7 +1173,7 @@ export class GroupChatManager {
       room.burstLimit = Math.min(30, Math.max(1, Math.trunc(Number(patch.burstLimit) || 6)));
     }
     room.updatedAt = new Date().toISOString();
-    this.saveRooms();
+    this.saveRoom(room);
 
     const peerObjs = room.memberIds
       .map((id) => this.getAgent(id))
@@ -1131,7 +1194,7 @@ export class GroupChatManager {
     if (idx < 0) throw new ValidationError(`群聊房间「${roomId}」不存在`, 404, 'room_not_found');
     this.rooms.splice(idx, 1);
     this.lastStatuses.delete(roomId);
-    this.saveRooms();
+    this.deleteRoomFile(roomId);
     this.emitEvent('chat:room_deleted', { roomId });
   }
 
@@ -1141,7 +1204,7 @@ export class GroupChatManager {
     if (!room) throw new ValidationError(`群聊房间「${roomId}」不存在`, 404, 'room_not_found');
     room.messages = [];
     room.updatedAt = new Date().toISOString();
-    this.saveRooms();
+    this.saveRoom(room);
     const full = this.getRoom(room.id)!;
     this.emitEvent('chat:room_updated', full);
     return full;
@@ -1182,7 +1245,7 @@ export class GroupChatManager {
       room.messages = room.messages.slice(room.messages.length - MAX_ROOM_MESSAGES);
     }
     room.updatedAt = full.createdAt;
-    this.saveRooms();
+    this.saveRoom(room);
     this.emitEvent('chat:message', full);
     return full;
   }
@@ -1256,7 +1319,7 @@ export class GroupChatManager {
     if (typeof opts.topic === 'string' && opts.topic.trim() && opts.topic.trim() !== room.topic) {
       room.topic = opts.topic.trim().slice(0, 300);
       room.updatedAt = new Date().toISOString();
-      this.saveRooms();
+      this.saveRoom(room);
       this.emitEvent('chat:room_updated', this.getRoom(room.id));
     }
 
@@ -1502,6 +1565,7 @@ export class GroupChatManager {
           };
 
           let rawContent = '';
+          let lastStreamEmitMs = 0;
           try {
             const res = await dispatchToAgent(this.hub, chatAgent, userPrompt, {
               runId: `chat:${room.id}`,
@@ -1513,6 +1577,26 @@ export class GroupChatManager {
               stepType: 'notify',
               forceReadOnly: true,
               freshSession: true,
+              onProgress: (update) => {
+                if (burst.abortController.signal.aborted || !burst.running) return;
+                const nowMs = Date.now();
+                if (update.phase !== 'completed' && nowMs - lastStreamEmitMs < 150) return;
+                lastStreamEmitMs = nowMs;
+                const safePreview = stripMemToolForPreview(
+                  this.redact(update.answerPreview || '')
+                );
+                if (!safePreview && update.phase !== 'waiting_first_token') return;
+                this.emitEvent('chat:stream', {
+                  roomId: room.id,
+                  agentId: speaker.id,
+                  agentName: speaker.name,
+                  phase: update.phase,
+                  streaming: Boolean(update.streaming),
+                  preview: safePreview.slice(-1200),
+                  done: false,
+                  updatedAt: new Date().toISOString(),
+                });
+              },
             });
             rawContent = res.content || '';
             consecutiveErrors = 0;
@@ -1539,6 +1623,14 @@ export class GroupChatManager {
               burst.running = false;
             }
             break;
+          } finally {
+            this.emitEvent('chat:stream', {
+              roomId: room.id,
+              agentId: speaker.id,
+              agentName: speaker.name,
+              done: true,
+              updatedAt: new Date().toISOString(),
+            });
           }
 
           if (burst.abortController.signal.aborted || !burst.running) break;

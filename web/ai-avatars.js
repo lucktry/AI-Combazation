@@ -481,6 +481,14 @@
     closeNoticesModal();
     const manifest = getPackManifest();
     const items = Array.isArray(manifest.items) ? manifest.items : [];
+    const safeHttpLink = (url) => {
+      const s = String(url || '').trim();
+      if (!s) return '';
+      if (/^https?:\/\//i.test(s)) {
+        return `<a href="${escHtml(s)}" target="_blank" rel="noopener">${escHtml(s)}</a>`;
+      }
+      return escHtml(s);
+    };
 
     const listHtml =
       items.length > 0
@@ -498,16 +506,30 @@
                     <span class="badge badge-muted mono">${escHtml(formatLicenseLine(it))}</span>
                   </div>
                   <div class="ai-notice-line">署名：<strong>${escHtml((it.creators || []).join('；'))}</strong></div>
-                  <div class="ai-notice-line muted mono">${escHtml(it.sourceUrl || '')}</div>
-                  ${it.licenseEvidenceUrl ? `<div class="ai-notice-line muted mono">声明：${escHtml(it.licenseEvidenceUrl)}</div>` : ''}
-                  <div class="ai-notice-line muted mono">SHA-256: ${escHtml(it.sha256)}</div>
-                  ${it.licenseNote ? `<div class="ai-notice-line muted">${escHtml(it.licenseNote)}</div>` : ''}
+                  ${it.sourceUrl ? `<div class="ai-notice-line muted mono">来源：${safeHttpLink(it.sourceUrl)}</div>` : ''}
+                  ${it.licenseEvidenceUrl ? `<div class="ai-notice-line muted mono">声明：${safeHttpLink(it.licenseEvidenceUrl)}</div>` : ''}
+                  <div class="ai-notice-line muted mono">SHA-256：${escHtml(it.sha256)}</div>
+                  ${it.licenseNote ? `<div class="ai-notice-note muted">${escHtml(it.licenseNote)}</div>` : ''}
                 </div>
               </div>`
               )
               .join('')}
           </div>`
         : `<div class="ai-notices-empty muted">当前为无图集普通构建，未内嵌第三方实图素材（仅显示中性文字占位，已停用默认卡通 SVG）。</div>`;
+
+    const pm = getPersonasManifest();
+    const personaDisclaimerHtml = `
+      <div class="ai-notices-disclaimer ai-notices-disclaimer-persona">
+        <div class="ai-notices-disclaimer-head">
+          <strong>AI 娘人设资料署名与许可</strong>
+          <span class="badge ${pm.enabled ? 'badge-primary' : 'badge-muted'}">${pm.enabled ? `已内嵌 ${pm.count} 位人设` : '普通构建（未内嵌）'}</span>
+        </div>
+        <div class="muted" style="font-size:12px;line-height:1.55;">
+          署名：<strong>${escHtml(pm.attribution || 'HABAI182 / AI Girls Atlas')}</strong> · 许可：<strong>${escHtml(pm.license || 'CC BY 4.0')}</strong>（<a href="${escHtml(pm.licenseUrl || 'https://creativecommons.org/licenses/by/4.0/')}" target="_blank" rel="noopener">${escHtml(pm.licenseUrl || 'https://creativecommons.org/licenses/by/4.0/')}</a>）<br />
+          ${escHtml(pm.scopeNote || '')}${pm.adaptationNote ? `<br />改编说明：${escHtml(pm.adaptationNote)}` : ''}
+        </div>
+      </div>
+    `;
 
     const modal = document.createElement('div');
     modal.id = 'aiNoticesModal';
@@ -517,32 +539,20 @@
     modal.innerHTML = `
       <div class="ai-portrait-modal-card ai-notices-modal-card" onclick="event.stopPropagation()">
         <div class="ai-portrait-modal-head">
-          <div style="display:flex;align-items:center;gap:8px;min-width:0;">
+          <div style="display:flex;align-items:center;gap:8px;min-width:0;flex-wrap:wrap;">
             <strong style="font-size:15px;">AI 拟人立绘素材署名与第三方许可</strong>
             <span class="badge ${manifest.enabled ? 'badge-success' : 'badge-muted'}">${manifest.enabled ? `已内嵌 ${items.length} 张本地实图` : '未内嵌图集（中性文字占位）'}</span>
           </div>
           <button type="button" class="btn btn-ghost btn-xs" onclick="window.aiAvatars.closeNoticesModal()" aria-label="关闭">✕</button>
         </div>
-        <div class="ai-notices-disclaimer">
-          ${escHtml(manifest.disclaimer)}
-          ${manifest.noticesHeader ? `<div class="muted" style="margin-top:4px;font-size:11.5px;white-space:pre-line;">${escHtml(manifest.noticesHeader)}</div>` : ''}
+        <div class="ai-notices-scroll-body">
+          <div class="ai-notices-disclaimer">
+            ${escHtml(manifest.disclaimer)}
+            ${manifest.noticesHeader ? `<div class="muted" style="margin-top:4px;font-size:11.5px;white-space:pre-line;">${escHtml(manifest.noticesHeader)}</div>` : ''}
+          </div>
+          ${personaDisclaimerHtml}
+          ${listHtml}
         </div>
-        ${(() => {
-          const pm = getPersonasManifest();
-          return `
-            <div class="ai-notices-disclaimer" style="margin-top:8px;border-color:rgba(59,130,246,0.35);">
-              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:4px;">
-                <strong>AI 娘人设资料署名与许可</strong>
-                <span class="badge ${pm.enabled ? 'badge-primary' : 'badge-muted'}">${pm.enabled ? `已内嵌 ${pm.count} 位人设` : '普通构建（未内嵌）'}</span>
-              </div>
-              <div class="muted" style="font-size:12px;line-height:1.55;">
-                署名：<strong>${escHtml(pm.attribution || 'HABAI182 / AI Girls Atlas')}</strong> · 许可：<strong>${escHtml(pm.license || 'CC BY 4.0')}</strong>（<a href="${escHtml(pm.licenseUrl || 'https://creativecommons.org/licenses/by/4.0/')}" target="_blank" rel="noopener">${escHtml(pm.licenseUrl || 'https://creativecommons.org/licenses/by/4.0/')}</a>）<br />
-                ${escHtml(pm.scopeNote || '')}${pm.adaptationNote ? `<br />改编说明：${escHtml(pm.adaptationNote)}` : ''}
-              </div>
-            </div>
-          `;
-        })()}
-        ${listHtml}
       </div>
     `;
     modal.addEventListener('click', () => closeNoticesModal());

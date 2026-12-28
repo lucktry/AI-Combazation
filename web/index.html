@@ -72,7 +72,7 @@
 
           <div class="sidebar-section">
             <div class="sidebar-section-header">
-              <span>最近任务</span>
+              <span id="sidebarRunsHeaderLabel">未归类任务</span>
               <button class="link-btn" onclick="window.appUI && window.appUI.navigate('history')">全部</button>
             </div>
             <div id="sidebarRuns" class="sidebar-item-list"></div>
@@ -86,7 +86,7 @@
         <header id="topBar" class="top-bar">
           <div class="top-bar-left">
             <button id="mobileMenuBtn" class="icon-btn mobile-only" title="打开导航菜单" aria-label="打开导航菜单"></button>
-            <button id="backHomeBtn" class="btn btn-ghost btn-sm hidden"></button>
+            <button id="backHomeBtn" class="btn btn-sm back-home-btn hidden"></button>
             <button id="topProjectPill" class="project-pill" title="切换或管理项目"></button>
             <span class="crumb-sep">/</span>
             <h1 id="topPageTitle" class="top-title">工作台</h1>
@@ -131,6 +131,8 @@
   <script src="/ai-avatars.js"></script>
   <script src="/workflow-canvas.js"></script>
   <script src="/group-chat.js"></script>
+  <script src="/run-replay.js"></script>
+  <script src="/observability.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>

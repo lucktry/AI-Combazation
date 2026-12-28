@@ -1,0 +1,11 @@
+{
+  "thresholdRatio": 0.8,
+  "defaultContextLimit": 512000,
+  "modelContextLimits": {
+    "claude-3": 200000
+  },
+  "handoffFile": "HANDOFF.md",
+  "newSessionModel": "pro",
+  "newSessionPrompt": "读取HANDOFF.md",
+  "newSessionTags": ["auto-handoff"]
+}

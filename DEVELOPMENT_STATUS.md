@@ -132,13 +132,16 @@
 
 ---
 
-## 9. 已知限制与待开发边界
+## 9. 已知限制与后续方向
 
 - **尚未独立实测的范围**：
   - 真实 Linux 宿主机编译打包与运行、真实付费远程大模型及真实 Claude Desktop / Claude Code CLI 客户端尚未实测。
-- **如实披露的未实现安全项（归入 Release-Gate，公开发布前必须完成）**：
-  - `src/hub.ts:494` 文案仍称本地“加密”存储，但 `config.json` 与 `model-prefs.json` 目前仍以明文保存 API Key；`src/adapters/cli.ts:53` 默认继承父进程 `process.env`。以上两项均已纳入 **Release-Gate**（`684faea`）作为公开发布前强制门禁。
-  - `src/hub.ts:348` 对 MCP 成员仍默认上报 `Gemini 4`（归入 **P2.1.1** 中性化）。
-- **暂缓与待启动模块**：
-  - **P2.1-B2（人工确认 `human_gate` 与恢复 — 仅完成设计文档，未写运行代码）**、**P2.1-C（三栏可视化画布）**、**P2.1-D（完整端到端交付）**、**P2.1.1（统一厂商适配、Claude 三接入与 MCP 中性身份）** 以及 **Release-Gate** 均暂未实施编码。
-  - **当前严格暂停在 P2.1-B1 (`85a0a98`) 通过本地协作板提交 Codex 复验**，暂不启动 B2/C/Claude 适配，亦不创建稳定标签或公开发布。
+- **已完成的安全与架构加固（2026-12-28）**：
+  - 本地加密凭据库（`src/credential-vault.ts`，Windows DPAPI + AES-256-GCM / 非 Windows AES-256-GCM），支持旧版明文 `config.json` 与 `model-prefs.json` 备份后无损迁移。
+  - 子进程环境变量最小化白名单（`src/env-sanitize.ts`），覆盖 CLI 与 `testCommand`。
+  - 本机 HTTP / WebSocket 安全防护（`src/security-guard.ts`）：Host/Origin 校验、移除全局 `CORS: *`、CSP 与可选会话 Token。
+  - 清理 `src/detector.ts` 与 `README.md` 中的本机个人路径，新增 `scripts/security-scan.mjs` 与 `scripts/run-all-tests.mjs`。
+  - 路由与编排模块化拆分（`src/routes/*`、`src/orchestrator/evidence.ts`、`src/orchestrator/usage.ts`），群聊按房间拆文件存储。
+  - 跨通道流式进度（Anthropic / Gemini / AI 群聊 `chat:stream`）、P2.2 节点实时高亮回放（`web/run-replay.js`）、P2.3 条件分支与只读并行（`condition` / `parallel_fork` / `parallel_join`）及用量统计与脱敏诊断面板（`web/observability.js`）。
+- **后续建议**：
+  - 真实 Linux 与真实 Claude 客户端联调；持续推进 `web/app.js` 按模块拆分为 ES Modules。

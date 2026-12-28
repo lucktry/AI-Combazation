@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { CredentialVault } from '../credential-vault';
 import {
   MODEL_SOURCE_LABELS,
   maskApiKey,
@@ -37,14 +38,53 @@ export function prefKey(provider: string, modelId: string): string {
 export class ModelRegistryStore {
   readonly cachePath: string;
   readonly prefsPath: string;
+  readonly vault: CredentialVault;
   private cache: ModelCacheFile;
   private prefs: ModelPrefsFile;
 
-  constructor(dataDir: string) {
+  constructor(dataDir: string, vault?: CredentialVault) {
     this.cachePath = path.join(dataDir, 'model-cache.json');
     this.prefsPath = path.join(dataDir, 'model-prefs.json');
+    this.vault = vault ?? new CredentialVault(dataDir);
     this.cache = this.loadCache();
     this.prefs = this.loadPrefs();
+  }
+
+  private hydrateProviders(providers: SavedApiProvider[]): void {
+    for (const p of providers) {
+      if (!p.apiKey?.trim() && p.apiKeyRef) {
+        try {
+          const decrypted = this.vault.getSecret(p.apiKeyRef);
+          if (decrypted) {
+            p.apiKey = decrypted;
+          }
+        } catch (err) {
+          console.error(`[model-registry] Failed to decrypt API key for provider ${p.id}:`, err);
+        }
+      }
+    }
+  }
+
+  private dehydratePrefsForDisk(prefs: ModelPrefsFile): ModelPrefsFile {
+    const clone = structuredClone(prefs);
+    for (const p of clone.providers) {
+      const rawKey = p.apiKey?.trim() || '';
+      if (rawKey) {
+        const refId = p.apiKeyRef?.trim() || this.vault.makeRefId('provider', p.id);
+        this.vault.setSecret(refId, rawKey);
+        p.apiKeyRef = refId;
+        delete p.apiKey;
+      } else {
+        if (p.apiKeyRef) {
+          this.vault.deleteSecret(p.apiKeyRef);
+          delete p.apiKeyRef;
+        }
+        if (Object.prototype.hasOwnProperty.call(p, 'apiKey')) {
+          delete p.apiKey;
+        }
+      }
+    }
+    return clone;
   }
 
   private loadCache(): ModelCacheFile {
@@ -64,15 +104,33 @@ export class ModelRegistryStore {
   private loadPrefs(): ModelPrefsFile {
     if (fs.existsSync(this.prefsPath)) {
       try {
-        const parsed = JSON.parse(fs.readFileSync(this.prefsPath, 'utf8')) as Partial<ModelPrefsFile>;
-        return {
+        const raw = fs.readFileSync(this.prefsPath, 'utf8');
+        const parsed = JSON.parse(raw) as Partial<ModelPrefsFile>;
+        const loaded: ModelPrefsFile = {
           version: 1,
           prefs: parsed.prefs && typeof parsed.prefs === 'object' ? parsed.prefs : {},
           manualModels: Array.isArray(parsed.manualModels) ? parsed.manualModels : [],
           providers: Array.isArray(parsed.providers) ? parsed.providers : [],
         };
+        const hasPlaintextKeys = loaded.providers.some((p) => Boolean(p?.apiKey?.trim()));
+        if (hasPlaintextKeys) {
+          const ts = Date.now();
+          const dir = path.dirname(this.prefsPath);
+          const tmpBackupPath = path.join(dir, `model-prefs.pre-vault.bak-${ts}.tmp.json`);
+          const backupPath = path.join(dir, `model-prefs.pre-vault.bak-${ts}.json`);
+          fs.writeFileSync(tmpBackupPath, raw, 'utf8');
+          const verified = fs.readFileSync(tmpBackupPath, 'utf8');
+          if (verified !== raw) {
+            try { fs.unlinkSync(tmpBackupPath); } catch { /* ignore */ }
+            throw new Error('Pre-vault model-prefs backup verification mismatch');
+          }
+          fs.renameSync(tmpBackupPath, backupPath);
+          atomicWriteJson(this.prefsPath, this.dehydratePrefsForDisk(loaded));
+        }
+        this.hydrateProviders(loaded.providers);
+        return loaded;
       } catch {
-        // Recreate cleanly
+        // Recreate cleanly only on unreadable file
       }
     }
     return { version: 1, prefs: {}, manualModels: [], providers: [] };
@@ -83,7 +141,7 @@ export class ModelRegistryStore {
   }
 
   private savePrefs(): void {
-    atomicWriteJson(this.prefsPath, this.prefs);
+    atomicWriteJson(this.prefsPath, this.dehydratePrefsForDisk(this.prefs));
   }
 
   getCacheEntry(cacheKey: string): ModelCatalogCacheEntry | undefined {
@@ -236,9 +294,14 @@ export class ModelRegistryStore {
   }
 
   deleteProvider(id: string): boolean {
+    const existing = this.prefs.providers.find((p) => p.id === id);
     const prev = this.prefs.providers.length;
     this.prefs.providers = this.prefs.providers.filter((p) => p.id !== id);
     if (this.prefs.providers.length !== prev) {
+      if (existing?.apiKeyRef) {
+        this.vault.deleteSecret(existing.apiKeyRef);
+      }
+      this.vault.deleteSecret(this.vault.makeRefId('provider', id));
       this.savePrefs();
       return true;
     }

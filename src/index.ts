@@ -23,6 +23,7 @@ interface CliArgs {
   hubUrl: string;
   agentId: string;
   autoStartHub: boolean;
+  authToken?: string;
   help: boolean;
   version: boolean;
 }
@@ -112,6 +113,10 @@ function parseArgs(argv: string[]): CliArgs {
         args.autoStartHub = false;
         break;
       }
+      case '--auth-token': {
+        args.authToken = argv[++i];
+        break;
+      }
       case '--help':
       case '-h': {
         args.help = true;
@@ -128,6 +133,9 @@ function parseArgs(argv: string[]): CliArgs {
   if (process.env.AI_COMBAZATION_PORT) {
     const envPort = Number(process.env.AI_COMBAZATION_PORT);
     if (!Number.isNaN(envPort) && envPort >= 0) args.port = envPort;
+  }
+  if (!args.authToken && process.env.AI_COMBAZATION_API_TOKEN) {
+    args.authToken = process.env.AI_COMBAZATION_API_TOKEN.trim();
   }
 
   return args;
@@ -243,7 +251,7 @@ async function main(): Promise<void> {
 
   let server;
   try {
-    server = await startServer(hub, { host: args.host, port: args.port });
+    server = await startServer(hub, { host: args.host, port: args.port, authToken: args.authToken });
   } catch (err) {
     const code = (err as NodeJS.ErrnoException)?.code;
     if (code === 'EADDRINUSE' && args.port > 0) {
@@ -258,7 +266,7 @@ async function main(): Promise<void> {
         return;
       }
       console.warn(`[hub] 端口 ${args.port} 已被其他程序占用，自动切换到可用端口...`);
-      server = await startServer(hub, { host: args.host, port: 0 });
+      server = await startServer(hub, { host: args.host, port: 0, authToken: args.authToken });
     } else {
       throw err;
     }

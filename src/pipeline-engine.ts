@@ -189,6 +189,30 @@ export function normalizePipelineConfig(
         if (s.bindingMode === 'role' || s.bindingMode === 'fixed') step.bindingMode = s.bindingMode;
         if (typeof s.roleSlot === 'string' && s.roleSlot.trim()) step.roleSlot = s.roleSlot.trim();
         if (s.onFailure) step.onFailure = s.onFailure;
+        // P2.3: Preserve condition & parallel fork/join routing fields
+        if (s.conditionField) step.conditionField = s.conditionField;
+        if (typeof s.conditionValue === 'string') step.conditionValue = s.conditionValue;
+        if (typeof s.trueTargetStepId === 'string' && s.trueTargetStepId.trim()) {
+          step.trueTargetStepId = s.trueTargetStepId.trim();
+        }
+        if (typeof s.falseTargetStepId === 'string' && s.falseTargetStepId.trim()) {
+          step.falseTargetStepId = s.falseTargetStepId.trim();
+        }
+        if (Array.isArray(s.parallelBranchStepIds) && s.parallelBranchStepIds.length > 0) {
+          step.parallelBranchStepIds = s.parallelBranchStepIds
+            .map((id) => String(id || '').trim())
+            .filter(Boolean);
+        }
+        if (s.joinStrategy) step.joinStrategy = s.joinStrategy;
+        if (typeof s.maxConcurrency === 'number' && Number.isFinite(s.maxConcurrency)) {
+          step.maxConcurrency = Math.trunc(s.maxConcurrency);
+        }
+        if (typeof s.joinTargetStepId === 'string' && s.joinTargetStepId.trim()) {
+          step.joinTargetStepId = s.joinTargetStepId.trim();
+        }
+        if (typeof s.nextStepId === 'string' && s.nextStepId.trim()) {
+          step.nextStepId = s.nextStepId.trim();
+        }
         return step;
       })
     : [];
@@ -641,16 +665,24 @@ export function validatePipelineDefinition(
 
     const rawType = String(step.stepType || '');
     const isHumanGate = rawType === 'human_gate';
-    if (rawType !== 'work' && rawType !== 'audit' && rawType !== 'notify' && !isHumanGate) {
-      errors.push(
-        `步骤「${sname}」使用了尚未支持的节点类型「${rawType}」（条件分支 / 并行节点将在后续里程碑开放）。`
-      );
+    const isDagControl =
+      rawType === 'condition' || rawType === 'parallel_fork' || rawType === 'parallel_join';
+    if (
+      rawType !== 'work' &&
+      rawType !== 'audit' &&
+      rawType !== 'notify' &&
+      !isHumanGate &&
+      !isDagControl
+    ) {
+      errors.push(`步骤「${sname}」使用了未知的节点类型「${rawType}」。`);
     }
     if (rawType !== 'audit' && !isHumanGate && step.loopTargetStepId?.trim()) {
       errors.push(`步骤「${sname}」（${rawType}）不允许配置退回目标「${step.loopTargetStepId.trim()}」`);
     }
 
-    if (isHumanGate) {
+    if (isDagControl) {
+      // Structural DAG control nodes do not require an AI agent
+    } else if (isHumanGate) {
       if (step.onFailure === 'continue') {
         errors.push(`人工审批节点「${sname}」（human_gate）不允许配置为失败后继续放行（onFailure: continue）`);
       }
@@ -903,7 +935,14 @@ export function buildPipelineRunSnapshot(params: {
   // Record bindings per step (NO deduplication by agentId) so each node freezes its exact model/effort/systemPrompt
   const agentBindings: SnapshotAgentBinding[] = [];
   for (const step of params.resolvedSteps) {
-    if (step.stepType === 'human_gate') continue;
+    if (
+      step.stepType === 'human_gate' ||
+      step.stepType === 'condition' ||
+      step.stepType === 'parallel_fork' ||
+      step.stepType === 'parallel_join'
+    ) {
+      continue;
+    }
     const ag = agentMap.get(step.agentId);
     if (!ag) continue;
     agentBindings.push(makeBinding(ag, step));

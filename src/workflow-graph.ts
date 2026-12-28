@@ -28,9 +28,25 @@ const KNOWN_NODE_KINDS = new Set<WorkflowGraphNodeKind>([
   'audit',
   'notify',
   'human_gate',
+  'condition',
+  'parallel_fork',
+  'parallel_join',
   'end',
 ]);
-const KNOWN_SOURCE_PORTS = new Set<WorkflowGraphSourcePort>(['out', 'approve', 'reject']);
+const KNOWN_SOURCE_PORTS = new Set<WorkflowGraphSourcePort>([
+  'out',
+  'approve',
+  'reject',
+  'true',
+  'false',
+]);
+const KNOWN_CONDITION_FIELDS = new Set([
+  'last_verdict',
+  'test_exit_code',
+  'has_changed_files',
+  'prev_output_contains',
+]);
+const KNOWN_JOIN_STRATEGIES = new Set(['all_settled', 'all_success', 'first_success']);
 const DEFAULT_REJECT_LABEL_RE = /^REJECT\s*\/\s*最多\s*\d+\s*轮$/;
 const SENSITIVE_OR_LONG_DIFF_FIELDS = new Set([
   'promptTemplate',
@@ -111,6 +127,23 @@ export function normalizeWorkflowGraph(raw: WorkflowGraph): WorkflowGraph {
           out.onFailure = n.onFailure;
         }
         if (typeof n?.maxRounds === 'number') out.maxRounds = n.maxRounds;
+        if (
+          n?.conditionField === 'last_verdict' ||
+          n?.conditionField === 'test_exit_code' ||
+          n?.conditionField === 'has_changed_files' ||
+          n?.conditionField === 'prev_output_contains'
+        ) {
+          out.conditionField = n.conditionField;
+        }
+        if (typeof n?.conditionValue === 'string') out.conditionValue = n.conditionValue;
+        if (
+          n?.joinStrategy === 'all_settled' ||
+          n?.joinStrategy === 'all_success' ||
+          n?.joinStrategy === 'first_success'
+        ) {
+          out.joinStrategy = n.joinStrategy;
+        }
+        if (typeof n?.maxConcurrency === 'number') out.maxConcurrency = n.maxConcurrency;
         return out;
       })
     : [];
@@ -308,6 +341,14 @@ export function compileWorkflowGraphToSteps(
   const graph = normalizeWorkflowGraph(rawGraph);
   if (errors.length > 0 && (!Array.isArray(rawGraph.nodes) || !Array.isArray(rawGraph.edges))) {
     return { valid: false, errors, warnings, steps: [], graph };
+  }
+
+  // Dedicated P2.3 DAG compiler path when graph uses condition or parallel_fork/parallel_join nodes
+  const hasDagControlNodes = graph.nodes.some(
+    (n) => n.kind === 'condition' || n.kind === 'parallel_fork' || n.kind === 'parallel_join'
+  );
+  if (hasDagControlNodes) {
+    return compileDagWorkflowGraph(graph, errors, warnings);
   }
 
   const nodeById = new Map<string, WorkflowGraphNode>();
@@ -1121,4 +1162,169 @@ export function isLayoutOnlyPipelineUpdate(
     clean(existing.defaultTestCommand) === clean(candidate.defaultTestCommand) &&
     sameRoleMap
   );
+}
+
+function compileDagWorkflowGraph(
+  graph: WorkflowGraph,
+  initialErrors: string[],
+  warnings: string[]
+): GraphCompileResult {
+  const errors = [...initialErrors];
+  const nodeById = new Map<string, WorkflowGraphNode>();
+  const startNodes: WorkflowGraphNode[] = [];
+  const endNodes: WorkflowGraphNode[] = [];
+
+  for (const node of graph.nodes) {
+    if (!node.id || !EXECUTABLE_ID_RE.test(node.id)) {
+      errors.push(`节点 ID「${node.id}」格式非法`);
+      continue;
+    }
+    if (nodeById.has(node.id)) {
+      errors.push(`存在重复的节点 ID：「${node.id}」`);
+      continue;
+    }
+    if (!KNOWN_NODE_KINDS.has(node.kind)) {
+      errors.push(`节点「${node.name || node.id}」使用了未知的节点类型「${String(node.kind)}」`);
+      continue;
+    }
+    nodeById.set(node.id, node);
+    if (node.kind === 'start') startNodes.push(node);
+    if (node.kind === 'end') endNodes.push(node);
+  }
+
+  if (startNodes.length !== 1) errors.push(`工作流必须包含且仅包含 1 个开始节点（start），当前为 ${startNodes.length} 个`);
+  if (endNodes.length !== 1) errors.push(`工作流必须包含且仅包含 1 个结束节点（end），当前为 ${endNodes.length} 个`);
+
+  const outEdges = new Map<string, WorkflowGraphEdge[]>();
+  const inEdges = new Map<string, WorkflowGraphEdge[]>();
+  for (const n of graph.nodes) {
+    outEdges.set(n.id, []);
+    inEdges.set(n.id, []);
+  }
+  for (const e of graph.edges) {
+    if (!nodeById.has(e.source) || !nodeById.has(e.target)) {
+      errors.push(`连线「${e.id}」引用了不存在的节点（${e.source} -> ${e.target}）`);
+      continue;
+    }
+    if (!KNOWN_SOURCE_PORTS.has(e.sourcePort)) {
+      errors.push(`连线「${e.id}」使用了非法出口端口「${String(e.sourcePort)}」`);
+      continue;
+    }
+    outEdges.get(e.source)!.push(e);
+    inEdges.get(e.target)!.push(e);
+  }
+
+  // Validate condition and parallel_fork/parallel_join nodes
+  for (const node of graph.nodes) {
+    const label = node.name || node.id;
+    const outs = outEdges.get(node.id) || [];
+    if (node.kind === 'condition') {
+      if (!node.conditionField || !KNOWN_CONDITION_FIELDS.has(node.conditionField)) {
+        errors.push(`条件节点「${label}」缺少合法的 conditionField`);
+      }
+      const trueEdges = outs.filter((e) => e.sourcePort === 'true');
+      const falseEdges = outs.filter((e) => e.sourcePort === 'false');
+      if (trueEdges.length !== 1 || falseEdges.length !== 1) {
+        errors.push(`条件节点「${label}」必须且只能有 1 条 true 分支与 1 条 false 默认兜底分支`);
+      }
+    }
+    if (node.kind === 'parallel_fork') {
+      if (outs.length < 2 || outs.length > 6) {
+        errors.push(`并行派发节点「${label}」必须连接 2–6 个并行分支节点，当前为 ${outs.length} 个`);
+      }
+      const branchNodes = outs.map((e) => nodeById.get(e.target)).filter((n): n is WorkflowGraphNode => Boolean(n));
+      const writableCount = branchNodes.filter((b) => b.kind !== 'notify' && b.readOnly !== true).length;
+      if (writableCount > 1) {
+        errors.push(`并行分支安全限制：禁止多个可写节点并发修改同一工作目录，请将并行分析节点设为只读或改为串行`);
+      }
+      if (node.maxConcurrency !== undefined && (!Number.isInteger(node.maxConcurrency) || node.maxConcurrency < 1 || node.maxConcurrency > 6)) {
+        errors.push(`并行派发节点「${label}」字段 maxConcurrency 必须为 1–6 的整数`);
+      }
+      if (node.joinStrategy !== undefined && !KNOWN_JOIN_STRATEGIES.has(node.joinStrategy)) {
+        errors.push(`并行派发节点「${label}」字段 joinStrategy 非法`);
+      }
+      // Verify all branches converge into the same parallel_join node
+      const joinTargets = new Set<string>();
+      for (const b of branchNodes) {
+        const bOuts = outEdges.get(b.id) || [];
+        if (bOuts.length !== 1) {
+          errors.push(`并行分支节点「${b.name || b.id}」必须有且仅有 1 条出口连向汇合节点（parallel_join）`);
+          continue;
+        }
+        const targetNode = nodeById.get(bOuts[0].target);
+        if (!targetNode || targetNode.kind !== 'parallel_join') {
+          errors.push(`并行分支节点「${b.name || b.id}」必须连向 parallel_join 汇合节点`);
+          continue;
+        }
+        joinTargets.add(targetNode.id);
+      }
+      if (joinTargets.size > 1) {
+        errors.push(`并行派发节点「${label}」的所有分支必须汇合到同一个 parallel_join 节点`);
+      }
+    }
+  }
+
+  if (errors.length > 0) {
+    return { valid: false, errors, warnings, steps: [], graph };
+  }
+
+  // Topological order starting from start node
+  const visited = new Set<string>();
+  const orderedIds: string[] = [];
+  const queue: string[] = [startNodes[0].id];
+  while (queue.length > 0) {
+    const id = queue.shift()!;
+    if (visited.has(id)) continue;
+    visited.add(id);
+    const node = nodeById.get(id)!;
+    if (node.kind !== 'start' && node.kind !== 'end') {
+      orderedIds.push(id);
+    }
+    const outs = outEdges.get(id) || [];
+    for (const e of outs) {
+      if (!visited.has(e.target)) {
+        queue.push(e.target);
+      }
+    }
+  }
+
+  const steps: PipelineStep[] = orderedIds.map((id) => {
+    const node = nodeById.get(id)!;
+    const outs = outEdges.get(id) || [];
+    const step: PipelineStep = {
+      id: node.id,
+      name: node.name || node.id,
+      agentId: node.agentId || '',
+      promptTemplate: node.promptTemplate || '{{input}}',
+      stepType: node.kind as PipelineStep['stepType'],
+      ...(node.bindingMode ? { bindingMode: node.bindingMode } : {}),
+      ...(node.roleSlot ? { roleSlot: node.roleSlot } : {}),
+      ...(node.modelOverride ? { modelOverride: node.modelOverride } : {}),
+      ...(node.reasoningEffortOverride ? { reasoningEffortOverride: node.reasoningEffortOverride } : {}),
+      ...(node.systemPromptOverride ? { systemPromptOverride: node.systemPromptOverride } : {}),
+      ...(node.timeoutSec ? { timeoutSec: node.timeoutSec } : {}),
+      ...(node.testCommand ? { testCommand: node.testCommand } : {}),
+      ...(node.readOnly === true ? { readOnly: true } : {}),
+      ...(node.strictReadOnly === true ? { strictReadOnly: true } : {}),
+      ...(node.onFailure ? { onFailure: node.onFailure } : {}),
+    };
+    if (node.kind === 'condition') {
+      step.conditionField = node.conditionField;
+      step.conditionValue = node.conditionValue;
+      step.trueTargetStepId = outs.find((e) => e.sourcePort === 'true')?.target;
+      step.falseTargetStepId = outs.find((e) => e.sourcePort === 'false')?.target;
+    } else if (node.kind === 'parallel_fork') {
+      step.parallelBranchStepIds = outs.map((e) => e.target);
+      step.joinStrategy = node.joinStrategy || 'all_settled';
+      step.maxConcurrency = node.maxConcurrency || 3;
+      const firstBranchOut = outs[0] ? (outEdges.get(outs[0].target) || [])[0] : undefined;
+      step.joinTargetStepId = firstBranchOut?.target;
+    } else if (outs.length === 1) {
+      const targetNode = nodeById.get(outs[0].target);
+      step.nextStepId = targetNode?.kind === 'end' ? '__end__' : outs[0].target;
+    }
+    return step;
+  });
+
+  return { valid: true, errors, warnings, steps, graph };
 }

@@ -10,6 +10,8 @@ const assetFiles = [
   'web/ai-avatars.js',
   'web/workflow-canvas.js',
   'web/group-chat.js',
+  'web/run-replay.js',
+  'web/observability.js',
   'web/app.js',
   'bridge/combazation-bridge.user.js',
   'bridge/extension/manifest.json',

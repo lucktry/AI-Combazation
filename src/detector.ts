@@ -55,7 +55,10 @@ export async function detectNodeExecutable(): Promise<string | undefined> {
     candidates.push(process.execPath);
   }
   if (process.platform === 'win32') {
-    candidates.push('H:\\Nodejs\\node.exe', 'C:\\Program Files\\nodejs\\node.exe');
+    candidates.push('C:\\Program Files\\nodejs\\node.exe');
+    if (process.env.LOCALAPPDATA) {
+      candidates.push(path.join(process.env.LOCALAPPDATA, 'Programs', 'nodejs', 'node.exe'));
+    }
   } else {
     candidates.push('/usr/local/bin/node', '/usr/bin/node');
   }
@@ -126,7 +129,6 @@ export async function detectDeepSeekHarness(): Promise<DetectedClientInfo> {
 
   const binCandidates: string[] = [];
   if (process.platform === 'win32') {
-    binCandidates.push('H:\\nodejs\\node_global\\node_modules\\@deepseek-ai\\dsh\\lib\\bin.js');
     if (process.env.APPDATA) {
       binCandidates.push(
         path.join(process.env.APPDATA, 'npm', 'node_modules', '@deepseek-ai', 'dsh', 'lib', 'bin.js')

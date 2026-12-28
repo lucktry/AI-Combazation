@@ -98,7 +98,7 @@ export class Hub extends EventEmitter {
     this.store = store;
     this.detectedClients = initialDetectedClients;
     this.clipboardWatcher = new ClipboardWatcher();
-    this.modelDiscovery = new ModelDiscoveryService(store.dataDir);
+    this.modelDiscovery = new ModelDiscoveryService(store.dataDir, store.vault);
 
     this.clipboardWatcher.on('change', (payload: { text: string; hash: string }) => {
       this.handleClipboardChange(payload.text, payload.hash);
@@ -149,6 +149,24 @@ export class Hub extends EventEmitter {
     const copy: RunLiveProgress = { ...progress };
     this.runLiveProgress.set(progress.runId, copy);
     this.emit('run:progress', copy);
+  }
+
+  emitNodeStatus(payload: {
+    runId: string;
+    stepId: string;
+    stepType?: string;
+    round?: number;
+    agentId?: string;
+    agentName?: string;
+    status: 'running' | 'waiting_input' | 'completed' | 'failed';
+    verdict?: string;
+    durationMs?: number;
+    updatedAt?: string;
+  }): void {
+    this.emit('node:status', {
+      ...payload,
+      updatedAt: payload.updatedAt || new Date().toISOString(),
+    });
   }
 
   getRunLiveProgress(runId: string): RunLiveProgress | undefined {
@@ -567,7 +585,11 @@ export class Hub extends EventEmitter {
           const configured = Boolean(agent.config.apiKey?.trim() || agent.config.apiBaseUrl?.trim());
           actualModel = agent.config.model || '未指定模型';
           reasoningEffort = agent.config.reasoningEffort || undefined;
-          authSummary = agent.config.apiKey?.trim() ? '已配置 API Key（本机配置文件保存，前端脱敏显示；尚未加密）' : '无 API Key（自定义网关 / 本地）';
+          authSummary = agent.config.apiKey?.trim()
+        ? this.store.vault.scheme === 'dpapi-aes-256-gcm'
+          ? '已配置 API Key（Windows DPAPI + AES-256-GCM 加密凭据库保护，前端脱敏显示）'
+          : '已配置 API Key（本地 AES-256-GCM 加密凭据库保护，前端脱敏显示）'
+        : '无 API Key（自定义网关 / 本地）';
           permissionLabel = agent.config.allowWorkspaceWrite
             ? '远程 API + 本地工作区读写（已手动授权）'
             : '远程 API 文本推理（未授权本地写入）';

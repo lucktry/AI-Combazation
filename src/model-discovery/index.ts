@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import { dispatchToAgent } from '../adapters';
+import type { CredentialVault } from '../credential-vault';
 import type { Hub } from '../hub';
 import type { AgentConfig } from '../types';
 import { ModelRegistryStore, safeUrlOrigin } from './cache';
@@ -26,8 +27,8 @@ export { listDshProviders } from './deepseek';
 export class ModelDiscoveryService {
   readonly registry: ModelRegistryStore;
 
-  constructor(dataDir: string) {
-    this.registry = new ModelRegistryStore(dataDir);
+  constructor(dataDir: string, vault?: CredentialVault) {
+    this.registry = new ModelRegistryStore(dataDir, vault);
   }
 
   private resolveApiKeySafely(

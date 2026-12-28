@@ -1,7 +1,11 @@
-import { execFile, spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import {
+  collectRoundEvidence,
+  execGitCommand,
+  type CollectedEvidence,
+} from './orchestrator/evidence';
 import { dispatchToAgent } from './adapters';
 import { createWorkspaceCheckpoint } from './checkpoints';
 import {
@@ -134,179 +138,7 @@ export interface DirectMessageParams {
   timeoutSec?: number;
 }
 
-function execGitCommand(cwd: string, args: string[]): Promise<{ code: number; stdout: string }> {
-  return new Promise((resolve) => {
-    execFile(
-      'git',
-      args,
-      { cwd, timeout: 10000, maxBuffer: 4 * 1024 * 1024, windowsHide: true },
-      (err, stdout) => {
-        if (err) {
-          resolve({ code: 1, stdout: '' });
-          return;
-        }
-        resolve({ code: 0, stdout: stdout || '' });
-      }
-    );
-  });
-}
-
-async function execTestCommand(
-  cwd: string,
-  command: string,
-  signal: AbortSignal,
-  timeoutMs = 90_000
-): Promise<{ command: string; exitCode: number; output: string }> {
-  return new Promise((resolve) => {
-    const child = spawn(command, {
-      cwd,
-      shell: true,
-      windowsHide: true,
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
-
-    let stdout = '';
-    let stderr = '';
-    let settled = false;
-
-    const finish = (exitCode: number, extra?: string) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      signal.removeEventListener('abort', onAbort);
-      const combined = [stdout.trim(), stderr.trim(), extra].filter(Boolean).join('\n');
-      const capped =
-        combined.length > 24_000 ? `${combined.slice(0, 24_000)}\n... [test output truncated]` : combined;
-      resolve({
-        command,
-        exitCode,
-        output: capped || `(exit ${exitCode}, no output)`,
-      });
-    };
-
-    const timer = setTimeout(() => {
-      try {
-        child.kill('SIGKILL');
-      } catch {
-        // Ignore
-      }
-      finish(124, '[Test command timed out]');
-    }, timeoutMs);
-
-    const onAbort = () => {
-      try {
-        child.kill('SIGKILL');
-      } catch {
-        // Ignore
-      }
-      finish(130, '[Test command aborted]');
-    };
-
-    if (signal.aborted) {
-      onAbort();
-      return;
-    }
-    signal.addEventListener('abort', onAbort, { once: true });
-
-    child.stdout.on('data', (chunk: Buffer) => {
-      stdout += chunk.toString('utf8');
-    });
-    child.stderr.on('data', (chunk: Buffer) => {
-      stderr += chunk.toString('utf8');
-    });
-    child.on('error', (err) => {
-      finish(1, err.message);
-    });
-    child.on('close', (code) => {
-      finish(code ?? 1);
-    });
-  });
-}
-
-export interface CollectedEvidence {
-  changedFiles: string[];
-  fileChanges: FileChangeSummary;
-  gitDiff: string;
-  testResult?: { command: string; exitCode: number; output: string };
-  snapshot: WorkspaceSnapshot;
-}
-
-export async function collectRoundEvidence(params: {
-  workspaceDir?: string;
-  baselineSnapshot?: WorkspaceSnapshot;
-  includeGitDiff?: boolean;
-  testCommand?: string;
-  signal: AbortSignal;
-}): Promise<CollectedEvidence> {
-  const dir = params.workspaceDir?.trim() ? path.resolve(params.workspaceDir.trim()) : '';
-  const currentSnapshot = await captureWorkspaceSnapshot(dir);
-  const effectiveBaseline: WorkspaceSnapshot =
-    params.baselineSnapshot ?? {
-      rootDir: dir,
-      files: {},
-      isGitRepo: currentSnapshot.isGitRepo,
-      gitDirtyPaths: [],
-      capturedAt: currentSnapshot.capturedAt,
-    };
-
-  let changedFiles: string[] = [];
-  let gitDiff = '';
-  let fileChanges: FileChangeSummary = {
-    added: [],
-    modified: [],
-    deleted: [],
-    preExisting: [],
-    preExistingModified: [],
-    totalProjectFiles: Object.keys(currentSnapshot.files).length,
-    isGitRepo: currentSnapshot.isGitRepo,
-  };
-
-  if (dir && fs.existsSync(dir)) {
-    if (params.baselineSnapshot) {
-      const diffRes = await diffWorkspaceSnapshots(
-        effectiveBaseline,
-        currentSnapshot,
-        params.includeGitDiff !== false
-      );
-      changedFiles = diffRes.changedFiles;
-      fileChanges = diffRes.fileChanges;
-      gitDiff = diffRes.diffText;
-    } else if (currentSnapshot.isGitRepo) {
-      const statusRes = await execGitCommand(dir, ['status', '--short']);
-      if (statusRes.code === 0 && statusRes.stdout.trim()) {
-        const lines = statusRes.stdout
-          .split(/\r?\n/)
-          .map((l) => l.trimEnd())
-          .filter(Boolean);
-        changedFiles = lines.map((l) => l.slice(3).trim().replace(/\\/g, '/')).filter(Boolean);
-        fileChanges.modified = changedFiles;
-        if (params.includeGitDiff !== false) {
-          const diffTracked = await execGitCommand(dir, ['diff', 'HEAD']);
-          gitDiff =
-            diffTracked.code === 0 && diffTracked.stdout.trim()
-              ? diffTracked.stdout.trim()
-              : (await execGitCommand(dir, ['diff'])).stdout.trim();
-        }
-      }
-    } else {
-      const diffRes = await diffWorkspaceSnapshots(
-        effectiveBaseline,
-        currentSnapshot,
-        params.includeGitDiff !== false
-      );
-      changedFiles = diffRes.changedFiles;
-      fileChanges = diffRes.fileChanges;
-      gitDiff = diffRes.diffText;
-    }
-  }
-
-  let testResult: { command: string; exitCode: number; output: string } | undefined;
-  if (params.testCommand?.trim() && dir && fs.existsSync(dir)) {
-    testResult = await execTestCommand(dir, params.testCommand.trim(), params.signal);
-  }
-
-  return { changedFiles, fileChanges, gitDiff, testResult, snapshot: currentSnapshot };
-}
+export { collectRoundEvidence, type CollectedEvidence };
 
 function resolveEffectiveTestCommand(
   caps: PipelineCapabilities,
@@ -2299,6 +2131,323 @@ async function executePipeline(
         });
       }
 
+      hub.emitNodeStatus({
+        runId: run.id,
+        stepId: step.id,
+        stepType: step.stepType,
+        round: run.round,
+        status: 'running',
+      });
+
+      // P2.3: Deterministic condition branching node
+      if (step.stepType === 'condition') {
+        const field = step.conditionField || 'prev_output_contains';
+        const expected = step.conditionValue ?? '';
+        let matched = false;
+        if (field === 'last_verdict') {
+          const latestVerdict = run.continuationState?.lastAudit?.verdict || '';
+          matched =
+            String(latestVerdict).toUpperCase() ===
+            String(expected || 'APPROVE').toUpperCase();
+        } else if (field === 'test_exit_code') {
+          const codeStr =
+            latestEvidence.testResult !== undefined
+              ? String(latestEvidence.testResult.exitCode)
+              : '';
+          matched = codeStr === String(expected || '0');
+        } else if (field === 'has_changed_files') {
+          matched = (latestEvidence.changedFiles?.length || 0) > 0;
+        } else {
+          matched = prevOutput.includes(expected);
+        }
+        const targetId = matched ? step.trueTargetStepId : step.falseTargetStepId;
+        hub.appendRunLog(run.id, {
+          stepId: step.id,
+          round: run.round,
+          agentId: 'system',
+          stream: 'info',
+          text: `[condition] ${field} (${expected || 'auto'}) => ${matched ? 'TRUE' : 'FALSE'} -> ${targetId || '__end__'}`,
+        });
+        hub.emitNodeStatus({
+          runId: run.id,
+          stepId: step.id,
+          stepType: 'condition',
+          round: run.round,
+          status: 'completed',
+        });
+        run.nodeExecutions = run.nodeExecutions || [];
+        run.nodeExecutions.push({
+          executionId: createNodeExecutionId(),
+          stepId: step.id,
+          stepName: step.name,
+          stepType: 'condition',
+          round: run.round,
+          attempt: 1,
+          agentId: 'system',
+          agentName: '条件分支',
+          status: 'completed',
+          startedAt: new Date().toISOString(),
+          finishedAt: new Date().toISOString(),
+          durationMs: 0,
+        });
+        syncAndSaveRun(hub, run);
+        if (!targetId || targetId === '__end__') {
+          stepIdx = pipeline.steps.length;
+          continue;
+        }
+        const targetIdx = stepIndexById.get(targetId);
+        if (targetIdx === undefined) {
+          throw new ValidationError(`条件分支目标节点「${targetId}」不存在`, 400, 'invalid_condition_target');
+        }
+        stepIdx = targetIdx;
+        continue;
+      }
+
+      // P2.3: Read-only parallel fork/join execution node
+      if (step.stepType === 'parallel_fork') {
+        const branchIds = Array.isArray(step.parallelBranchStepIds) ? step.parallelBranchStepIds : [];
+        const branchSteps = branchIds
+          .map((bid) => pipeline.steps.find((s) => s.id === bid))
+          .filter((s): s is PipelineStep => Boolean(s));
+        if (branchSteps.length === 0) {
+          throw new ValidationError(`并行派发节点「${step.name}」没有有效分支`, 400, 'empty_parallel_fork');
+        }
+        const strategy = step.joinStrategy || 'all_settled';
+        const maxConc = Math.max(1, Math.min(6, step.maxConcurrency || 3));
+        const groupAc = new AbortController();
+        const onParentAbort = () => groupAc.abort(abortController.signal.reason);
+        abortController.signal.addEventListener('abort', onParentAbort, { once: true });
+
+        const branchResults: Array<{
+          step: PipelineStep;
+          ok: boolean;
+          output: string;
+          error?: string;
+        }> = [];
+        let firstSuccessResolved = false;
+
+        const runOneBranch = async (bStep: PipelineStep) => {
+          const bStartMs = Date.now();
+          const bAgent = hub.store.getAgent(bStep.agentId);
+          if (!bAgent) {
+            throw new Error(`并行分支「${bStep.name}」找不到 AI 成员「${bStep.agentId}」`);
+          }
+          const bAgentEffective: AgentConfig = {
+            ...bAgent,
+            config: {
+              ...bAgent.config,
+              ...(bStep.modelOverride
+                ? {
+                    model: bStep.modelOverride,
+                    cliModel: bStep.modelOverride,
+                  }
+                : {}),
+              ...(bStep.reasoningEffortOverride
+                ? {
+                    reasoningEffort: bStep.reasoningEffortOverride,
+                    codexReasoningEffort: bStep.reasoningEffortOverride,
+                    dshReasoningEffort: bStep.reasoningEffortOverride,
+                  }
+                : {}),
+            },
+            ...(bStep.systemPromptOverride !== undefined ? { systemPrompt: bStep.systemPromptOverride } : {}),
+          };
+          hub.emitNodeStatus({
+            runId: run.id,
+            stepId: bStep.id,
+            stepType: bStep.stepType,
+            round: run.round,
+            agentId: bAgentEffective.id,
+            agentName: bAgentEffective.name,
+            status: 'running',
+          });
+          const bVars: Record<string, string> = {
+            input: run.input,
+            context: run.contextText || '',
+            prev_output: prevOutput,
+            last_audit: lastAudit,
+            changed_files: latestEvidence.changedFiles.join('\n'),
+            git_diff: latestEvidence.gitDiff,
+            test_results: latestEvidence.testResult?.output || '',
+          };
+          for (const [sid, outVal] of Object.entries(stepOutputs)) {
+            bVars[`step.${sid}.output`] = outVal;
+          }
+          const bPrompt = renderTemplateString(bStep.promptTemplate || '{{input}}', bVars);
+          try {
+            const bStepType =
+              bStep.stepType === 'audit' || bStep.stepType === 'notify' ? bStep.stepType : 'work';
+            const res = await dispatchToAgent(hub, bAgentEffective, bPrompt, {
+              runId: run.id,
+              stepId: bStep.id,
+              fromAgentId: run.initiatorAgentId,
+              timeoutMs: (bStep.timeoutSec || hub.store.getSettings().defaultTimeoutSec || 600) * 1000,
+              signal: groupAc.signal,
+              workspaceDir: run.workspaceDir,
+              stepType: bStepType,
+              forceReadOnly: true,
+              freshSession: true,
+            });
+            const dur = Date.now() - bStartMs;
+            stepOutputs[bStep.id] = res.content;
+            recordStepContinuationOutput(run, {
+              stepId: bStep.id,
+              round: run.round,
+              role: 'assistant',
+              content: res.content,
+              sourceRunId: run.id,
+              recordedAt: new Date().toISOString(),
+            });
+            run.messages.push({
+              id: `msg_${crypto.randomBytes(6).toString('hex')}`,
+              runId: run.id,
+              stepId: bStep.id,
+              round: run.round,
+              fromAgentId: bAgentEffective.id,
+              toAgentId: run.initiatorAgentId,
+              role: 'assistant',
+              content: res.content,
+              timestamp: new Date().toISOString(),
+              durationMs: dur,
+              metadata: res.metadata,
+            });
+            run.nodeExecutions = run.nodeExecutions || [];
+            run.nodeExecutions.push({
+              executionId: createNodeExecutionId(),
+              stepId: bStep.id,
+              stepName: bStep.name,
+              stepType: bStep.stepType,
+              round: run.round,
+              attempt: 1,
+              agentId: bAgentEffective.id,
+              agentName: bAgentEffective.name,
+              status: 'completed',
+              startedAt: new Date(bStartMs).toISOString(),
+              finishedAt: new Date().toISOString(),
+              durationMs: dur,
+              model: typeof res.metadata?.model === 'string' ? res.metadata.model : undefined,
+            });
+            hub.emitNodeStatus({
+              runId: run.id,
+              stepId: bStep.id,
+              stepType: bStep.stepType,
+              round: run.round,
+              agentId: bAgentEffective.id,
+              agentName: bAgentEffective.name,
+              status: 'completed',
+              durationMs: dur,
+            });
+            branchResults.push({ step: bStep, ok: true, output: res.content });
+            if (strategy === 'first_success' && !firstSuccessResolved) {
+              firstSuccessResolved = true;
+              groupAc.abort(new Error('first_success_reached'));
+            }
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            if (!firstSuccessResolved) {
+              hub.emitNodeStatus({
+                runId: run.id,
+                stepId: bStep.id,
+                stepType: bStep.stepType,
+                round: run.round,
+                agentId: bAgentEffective.id,
+                agentName: bAgentEffective.name,
+                status: 'failed',
+              });
+              branchResults.push({ step: bStep, ok: false, output: '', error: msg });
+              if (strategy === 'all_success') {
+                groupAc.abort(new Error(`parallel_branch_failed:${bStep.id}:${msg}`));
+              }
+            }
+          }
+        };
+
+        try {
+          let cursor = 0;
+          const workerCount = Math.min(maxConc, branchSteps.length);
+          await Promise.all(
+            Array.from({ length: workerCount }, async () => {
+              while (cursor < branchSteps.length) {
+                const nextIdx = cursor++;
+                if (groupAc.signal.aborted) break;
+                await runOneBranch(branchSteps[nextIdx]);
+              }
+            })
+          );
+        } finally {
+          abortController.signal.removeEventListener('abort', onParentAbort);
+        }
+
+        const okResults = branchResults.filter((r) => r.ok);
+        const failResults = branchResults.filter((r) => !r.ok);
+        if (okResults.length === 0) {
+          throw new Error(`并行分支全部失败：${failResults.map((f) => `${f.step.name}(${f.error})`).join('；')}`);
+        }
+        if (strategy === 'all_success' && failResults.length > 0) {
+          throw new Error(`并行分支未全部成功：${failResults.map((f) => `${f.step.name}(${f.error})`).join('；')}`);
+        }
+
+        prevOutput = branchResults
+          .map((r) => `## ${r.step.name}\n${r.ok ? r.output : `(失败: ${r.error})`}`)
+          .join('\n\n');
+        hub.emitNodeStatus({
+          runId: run.id,
+          stepId: step.id,
+          stepType: 'parallel_fork',
+          round: run.round,
+          status: 'completed',
+        });
+        if (step.joinTargetStepId) {
+          hub.emitNodeStatus({
+            runId: run.id,
+            stepId: step.joinTargetStepId,
+            stepType: 'parallel_join',
+            round: run.round,
+            status: 'completed',
+          });
+          const joinStep = pipeline.steps.find((s) => s.id === step.joinTargetStepId);
+          if (joinStep?.nextStepId === '__end__') {
+            stepIdx = pipeline.steps.length;
+            syncAndSaveRun(hub, run);
+            continue;
+          }
+          if (joinStep?.nextStepId) {
+            const nextAfterJoin = stepIndexById.get(joinStep.nextStepId);
+            if (nextAfterJoin !== undefined) {
+              stepIdx = nextAfterJoin;
+              syncAndSaveRun(hub, run);
+              continue;
+            }
+          }
+          const joinIdx = stepIndexById.get(step.joinTargetStepId);
+          if (joinIdx !== undefined) {
+            stepIdx = joinIdx + 1;
+            syncAndSaveRun(hub, run);
+            continue;
+          }
+        }
+        syncAndSaveRun(hub, run);
+        stepIdx += 1;
+        continue;
+      }
+
+      if (step.stepType === 'parallel_join') {
+        hub.emitNodeStatus({
+          runId: run.id,
+          stepId: step.id,
+          stepType: 'parallel_join',
+          round: run.round,
+          status: 'completed',
+        });
+        if (step.nextStepId === '__end__') {
+          stepIdx = pipeline.steps.length;
+          continue;
+        }
+        const nextIdx = step.nextStepId ? stepIndexById.get(step.nextStepId) : undefined;
+        stepIdx = nextIdx !== undefined ? nextIdx : stepIdx + 1;
+        continue;
+      }
+
       // P2.1-B2: Handle agentless human_gate node (capture artifact basis, persist pending, release lock & wait)
       if (step.stepType === 'human_gate') {
         const lastAuditExec = [...(run.nodeExecutions || [])]
@@ -3272,10 +3421,22 @@ async function executePipeline(
         }
       }
 
+      hub.emitNodeStatus({
+        runId: run.id,
+        stepId: step.id,
+        stepType: step.stepType,
+        round: run.round,
+        status: 'completed',
+      });
       currentEntryTransition = 'linear';
       currentActualPrevStepId = step.id;
       currentStepRetryCount = 0;
-      stepIdx += 1;
+      if (step.nextStepId === '__end__') {
+        stepIdx = pipeline.steps.length;
+        break;
+      }
+      const mappedNextIdx = step.nextStepId ? stepIndexById.get(step.nextStepId) : undefined;
+      stepIdx = mappedNextIdx !== undefined ? mappedNextIdx : stepIdx + 1;
     }
 
     run.status = 'completed';

@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { CredentialVault } from './credential-vault';
 import { classifyRunError, generateConciseTitle, inferCollabMode } from './diagnostics';
 import { deleteGateBaselineIfUnreferenced, writeFileAtomicFsync } from './gate-artifact';
 import { computePipelineCapabilities, normalizePipelineConfig, sanitizeRoleMap } from './pipeline-engine';
@@ -422,6 +423,7 @@ export class Store {
   readonly dataDir: string;
   readonly configPath: string;
   readonly runsDir: string;
+  readonly vault: CredentialVault;
   private config: AppConfig;
   private runsCache: Map<string, RunRecord> = new Map();
 
@@ -429,10 +431,50 @@ export class Store {
     this.dataDir = dataDir;
     this.configPath = path.join(dataDir, 'config.json');
     this.runsDir = path.join(dataDir, 'runs');
+    this.vault = new CredentialVault(dataDir);
     fs.mkdirSync(this.dataDir, { recursive: true });
     fs.mkdirSync(this.runsDir, { recursive: true });
     this.config = this.loadOrSeedConfig(detectedClients);
     this.loadExistingRuns();
+  }
+
+  private hydrateAgentSecrets(agents: AgentConfig[]): void {
+    for (const agent of agents) {
+      if (!agent?.config) continue;
+      if (!agent.config.apiKey?.trim() && agent.config.apiKeyRef) {
+        try {
+          const decrypted = this.vault.getSecret(agent.config.apiKeyRef);
+          if (decrypted) {
+            agent.config.apiKey = decrypted;
+          }
+        } catch (err) {
+          console.error(`[store] Failed to decrypt API key for agent ${agent.id}:`, err);
+        }
+      }
+    }
+  }
+
+  private dehydrateConfigForDisk(config: AppConfig): AppConfig {
+    const clone = structuredClone(config);
+    for (const agent of clone.agents) {
+      if (!agent?.config) continue;
+      const rawKey = agent.config.apiKey?.trim() || '';
+      if (rawKey) {
+        const refId = agent.config.apiKeyRef?.trim() || this.vault.makeRefId('agent', agent.id);
+        this.vault.setSecret(refId, rawKey);
+        agent.config.apiKeyRef = refId;
+        delete agent.config.apiKey;
+      } else {
+        if (agent.config.apiKeyRef) {
+          this.vault.deleteSecret(agent.config.apiKeyRef);
+          delete agent.config.apiKeyRef;
+        }
+        if (Object.prototype.hasOwnProperty.call(agent.config, 'apiKey')) {
+          delete agent.config.apiKey;
+        }
+      }
+    }
+    return clone;
   }
 
   private loadOrSeedConfig(detectedClients: DetectedClientInfo[]): AppConfig {
@@ -591,8 +633,37 @@ export class Store {
         configDirty = true;
       }
 
+      const hasPlaintextKeys = seeded.agents.some((a) => Boolean(a?.config?.apiKey?.trim()));
+      if (hasPlaintextKeys) {
+        const ts = Date.now();
+        const tmpBackupPath = path.join(this.dataDir, `config.pre-vault.bak-${ts}.tmp.json`);
+        const backupPath = path.join(this.dataDir, `config.pre-vault.bak-${ts}.json`);
+        try {
+          fs.writeFileSync(tmpBackupPath, raw, 'utf8');
+          const verified = fs.readFileSync(tmpBackupPath, 'utf8');
+          if (verified !== raw) {
+            throw new Error('Pre-vault config backup content verification mismatch');
+          }
+          fs.renameSync(tmpBackupPath, backupPath);
+        } catch (bakErr) {
+          try {
+            if (fs.existsSync(tmpBackupPath)) fs.unlinkSync(tmpBackupPath);
+          } catch {
+            // Best-effort cleanup
+          }
+          console.error(
+            '[store] Aborting plaintext apiKey migration: failed to create backup; original config preserved:',
+            bakErr
+          );
+          throw bakErr instanceof Error ? bakErr : new Error(String(bakErr));
+        }
+        configDirty = true;
+      }
+
+      this.hydrateAgentSecrets(seeded.agents);
+
       if (configDirty) {
-        atomicWriteJson(this.configPath, seeded);
+        atomicWriteJson(this.configPath, this.dehydrateConfigForDisk(seeded));
       }
 
       return seeded;
@@ -606,7 +677,7 @@ export class Store {
       projects: [],
       settings: createDefaultSettings(initialAgents),
     };
-    atomicWriteJson(this.configPath, initial);
+    atomicWriteJson(this.configPath, this.dehydrateConfigForDisk(initial));
     return initial;
   }
 
@@ -638,7 +709,7 @@ export class Store {
   }
 
   private saveConfig(): void {
-    atomicWriteJson(this.configPath, this.config);
+    atomicWriteJson(this.configPath, this.dehydrateConfigForDisk(this.config));
   }
 
   getConfig(): AppConfig {
@@ -684,9 +755,14 @@ export class Store {
   }
 
   deleteAgent(id: string): boolean {
+    const existing = this.config.agents.find((a) => a.id === id);
     const prevLen = this.config.agents.length;
     this.config.agents = this.config.agents.filter((a) => a.id !== id);
     if (this.config.agents.length !== prevLen) {
+      if (existing?.config?.apiKeyRef) {
+        this.vault.deleteSecret(existing.config.apiKeyRef);
+      }
+      this.vault.deleteSecret(this.vault.makeRefId('agent', id));
       this.saveConfig();
       return true;
     }

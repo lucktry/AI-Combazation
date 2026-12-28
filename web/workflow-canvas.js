@@ -24,6 +24,9 @@
     work: { label: '开发', sub: '写代码 / 出方案', badge: 'badge-primary', color: 'var(--primary)' },
     audit: { label: '复验', sub: '检查并打回', badge: 'badge-purple', color: 'var(--purple)' },
     human_gate: { label: '人工确认', sub: '暂停等批准', badge: 'badge-warning', color: 'var(--warning)' },
+    condition: { label: '条件分支', sub: '按结果走 true/false', badge: 'badge-warning', color: 'var(--warning)' },
+    parallel_fork: { label: '并行派发', sub: '多只读分支并发', badge: 'badge-primary', color: 'var(--primary)' },
+    parallel_join: { label: '并行汇合', sub: '合并分支产出', badge: 'badge-success', color: 'var(--success)' },
     notify: { label: '汇总交付', sub: '整理最终结论', badge: 'badge-success', color: 'var(--success)' },
     end: { label: '结束', sub: '完成交付', badge: 'badge-muted', color: 'var(--text-subtle)' },
   };
@@ -1333,8 +1336,9 @@
                       </div>
                     </div>`
               }
-              ${n.kind !== 'end' ? `<div class="wfc-port wfc-port-out" data-port="${n.kind === 'audit' || n.kind === 'human_gate' ? 'approve' : 'out'}" title="从这里拖出正向连线" onmousedown="window.workflowCanvas.onPortMouseDown(event, '${esc(n.id)}', '${n.kind === 'audit' || n.kind === 'human_gate' ? 'approve' : 'out'}')" onclick="event.stopPropagation()"></div>` : ''}
+              ${n.kind !== 'end' ? `<div class="wfc-port wfc-port-out" data-port="${n.kind === 'audit' || n.kind === 'human_gate' ? 'approve' : n.kind === 'condition' ? 'true' : 'out'}" title="${n.kind === 'condition' ? '条件成立 (true) 分支' : '从这里拖出正向连线'}" onmousedown="window.workflowCanvas.onPortMouseDown(event, '${esc(n.id)}', '${n.kind === 'audit' || n.kind === 'human_gate' ? 'approve' : n.kind === 'condition' ? 'true' : 'out'}')" onclick="event.stopPropagation()"></div>` : ''}
               ${n.kind === 'audit' || n.kind === 'human_gate' ? `<div class="wfc-port wfc-port-rej" data-port="reject" title="从这里拖出退回连线" onmousedown="window.workflowCanvas.onPortMouseDown(event, '${esc(n.id)}', 'reject')" onclick="event.stopPropagation()"></div>` : ''}
+              ${n.kind === 'condition' ? `<div class="wfc-port wfc-port-rej" data-port="false" title="默认兜底 (false) 分支" onmousedown="window.workflowCanvas.onPortMouseDown(event, '${esc(n.id)}', 'false')" onclick="event.stopPropagation()"></div>` : ''}
             </div>
           `;
         })
@@ -1413,7 +1417,11 @@
         <div class="wfc-shell" id="wfcShell">
           <div class="wfc-topbar">
             <div class="wfc-topbar-left">
-              <button type="button" id="wfcBackBtn" class="btn btn-ghost btn-sm" onclick="window.workflowCanvas.requestClose()">← 返回</button>
+              <button type="button" id="wfcBackBtn" class="btn btn-sm wfc-back-btn" title="返回上一页" onclick="window.workflowCanvas.requestClose()">
+                <svg class="svg-icon svg-icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12 19-7-7 7-7"/><path d="M19 12H5"/></svg>
+                <span>返回</span>
+              </button>
+              <span class="wfc-topbar-sep" aria-hidden="true"></span>
               <input id="wfcNameInput" class="input input-sm wfc-name-input" value="${esc(ctx.name)}" oninput="window.workflowCanvas.setMeta('name', this.value)" onblur="window.workflowCanvas.flushPendingHistory()" />
               <span id="wfcVersionBadge" class="badge badge-muted mono">v${ctx.version || 1}</span>
               <span id="wfcDirtyBadge" class="badge badge-warning wfc-dirty-badge ${isDirty() ? '' : 'hidden'}" title="当前画布有尚未保存的修改">未保存</span>

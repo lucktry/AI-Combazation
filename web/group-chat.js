@@ -339,7 +339,24 @@
             </div>
           `;
         })
-        .join('');
+        .join('') +
+        (() => {
+          const liveStream = ui.liveStreamByRoom?.get?.(room.id);
+          if (!liveStream || liveStream.done || !liveStream.preview) return '';
+          const ag = getAgent(liveStream.agentId) || { id: liveStream.agentId, name: liveStream.agentName || 'AI' };
+          return `
+            <div class="gc-msg-row gc-msg-agent gc-msg-streaming" id="chatLiveStreamBubble">
+              <div class="gc-msg-avatar">${avatarHtml(ag, 34, '', false)}</div>
+              <div class="gc-msg-body">
+                <div class="gc-msg-meta">
+                  <strong>${esc(liveStream.agentName || ag.name)}</strong>
+                  <span class="gc-stream-badge">${liveStream.streaming ? '流式生成中…' : '等待响应…'}</span>
+                </div>
+                <div class="gc-bubble gc-bubble-agent gc-bubble-streaming">${esc(liveStream.preview).replaceAll('\n', '<br />')}</div>
+              </div>
+            </div>
+          `;
+        })();
     }
 
     function renderStatusStripHtml(room) {
@@ -693,7 +710,23 @@
         return true;
       }
 
+      if (event === 'chat:stream' && payload && payload.roomId) {
+        if (!ui.liveStreamByRoom) ui.liveStreamByRoom = new Map();
+        if (payload.done) {
+          ui.liveStreamByRoom.delete(payload.roomId);
+        } else {
+          ui.liveStreamByRoom.set(payload.roomId, payload);
+        }
+        if (isMounted() && ui.activeRoomId === payload.roomId) {
+          patchLiveDom({ messages: true });
+        }
+        return true;
+      }
+
       if (event === 'chat:message' && payload && payload.roomId) {
+        if (ui.liveStreamByRoom && payload.senderType === 'agent') {
+          ui.liveStreamByRoom.delete(payload.roomId);
+        }
         const list = [...allRooms()];
         const room = list.find((r) => r.id === payload.roomId);
         if (room) {

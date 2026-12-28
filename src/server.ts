@@ -80,6 +80,15 @@ import {
   GroupChatManager,
   type ChatVibeId,
 } from './group-chat';
+import { handleGroupChatRoutes } from './routes/group-chat';
+import { handleModelRoutes } from './routes/models';
+import { handleRelayRoutes } from './routes/relays';
+import { handleSystemRoutes } from './routes/system';
+import {
+  applySecurityHeaders,
+  verifyHttpRequestSecurity,
+  verifyWebSocketUpgradeSecurity,
+} from './security-guard';
 import {
   createNativeFolderPicker,
   verifyLocalInteractiveRequest,
@@ -655,9 +664,10 @@ function openInLocalEditor(dirPath: string): Promise<{ ok: boolean; editor: stri
 
 export async function startServer(
   hub: Hub,
-  options: { host: string; port: number }
+  options: { host: string; port: number; authToken?: string }
 ): Promise<ServerInstance> {
   const uiClients = new Set<WebSocket>();
+  const authToken = (options.authToken || process.env.AI_COMBAZATION_API_TOKEN || '').trim() || undefined;
   const nativeFolderPicker = createNativeFolderPicker();
   let groupChat: GroupChatManager;
   const uiWss = new WebSocketServer({ noServer: true });
@@ -675,6 +685,7 @@ export async function startServer(
   const onRunUpdated = (run: unknown) => broadcastUi('run:updated', run);
   const onRunLog = (log: unknown) => broadcastUi('run:log', log);
   const onRunProgress = (progress: unknown) => broadcastUi('run:progress', progress);
+  const onNodeStatus = (status: unknown) => broadcastUi('node:status', status);
   const onMessageCreated = (data: unknown) => broadcastUi('message:created', data);
   const onTaskCreated = (task: unknown) => broadcastUi('task:created', task);
   const onTaskUpdated = (task: unknown) => broadcastUi('task:updated', task);
@@ -688,6 +699,7 @@ export async function startServer(
   hub.on('run:updated', onRunUpdated);
   hub.on('run:log', onRunLog);
   hub.on('run:progress', onRunProgress);
+  hub.on('node:status', onNodeStatus);
   hub.on('message:created', onMessageCreated);
   hub.on('task:created', onTaskCreated);
   hub.on('task:updated', onTaskUpdated);
@@ -830,10 +842,18 @@ export async function startServer(
 
     const isNativePickerPath =
       pathname === '/api/system/pick-folder' || pathname === '/api/system/pick-files';
-    if (!isNativePickerPath) {
-      res.setHeader('Access-Control-Allow-Origin', '*');
-      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
-      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+    const isHtmlRoot = method === 'GET' && (pathname === '/' || pathname === '/index.html');
+    applySecurityHeaders(res, { isHtml: isHtmlRoot });
+    const requiresAuth = pathname.startsWith('/api/') || pathname === '/mcp';
+    const sec = verifyHttpRequestSecurity(req, res, {
+      bindHost: options.host,
+      authToken,
+      isNativePickerPath,
+      requiresAuth,
+    });
+    if (!sec.ok) {
+      sendJson(res, sec.status, { error: sec.error });
+      return;
     }
 
     if (method === 'OPTIONS') {
@@ -848,6 +868,26 @@ export async function startServer(
     }
 
     try {
+      const routeCtx = {
+        hub,
+        groupChat,
+        host: options.host,
+        port: options.port,
+        req,
+        res,
+        method,
+        pathname,
+        reqUrl,
+        sendJson,
+        sendText,
+        readJsonBody,
+        sanitizeRunForClient,
+      };
+      if (await handleSystemRoutes(routeCtx)) return;
+      if (await handleModelRoutes(routeCtx)) return;
+      if (await handleRelayRoutes(routeCtx)) return;
+      if (await handleGroupChatRoutes(routeCtx)) return;
+
       // Static Dashboard & Bridge assets
       if (method === 'GET' && pathname === '/') {
         const html = getAssetText('web/index.html');
@@ -895,6 +935,16 @@ export async function startServer(
       if (method === 'GET' && pathname === '/workflow-canvas.js') {
         const js = getAssetText('web/workflow-canvas.js');
         if (!js) return sendText(res, 404, 'web/workflow-canvas.js not found');
+        return sendText(res, 200, js, 'application/javascript; charset=utf-8');
+      }
+      if (method === 'GET' && pathname === '/run-replay.js') {
+        const js = getAssetText('web/run-replay.js');
+        if (!js) return sendText(res, 404, 'web/run-replay.js not found');
+        return sendText(res, 200, js, 'application/javascript; charset=utf-8');
+      }
+      if (method === 'GET' && pathname === '/observability.js') {
+        const js = getAssetText('web/observability.js');
+        if (!js) return sendText(res, 404, 'web/observability.js not found');
         return sendText(res, 200, js, 'application/javascript; charset=utf-8');
       }
       if (method === 'GET' && pathname === '/group-chat.js') {
@@ -1321,182 +1371,6 @@ export async function startServer(
           broadcastUi('state:snapshot', buildStateSnapshot(req.headers.host));
           return sendJson(res, deleted ? 200 : 404, { ok: deleted });
         }
-      }
-
-      // Unified Model Discovery & Management APIs
-      if (method === 'GET' && pathname === '/api/models') {
-        const overview = hub.modelDiscovery.getOverview(hub);
-        const dshProviders = await listDshProviders();
-        return sendJson(res, 200, { ...overview, dshProviders });
-      }
-
-      if (method === 'POST' && pathname === '/api/models/discover') {
-        const body = await readJsonBody<ModelDiscoveryRequest>(req);
-        if (!body.adapter) {
-          return sendJson(res, 400, { error: 'adapter is required' });
-        }
-        const result = await hub.modelDiscovery.discover(hub, body);
-        return sendJson(res, 200, result);
-      }
-
-      if (method === 'POST' && pathname === '/api/models/refresh') {
-        const body = await readJsonBody<Partial<ModelDiscoveryRequest> & { all?: boolean }>(req);
-        if (body.all || !body.adapter) {
-          const refreshed = await hub.modelDiscovery.refreshAll(hub);
-          return sendJson(res, 200, refreshed);
-        }
-        const result = await hub.modelDiscovery.discover(hub, {
-          ...(body as ModelDiscoveryRequest),
-          forceRefresh: true,
-        });
-        return sendJson(res, 200, {
-          result,
-          overview: hub.modelDiscovery.getOverview(hub),
-        });
-      }
-
-      if (method === 'POST' && pathname === '/api/models/test') {
-        const body = await readJsonBody<{
-          adapter?: 'cli' | 'api';
-          cliPreset?: 'codex' | 'dsh' | 'generic';
-          provider?: string;
-          providerId?: string;
-          modelId?: string;
-          reasoningEffort?: string;
-          apiFormat?: 'openai' | 'gemini' | 'ollama';
-          apiBaseUrl?: string;
-          apiKey?: string;
-          agentId?: string;
-          cliCommand?: string;
-          dshBinPath?: string;
-        }>(req);
-        if (!body.adapter || !body.modelId?.trim()) {
-          return sendJson(res, 400, { error: 'adapter and modelId are required' });
-        }
-        const testResult = await hub.modelDiscovery.testModel(hub, {
-          adapter: body.adapter,
-          cliPreset: body.cliPreset,
-          provider: body.provider,
-          providerId: body.providerId,
-          modelId: body.modelId.trim(),
-          reasoningEffort: body.reasoningEffort,
-          apiFormat: body.apiFormat,
-          apiBaseUrl: body.apiBaseUrl,
-          apiKey: body.apiKey,
-          agentId: body.agentId,
-          cliCommand: body.cliCommand,
-          dshBinPath: body.dshBinPath,
-        });
-        return sendJson(res, testResult.ok ? 200 : 500, testResult);
-      }
-
-      if (method === 'GET' && pathname === '/api/models/capabilities') {
-        const provider = reqUrl.searchParams.get('provider')?.trim() || '';
-        const modelId = reqUrl.searchParams.get('modelId')?.trim() || '';
-        if (!provider || !modelId) {
-          return sendJson(res, 400, { error: 'provider and modelId query params are required' });
-        }
-        const model = hub.modelDiscovery.getModelCapabilities(provider, modelId);
-        return sendJson(res, 200, { model });
-      }
-
-      if (method === 'PUT' && pathname === '/api/models/prefs') {
-        const body = await readJsonBody<{
-          provider?: string;
-          modelId?: string;
-          customDisplayName?: string;
-          favorite?: boolean;
-          isUserDefault?: boolean;
-        }>(req);
-        if (!body.provider?.trim() || !body.modelId?.trim()) {
-          return sendJson(res, 400, { error: 'provider and modelId are required' });
-        }
-        const pref = hub.modelDiscovery.registry.upsertPref({
-          provider: body.provider.trim(),
-          modelId: body.modelId.trim(),
-          customDisplayName: body.customDisplayName,
-          favorite: body.favorite,
-          isUserDefault: body.isUserDefault,
-        });
-        return sendJson(res, 200, { pref, overview: hub.modelDiscovery.getOverview(hub) });
-      }
-
-      if (method === 'POST' && pathname === '/api/models/manual') {
-        const body = await readJsonBody<{
-          provider?: string;
-          providerLabel?: string;
-          adapter?: AgentConfig['adapter'];
-          cliPreset?: AgentConfig['config']['cliPreset'];
-          id?: string;
-          displayName?: string;
-          description?: string;
-          defaultReasoningEffort?: string | null;
-          contextWindow?: number | null;
-        }>(req);
-        if (!body.provider?.trim() || !body.id?.trim()) {
-          return sendJson(res, 400, { error: 'provider and id are required' });
-        }
-        const saved = hub.modelDiscovery.registry.addManualModel({
-          provider: body.provider.trim(),
-          providerLabel: body.providerLabel?.trim() || body.provider.trim(),
-          adapter: body.adapter || 'api',
-          cliPreset: body.cliPreset,
-          id: body.id.trim(),
-          displayName: body.displayName?.trim() || body.id.trim(),
-          description: body.description?.trim() || undefined,
-          defaultReasoningEffort: body.defaultReasoningEffort ?? null,
-          contextWindow: typeof body.contextWindow === 'number' ? body.contextWindow : null,
-        });
-        return sendJson(res, 201, { model: saved, overview: hub.modelDiscovery.getOverview(hub) });
-      }
-
-      if (method === 'DELETE' && pathname === '/api/models/manual') {
-        const provider = reqUrl.searchParams.get('provider')?.trim() || '';
-        const modelId = reqUrl.searchParams.get('modelId')?.trim() || '';
-        if (!provider || !modelId) {
-          return sendJson(res, 400, { error: 'provider and modelId are required' });
-        }
-        const ok = hub.modelDiscovery.registry.deleteManualModel(provider, modelId);
-        return sendJson(res, ok ? 200 : 404, { ok, overview: hub.modelDiscovery.getOverview(hub) });
-      }
-
-      // Saved API Providers CRUD (backend-only key storage)
-      if (method === 'GET' && pathname === '/api/providers') {
-        return sendJson(res, 200, { providers: hub.modelDiscovery.registry.listProviders(true) });
-      }
-
-      if (method === 'POST' && pathname === '/api/providers') {
-        const body = await readJsonBody<{
-          id?: string;
-          name?: string;
-          apiFormat?: 'openai' | 'gemini' | 'ollama';
-          apiBaseUrl?: string;
-          apiKey?: string;
-        }>(req);
-        if (!body.name?.trim() || !body.apiBaseUrl?.trim()) {
-          return sendJson(res, 400, { error: '服务商名称与 Base URL 不能为空' });
-        }
-        const saved = hub.modelDiscovery.registry.upsertProvider({
-          id: body.id,
-          name: body.name.trim(),
-          apiFormat: body.apiFormat || 'openai',
-          apiBaseUrl: body.apiBaseUrl.trim(),
-          apiKey: body.apiKey,
-        });
-        return sendJson(res, 200, {
-          provider: saved,
-          providers: hub.modelDiscovery.registry.listProviders(true),
-        });
-      }
-
-      const providerDelMatch = pathname.match(/^\/api\/providers\/([^/]+)$/);
-      if (providerDelMatch && method === 'DELETE') {
-        const provId = decodeURIComponent(providerDelMatch[1]);
-        const ok = hub.modelDiscovery.registry.deleteProvider(provId);
-        return sendJson(res, ok ? 200 : 404, {
-          ok,
-          providers: hub.modelDiscovery.registry.listProviders(true),
-        });
       }
 
       const agentTestMatch = pathname.match(/^\/api\/agents\/([^/]+)\/test$/);
@@ -2634,100 +2508,6 @@ export async function startServer(
         return;
       }
 
-      // P2.1-C: Shared-file relay board REST API (unified handoff protocol)
-      if (method === 'GET' && pathname === '/api/relays') {
-        const agentFilter = (reqUrl.searchParams.get('agentId') || '').trim();
-        const runs = hub.store.listRuns(Number.MAX_SAFE_INTEGER, { includeDeleted: false });
-        const items: Array<{ runId: string; runTitle: string; runStatus: string; relayBoardPath?: string; handoff: unknown }> = [];
-        for (const r of runs) {
-          for (const h of r.handoffs || []) {
-            if (agentFilter && h.toAgentId !== agentFilter) continue;
-            if (['waiting_client', 'ready', 'working', 'returned'].includes(h.status)) {
-              items.push({
-                runId: r.id,
-                runTitle: r.title || r.pipelineName,
-                runStatus: r.status,
-                relayBoardPath: r.relayBoardPath,
-                handoff: stripHandoffInternalFields(h),
-              });
-            }
-          }
-        }
-        return sendJson(res, 200, { items });
-      }
-
-      const relayRunMatch = pathname.match(/^\/api\/relays\/([^/]+)$/);
-      if (relayRunMatch && method === 'GET') {
-        const runId = decodeURIComponent(relayRunMatch[1]);
-        const run = hub.store.getRun(runId);
-        if (!run) return sendJson(res, 404, { error: 'Run not found' });
-        const knownSecrets = hub.store.listAgents().map((a) => a.config.apiKey).filter((k): k is string => Boolean(k && k.trim()));
-        return sendJson(res, 200, {
-          runId: run.id,
-          relayBoardPath: run.relayBoardPath,
-          handoffs: (run.handoffs || []).map(stripHandoffInternalFields),
-          markdown: renderRelayBoardMarkdown(run, knownSecrets),
-        });
-      }
-
-      const relayOpMatch = pathname.match(/^\/api\/relays\/([^/]+)\/handoffs\/([^/]+)\/(heartbeat|claim|submit)$/);
-      if (relayOpMatch && method === 'POST') {
-        const runId = decodeURIComponent(relayOpMatch[1]);
-        const handoffId = decodeURIComponent(relayOpMatch[2]);
-        const op = relayOpMatch[3];
-        const rawBody = await readJsonBody<unknown>(req);
-        if (!rawBody || typeof rawBody !== 'object' || Array.isArray(rawBody)) {
-          return sendJson(res, 400, { error: '请求体必须是 JSON 对象', code: 'invalid_json_body' });
-        }
-        const body = rawBody as Record<string, unknown>;
-        const expectedRev = Object.hasOwn(body, 'expectedRev') ? body.expectedRev : body.rev;
-        if (op === 'heartbeat') {
-          const handoff = heartbeatRelayAgent(hub, runId, handoffId, { agentId: body.agentId });
-          return sendJson(res, 200, { ok: true, handoff: stripHandoffInternalFields(handoff) });
-        }
-        if (op === 'claim') {
-          const { handoff, run } = claimRelayHandoff(hub, runId, handoffId, {
-            agentId: body.agentId,
-            expectedRev,
-          });
-          return sendJson(res, 200, { ok: true, handoff: stripHandoffInternalFields(handoff), run: sanitizeRunForClient(run) });
-        }
-        const sub = submitRelayHandoff(hub, runId, handoffId, {
-          agentId: body.agentId,
-          expectedRev,
-          content: body.content,
-          verdict: body.verdict,
-          status: body.status,
-          deliverablePaths: body.deliverablePaths,
-          deliverableDigest: body.deliverableDigest,
-          source: 'file_relay_api',
-        });
-        return sendJson(res, sub.httpStatus, {
-          ok: true,
-          idempotent: sub.idempotent || false,
-          handoff: stripHandoffInternalFields(sub.handoff),
-          run: sanitizeRunForClient(sub.run),
-        });
-      }
-
-      const agentRelayGuideMatch = pathname.match(/^\/api\/agents\/([^/]+)\/relay-guide$/);
-      if (agentRelayGuideMatch && method === 'GET') {
-        const agentId = decodeURIComponent(agentRelayGuideMatch[1]);
-        const agent = hub.store.getAgent(agentId);
-        if (!agent) return sendJson(res, 404, { error: 'Agent not found' });
-        const hubUrl = `http://${req.headers.host || `${options.host}:${options.port}`}`;
-        const latestHandoff = hub.store
-          .listRuns(Number.MAX_SAFE_INTEGER, { includeDeleted: false })
-          .flatMap((r) => r.handoffs || [])
-          .filter((h) => h.toAgentId === agentId && ['waiting_client', 'ready', 'returned'].includes(h.status))
-          .pop();
-        return sendJson(
-          res,
-          200,
-          buildRelayConnectGuide(hubUrl, agent, process.execPath, latestHandoff)
-        );
-      }
-
       const gateDecideMatch = pathname.match(/^\/api\/runs\/([^/]+)\/gates\/([^/]+)\/decide$/);
       if (gateDecideMatch && method === 'POST') {
         const runId = decodeURIComponent(gateDecideMatch[1]);
@@ -3188,117 +2968,6 @@ export async function startServer(
         });
       }
 
-      // AI Group Chat Rooms & Per-AI Memory Folders
-      if (method === 'GET' && pathname === '/api/chat/rooms') {
-        return sendJson(res, 200, {
-          rooms: groupChat.listRooms(),
-          vibePresets: CHAT_VIBE_PRESETS,
-        });
-      }
-
-      if (method === 'POST' && pathname === '/api/chat/rooms') {
-        const body = await readJsonBody<{
-          name?: string;
-          topic?: string;
-          vibe?: ChatVibeId;
-          customVibePrompt?: string;
-          userNickname?: string;
-          memberIds?: string[];
-          burstLimit?: number;
-        }>(req);
-        const room = groupChat.createRoom(body);
-        return sendJson(res, 201, { room });
-      }
-
-      const chatRoomActionMatch = pathname.match(/^\/api\/chat\/rooms\/([^/]+)\/(messages|start|stop|clear)$/);
-      if (chatRoomActionMatch && method === 'POST') {
-        const roomId = decodeURIComponent(chatRoomActionMatch[1]);
-        const action = chatRoomActionMatch[2];
-        if (action === 'messages') {
-          const body = await readJsonBody<{
-            content?: string;
-            mentions?: string[];
-            autoContinue?: boolean;
-            replyCount?: number;
-          }>(req);
-          const result = groupChat.postUserMessage(roomId, {
-            content: body.content || '',
-            mentions: body.mentions,
-            autoContinue: body.autoContinue,
-            replyCount: body.replyCount,
-          });
-          return sendJson(res, 201, result);
-        }
-        if (action === 'start') {
-          const body = await readJsonBody<{
-            count?: number;
-            topic?: string;
-            priorityAgentIds?: string[];
-          }>(req);
-          const status = groupChat.startBurst(roomId, body);
-          return sendJson(res, 200, { status });
-        }
-        if (action === 'stop') {
-          const status = groupChat.stopBurst(roomId);
-          return sendJson(res, 200, { status });
-        }
-        if (action === 'clear') {
-          const room = groupChat.clearRoomMessages(roomId);
-          return sendJson(res, 200, { room });
-        }
-      }
-
-      const chatRoomIdMatch = pathname.match(/^\/api\/chat\/rooms\/([^/]+)$/);
-      if (chatRoomIdMatch) {
-        const roomId = decodeURIComponent(chatRoomIdMatch[1]);
-        if (method === 'GET') {
-          const room = groupChat.getRoom(roomId);
-          if (!room) return sendJson(res, 404, { error: `群聊房间「${roomId}」不存在` });
-          return sendJson(res, 200, { room });
-        }
-        if (method === 'PUT') {
-          const body = await readJsonBody<{
-            name?: string;
-            topic?: string;
-            vibe?: ChatVibeId;
-            customVibePrompt?: string;
-            userNickname?: string;
-            memberIds?: string[];
-            burstLimit?: number;
-          }>(req);
-          const room = groupChat.updateRoom(roomId, body);
-          return sendJson(res, 200, { room });
-        }
-        if (method === 'DELETE') {
-          groupChat.deleteRoom(roomId);
-          return sendJson(res, 200, { ok: true, roomId });
-        }
-      }
-
-      const chatMemMatch = pathname.match(/^\/api\/chat\/memories\/([^/]+)$/);
-      if (chatMemMatch) {
-        const agentId = decodeURIComponent(chatMemMatch[1]);
-        if (method === 'GET') {
-          const memory = groupChat.getAgentMemorySnapshot(agentId);
-          return sendJson(res, 200, { memory });
-        }
-        if (method === 'PUT') {
-          const body = await readJsonBody<{ target?: string; relPath?: string; content?: string }>(req);
-          const memory = groupChat.saveAgentMemoryFile(
-            agentId,
-            body.relPath || body.target || 'general.txt',
-            typeof body.content === 'string' ? body.content : ''
-          );
-          return sendJson(res, 200, { memory });
-        }
-        if (method === 'DELETE') {
-          const target = reqUrl.searchParams.get('relPath') || reqUrl.searchParams.get('target') || 'general.txt';
-          const deleteFile = reqUrl.searchParams.get('delete') === '1';
-          const memory = groupChat.clearAgentMemoryFile(agentId, target, deleteFile);
-          return sendJson(res, 200, { memory });
-        }
-      }
-
       // Settings
       if (method === 'PUT' && pathname === '/api/settings') {
         const body = await readJsonBody<Partial<AppSettings>>(req);
@@ -3354,10 +3023,28 @@ export async function startServer(
   httpServer.on('upgrade', (request, socket, head) => {
     const reqUrl = new URL(request.url || '/', `http://${request.headers.host || '127.0.0.1'}`);
     if (reqUrl.pathname === '/ws/ui') {
+      const check = verifyWebSocketUpgradeSecurity(request, 'ui', {
+        bindHost: options.host,
+        authToken,
+      });
+      if (!check.ok) {
+        socket.write(`HTTP/1.1 ${check.status} Forbidden\r\nConnection: close\r\n\r\n`);
+        socket.destroy();
+        return;
+      }
       uiWss.handleUpgrade(request, socket, head, (ws) => {
         uiWss.emit('connection', ws, request);
       });
     } else if (reqUrl.pathname === '/ws/bridge') {
+      const check = verifyWebSocketUpgradeSecurity(request, 'bridge', {
+        bindHost: options.host,
+        authToken,
+      });
+      if (!check.ok) {
+        socket.write(`HTTP/1.1 ${check.status} Forbidden\r\nConnection: close\r\n\r\n`);
+        socket.destroy();
+        return;
+      }
       bridgeWss.handleUpgrade(request, socket, head, (ws) => {
         bridgeWss.emit('connection', ws, request);
       });
@@ -3389,6 +3076,7 @@ export async function startServer(
       hub.off('run:updated', onRunUpdated);
       hub.off('run:log', onRunLog);
       hub.off('run:progress', onRunProgress);
+      hub.off('node:status', onNodeStatus);
       hub.off('message:created', onMessageCreated);
       hub.off('task:created', onTaskCreated);
       hub.off('task:updated', onTaskUpdated);

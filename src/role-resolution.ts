@@ -315,9 +315,18 @@ export function resolveStepBinding(params: ResolveBindingsParams, step: Pipeline
   );
 }
 
+function isControlStepType(stepType?: string): boolean {
+  return (
+    stepType === 'human_gate' ||
+    stepType === 'condition' ||
+    stepType === 'parallel_fork' ||
+    stepType === 'parallel_join'
+  );
+}
+
 export function resolvePipelineStepBindings(params: ResolveBindingsParams): ResolvedStepBinding[] {
   return params.pipeline.steps
-    .filter((s) => s.stepType !== 'human_gate')
+    .filter((s) => !isControlStepType(s.stepType))
     .map((s) => resolveStepBinding(params, s));
 }
 
@@ -340,13 +349,19 @@ export function previewPipelineStepBindings(params: ResolveBindingsParams): Arra
   error?: string;
 }> {
   return params.pipeline.steps.map((step) => {
-    if (step.stepType === 'human_gate') {
+    if (isControlStepType(step.stepType)) {
+      const label =
+        step.stepType === 'human_gate'
+          ? '人工审批节点（无需 AI 成员）'
+          : step.stepType === 'condition'
+            ? '条件分支节点（无需 AI 成员）'
+            : '并行控制节点（无需 AI 成员）';
       return {
         stepId: step.id,
         stepName: step.name,
         stepType: step.stepType,
         bindingMode: 'legacy' as const,
-        bindingSourceLabel: '人工审批节点（无需 AI 成员）',
+        bindingSourceLabel: label,
         strictReadOnly: false,
       };
     }

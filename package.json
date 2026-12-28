@@ -12,7 +12,9 @@
     "build:bundle": "node scripts/embed-assets.mjs && node scripts/build-bundle.mjs",
     "build:exe": "node scripts/build-binary.mjs",
     "build:exe:v2": "node scripts/build-binary.mjs --out-name ai-combazation-v2",
+    "security:scan": "node scripts/security-scan.mjs",
     "test": "node tests/integration.test.mjs",
+    "test:all": "node scripts/run-all-tests.mjs",
     "dev": "node scripts/embed-assets.mjs && npx.cmd esbuild src/index.ts --bundle --platform=node --format=cjs --target=node24 --outfile=dist/bundle.cjs && node dist/bundle.cjs"
   },
   "dependencies": {

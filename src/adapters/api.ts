@@ -624,6 +624,356 @@ export interface AdapterContext {
   ) => void;
 }
 
+/**
+ * Reads either an SSE (`text/event-stream`) or JSON response from Anthropic `/v1/messages`
+ * in the same single HTTP request.
+ * Privacy rule: strictly ignores `thinking_delta`, `signature_delta`, and `thinking` blocks.
+ */
+async function readAnthropicResponseStreamOrJson(options: {
+  res: Response;
+  ctx: AdapterContext;
+  apiKey: string;
+  chosenModel: string;
+  requestStartMs: number;
+  toolRound?: number;
+  waitHeartbeat: { stop: () => void };
+}): Promise<{
+  model: string;
+  content: string;
+  usage?: { inputTokens: number; outputTokens: number; totalTokens: number };
+  streaming: boolean;
+  firstTokenAt?: string;
+}> {
+  const { res, ctx, apiKey, chosenModel, requestStartMs, toolRound, waitHeartbeat } = options;
+  const contentType = (res.headers.get('content-type') || '').toLowerCase();
+  const isSse = contentType.includes('text/event-stream');
+  const roundLabel = toolRound && toolRound > 0 ? ` · 工具第 ${toolRound} 轮` : '';
+
+  const parseJson = (rawText: string) => {
+    const json = JSON.parse(rawText) as {
+      model?: string;
+      content?: Array<{ type?: string; text?: string }>;
+      usage?: { input_tokens?: number; output_tokens?: number };
+    };
+    const out = (json.content || [])
+      .filter((b) => b.type === 'text' || (typeof b.text === 'string' && b.type !== 'thinking'))
+      .map((b) => b.text || '')
+      .join('');
+    const inp = json.usage?.input_tokens || 0;
+    const outT = json.usage?.output_tokens || 0;
+    return {
+      model: json.model || chosenModel,
+      content: out,
+      usage:
+        inp || outT ? { inputTokens: inp, outputTokens: outT, totalTokens: inp + outT } : undefined,
+      streaming: false,
+      firstTokenAt: out ? new Date().toISOString() : undefined,
+    };
+  };
+
+  if (!isSse || !res.body) {
+    const rawText = await res.text();
+    waitHeartbeat.stop();
+    const parsed = parseJson(rawText);
+    emitProgress(ctx, {
+      phase: 'streaming',
+      streaming: false,
+      toolRound,
+      firstTokenAt: parsed.firstTokenAt,
+      lastEventText: `已收到响应（${parsed.model}${roundLabel}，${parsed.content.length} 字符）`,
+      answerPreview: capTextTail(parsed.content, apiKey),
+    });
+    return parsed;
+  }
+
+  let accText = '';
+  let resolvedModel = chosenModel;
+  let inputTokens = 0;
+  let outputTokens = 0;
+  let firstTokenAt: string | undefined;
+  let lastEmitMs = 0;
+  let streamEnded = false;
+  let pendingFlushTimer: ReturnType<typeof setTimeout> | undefined;
+
+  const emitSnapshot = (label?: string) => {
+    lastEmitMs = Date.now();
+    emitProgress(ctx, {
+      phase: 'streaming',
+      streaming: true,
+      toolRound,
+      firstTokenAt,
+      lastEventText: label || `正在生成回答（${resolvedModel}${roundLabel}，${accText.length} 字符）`,
+      answerPreview: capTextTail(accText, apiKey),
+    });
+  };
+
+  const scheduleEmit = (force = false) => {
+    if (streamEnded) return;
+    if (!firstTokenAt) {
+      firstTokenAt = new Date().toISOString();
+      waitHeartbeat.stop();
+      const firstSec = ((Date.now() - requestStartMs) / 1000).toFixed(1);
+      emitSnapshot(`已收到首个内容片段（${resolvedModel}${roundLabel}，耗时 ${firstSec}s）`);
+      return;
+    }
+    const elapsed = Date.now() - lastEmitMs;
+    if (force || elapsed >= STREAM_PROGRESS_THROTTLE_MS) {
+      if (pendingFlushTimer) {
+        clearTimeout(pendingFlushTimer);
+        pendingFlushTimer = undefined;
+      }
+      emitSnapshot();
+    } else if (!pendingFlushTimer) {
+      pendingFlushTimer = setTimeout(() => {
+        pendingFlushTimer = undefined;
+        if (!streamEnded) emitSnapshot();
+      }, Math.max(10, STREAM_PROGRESS_THROTTLE_MS - elapsed));
+    }
+  };
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder('utf-8');
+  let buffer = '';
+
+  const handleDataLine = (dataPayload: string) => {
+    const trimmed = dataPayload.trim();
+    if (!trimmed || trimmed === '[DONE]') return;
+    let ev: Record<string, unknown>;
+    try {
+      ev = JSON.parse(trimmed) as Record<string, unknown>;
+    } catch {
+      return;
+    }
+    const evType = String(ev.type || '');
+    if (evType === 'message_start') {
+      const msg = ev.message as { model?: string; usage?: { input_tokens?: number } } | undefined;
+      if (msg?.model) resolvedModel = msg.model;
+      if (typeof msg?.usage?.input_tokens === 'number') inputTokens = msg.usage.input_tokens;
+    } else if (evType === 'content_block_delta') {
+      const delta = ev.delta as { type?: string; text?: string } | undefined;
+      // STRICTLY ignore thinking_delta / signature_delta
+      if (delta?.type === 'text_delta' && typeof delta.text === 'string' && delta.text.length > 0) {
+        accText += delta.text;
+        scheduleEmit();
+      }
+    } else if (evType === 'message_delta') {
+      const usage = ev.usage as { output_tokens?: number } | undefined;
+      if (typeof usage?.output_tokens === 'number') outputTokens = usage.output_tokens;
+    }
+  };
+
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split(/\r?\n/);
+      buffer = lines.pop() ?? '';
+      for (const line of lines) {
+        if (line.startsWith('data:')) {
+          handleDataLine(line.slice(5));
+        }
+      }
+    }
+    const tail = buffer.trim();
+    if (tail.startsWith('data:')) {
+      handleDataLine(tail.slice(5));
+    }
+  } finally {
+    streamEnded = true;
+    waitHeartbeat.stop();
+    if (pendingFlushTimer) {
+      clearTimeout(pendingFlushTimer);
+      pendingFlushTimer = undefined;
+    }
+  }
+
+  return {
+    model: resolvedModel,
+    content: accText,
+    usage:
+      inputTokens || outputTokens
+        ? { inputTokens, outputTokens, totalTokens: inputTokens + outputTokens }
+        : undefined,
+    streaming: true,
+    firstTokenAt,
+  };
+}
+
+/**
+ * Reads either an SSE (`text/event-stream`) or JSON response from Gemini `streamGenerateContent?alt=sse`
+ * in the same single HTTP request.
+ * Privacy rule: strictly ignores parts with `thought: true`.
+ */
+async function readGeminiResponseStreamOrJson(options: {
+  res: Response;
+  ctx: AdapterContext;
+  apiKey: string;
+  chosenModel: string;
+  requestStartMs: number;
+  toolRound?: number;
+  waitHeartbeat: { stop: () => void };
+}): Promise<{
+  content: string;
+  usage?: { inputTokens: number; outputTokens: number; totalTokens: number };
+  streaming: boolean;
+  firstTokenAt?: string;
+}> {
+  const { res, ctx, apiKey, chosenModel, requestStartMs, toolRound, waitHeartbeat } = options;
+  const contentType = (res.headers.get('content-type') || '').toLowerCase();
+  const isSse = contentType.includes('text/event-stream');
+  const roundLabel = toolRound && toolRound > 0 ? ` · 工具第 ${toolRound} 轮` : '';
+
+  const extractParts = (obj: Record<string, unknown>): { text: string; usage?: { inputTokens: number; outputTokens: number; totalTokens: number } } => {
+    const candidates = Array.isArray(obj.candidates) ? (obj.candidates as Array<Record<string, unknown>>) : [];
+    const content = candidates[0]?.content as { parts?: Array<{ text?: string; thought?: boolean }> } | undefined;
+    const text = (content?.parts || [])
+      .filter((p) => p.thought !== true && typeof p.text === 'string')
+      .map((p) => p.text || '')
+      .join('');
+    const um = obj.usageMetadata as { promptTokenCount?: number; candidatesTokenCount?: number; totalTokenCount?: number } | undefined;
+    const usage = um
+      ? {
+          inputTokens: Number(um.promptTokenCount || 0),
+          outputTokens: Number(um.candidatesTokenCount || 0),
+          totalTokens: Number(um.totalTokenCount || (um.promptTokenCount || 0) + (um.candidatesTokenCount || 0)),
+        }
+      : undefined;
+    return { text, usage };
+  };
+
+  if (!isSse || !res.body) {
+    const rawText = await res.text();
+    waitHeartbeat.stop();
+    const parsedJson = JSON.parse(rawText);
+    let out = '';
+    let usage: { inputTokens: number; outputTokens: number; totalTokens: number } | undefined;
+    if (Array.isArray(parsedJson)) {
+      for (const item of parsedJson) {
+        if (item && typeof item === 'object') {
+          const r = extractParts(item as Record<string, unknown>);
+          out += r.text;
+          if (r.usage) usage = r.usage;
+        }
+      }
+    } else if (parsedJson && typeof parsedJson === 'object') {
+      const r = extractParts(parsedJson as Record<string, unknown>);
+      out = r.text;
+      usage = r.usage;
+    }
+    emitProgress(ctx, {
+      phase: 'streaming',
+      streaming: false,
+      toolRound,
+      firstTokenAt: out ? new Date().toISOString() : undefined,
+      lastEventText: `已收到响应（${chosenModel}${roundLabel}，${out.length} 字符）`,
+      answerPreview: capTextTail(out, apiKey),
+    });
+    return {
+      content: out,
+      usage,
+      streaming: false,
+      firstTokenAt: out ? new Date().toISOString() : undefined,
+    };
+  }
+
+  let accText = '';
+  let usage: { inputTokens: number; outputTokens: number; totalTokens: number } | undefined;
+  let firstTokenAt: string | undefined;
+  let lastEmitMs = 0;
+  let streamEnded = false;
+  let pendingFlushTimer: ReturnType<typeof setTimeout> | undefined;
+
+  const emitSnapshot = (label?: string) => {
+    lastEmitMs = Date.now();
+    emitProgress(ctx, {
+      phase: 'streaming',
+      streaming: true,
+      toolRound,
+      firstTokenAt,
+      lastEventText: label || `正在生成回答（${chosenModel}${roundLabel}，${accText.length} 字符）`,
+      answerPreview: capTextTail(accText, apiKey),
+    });
+  };
+
+  const scheduleEmit = () => {
+    if (streamEnded) return;
+    if (!firstTokenAt) {
+      firstTokenAt = new Date().toISOString();
+      waitHeartbeat.stop();
+      const firstSec = ((Date.now() - requestStartMs) / 1000).toFixed(1);
+      emitSnapshot(`已收到首个内容片段（${chosenModel}${roundLabel}，耗时 ${firstSec}s）`);
+      return;
+    }
+    const elapsed = Date.now() - lastEmitMs;
+    if (elapsed >= STREAM_PROGRESS_THROTTLE_MS) {
+      if (pendingFlushTimer) {
+        clearTimeout(pendingFlushTimer);
+        pendingFlushTimer = undefined;
+      }
+      emitSnapshot();
+    } else if (!pendingFlushTimer) {
+      pendingFlushTimer = setTimeout(() => {
+        pendingFlushTimer = undefined;
+        if (!streamEnded) emitSnapshot();
+      }, Math.max(10, STREAM_PROGRESS_THROTTLE_MS - elapsed));
+    }
+  };
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder('utf-8');
+  let buffer = '';
+
+  const handleDataLine = (dataPayload: string) => {
+    const trimmed = dataPayload.trim();
+    if (!trimmed || trimmed === '[DONE]') return;
+    try {
+      const obj = JSON.parse(trimmed) as Record<string, unknown>;
+      const r = extractParts(obj);
+      if (r.usage) usage = r.usage;
+      if (r.text) {
+        accText += r.text;
+        scheduleEmit();
+      }
+    } catch {
+      // Ignore malformed SSE chunk
+    }
+  };
+
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split(/\r?\n/);
+      buffer = lines.pop() ?? '';
+      for (const line of lines) {
+        if (line.startsWith('data:')) {
+          handleDataLine(line.slice(5));
+        }
+      }
+    }
+    const tail = buffer.trim();
+    if (tail.startsWith('data:')) {
+      handleDataLine(tail.slice(5));
+    }
+  } finally {
+    streamEnded = true;
+    waitHeartbeat.stop();
+    if (pendingFlushTimer) {
+      clearTimeout(pendingFlushTimer);
+      pendingFlushTimer = undefined;
+    }
+  }
+
+  return {
+    content: accText,
+    usage,
+    streaming: true,
+    firstTokenAt,
+  };
+}
+
 export async function runApiAdapter(
   agent: AgentConfig,
   prompt: string,
@@ -669,6 +1019,7 @@ export async function runApiAdapter(
         const body: Record<string, unknown> = {
           model: chosenModel,
           max_tokens: 4096,
+          stream: true,
           messages: [{ role: 'user', content: prompt }],
         };
         if (agent.systemPrompt?.trim()) {
@@ -678,50 +1029,50 @@ export async function runApiAdapter(
         ctx.onLog?.('info', `[API] 请求已发出（Anthropic / ${chosenModel}），正在等待响应...`);
         emitProgress(ctx, {
           phase: 'waiting_first_token',
-          streaming: false,
+          streaming: true,
           lastEventText: `请求已发出（${chosenModel}），等待响应...`,
         });
-        const hb = createWaitHeartbeat(ctx, reqStartMs, false, `等待 ${chosenModel} 响应`);
-        let text = '';
+        const hb = createWaitHeartbeat(ctx, reqStartMs, true, `等待 ${chosenModel} 响应`);
         let res: Response;
+        let parsedAnthropic: Awaited<ReturnType<typeof readAnthropicResponseStreamOrJson>>;
         try {
           res = await fetch(url, {
             method: 'POST',
             headers: {
               'Content-Type': 'application/json',
+              Accept: 'text/event-stream, application/json',
               'x-api-key': apiKey,
               'anthropic-version': '2023-06-01',
             },
             body: JSON.stringify(body),
             signal: controller.signal,
           });
-          text = await res.text();
+          if (!res.ok) {
+            const errText = await res.text();
+            throw new Error(
+              `Anthropic Claude API HTTP ${res.status}: ${redactSecrets(errText, [apiKey]).slice(0, 500)}`
+            );
+          }
+          parsedAnthropic = await readAnthropicResponseStreamOrJson({
+            res,
+            ctx,
+            apiKey,
+            chosenModel,
+            requestStartMs: reqStartMs,
+            waitHeartbeat: hb,
+          });
         } finally {
           hb.stop();
         }
-        if (!res.ok) {
-          throw new Error(
-            `Anthropic Claude API HTTP ${res.status}: ${redactSecrets(text, [apiKey]).slice(0, 500)}`
-          );
-        }
-        const json = JSON.parse(text) as {
-          model?: string;
-          content?: Array<{ type?: string; text?: string }>;
-          usage?: { input_tokens?: number; output_tokens?: number };
-        };
-        const out = (json.content || [])
-          .filter((b) => b.type === 'text' || typeof b.text === 'string')
-          .map((b) => b.text || '')
-          .join('')
-          .trim();
+        const out = parsedAnthropic.content.trim();
         if (!out) {
           throw new Error('Anthropic Claude API returned empty content');
         }
-        ctx.onLog?.('info', `[API] 已收到响应（Anthropic / ${json.model || chosenModel}，${out.length} 字符）`);
+        ctx.onLog?.('info', `[API] 已收到响应（Anthropic / ${parsedAnthropic.model}，${out.length} 字符）`);
         emitProgress(ctx, {
           phase: 'completed',
-          streaming: false,
-          firstTokenAt: new Date().toISOString(),
+          streaming: parsedAnthropic.streaming,
+          firstTokenAt: parsedAnthropic.firstTokenAt || new Date().toISOString(),
           lastEventText: `已完成响应（${out.length} 字符）`,
           answerPreview: capTextTail(out, apiKey),
         });
@@ -730,15 +1081,9 @@ export async function runApiAdapter(
           metadata: {
             adapter: 'api',
             format: 'anthropic',
-            model: json.model || chosenModel,
+            model: parsedAnthropic.model,
             authSource: 'Anthropic API Key (BYOK)',
-            usage: json.usage
-              ? {
-                  inputTokens: json.usage.input_tokens,
-                  outputTokens: json.usage.output_tokens,
-                  totalTokens: (json.usage.input_tokens || 0) + (json.usage.output_tokens || 0),
-                }
-              : undefined,
+            usage: parsedAnthropic.usage,
           },
         };
       }
@@ -783,20 +1128,37 @@ export async function runApiAdapter(
             method: 'POST',
             headers: {
               'Content-Type': 'application/json',
+              Accept: 'text/event-stream, application/json',
               'x-api-key': apiKey,
               'anthropic-version': '2023-06-01',
             },
-            body: JSON.stringify(body),
+            body: JSON.stringify({ ...body, stream: true }),
             signal: controller.signal,
           });
-          text = await res.text();
+          if (!res.ok) {
+            const errText = await res.text();
+            throw new Error(
+              `Anthropic Claude API HTTP ${res.status}: ${redactSecrets(errText, [apiKey]).slice(0, 500)}`
+            );
+          }
+          const parsedAnth = await readAnthropicResponseStreamOrJson({
+            res,
+            ctx,
+            apiKey,
+            chosenModel,
+            requestStartMs: reqStartMs,
+            toolRound: round,
+            waitHeartbeat: hb,
+          });
+          text = JSON.stringify({
+            model: parsedAnth.model,
+            content: [{ type: 'text', text: parsedAnth.content }],
+            usage: parsedAnth.usage
+              ? { input_tokens: parsedAnth.usage.inputTokens, output_tokens: parsedAnth.usage.outputTokens }
+              : undefined,
+          });
         } finally {
           hb.stop();
-        }
-        if (!res.ok) {
-          throw new Error(
-            `Anthropic Claude API HTTP ${res.status}: ${redactSecrets(text, [apiKey]).slice(0, 500)}`
-          );
         }
         const json = JSON.parse(text) as {
           model?: string;
@@ -862,7 +1224,7 @@ export async function runApiAdapter(
       const base = (
         agent.config.apiBaseUrl?.trim() || 'https://generativelanguage.googleapis.com/v1beta'
       ).replace(/\/+$/, '');
-      const url = `${base}/models/${encodeURIComponent(chosenModel)}:generateContent`;
+      const streamUrl = `${base}/models/${encodeURIComponent(chosenModel)}:streamGenerateContent?alt=sse`;
 
       if (!workspaceWriteEnabled) {
         const body: Record<string, unknown> = {
@@ -876,41 +1238,47 @@ export async function runApiAdapter(
         ctx.onLog?.('info', `[API] 请求已发出（Gemini / ${chosenModel}），正在等待响应...`);
         emitProgress(ctx, {
           phase: 'waiting_first_token',
-          streaming: false,
+          streaming: true,
           lastEventText: `请求已发出（${chosenModel}），等待响应...`,
         });
-        const hb = createWaitHeartbeat(ctx, reqStartMs, false, `等待 ${chosenModel} 响应`);
+        const hb = createWaitHeartbeat(ctx, reqStartMs, true, `等待 ${chosenModel} 响应`);
         let res: Response;
-        let text = '';
+        let parsedGemini: Awaited<ReturnType<typeof readGeminiResponseStreamOrJson>>;
         try {
-          res = await fetch(url, {
+          res = await fetch(streamUrl, {
             method: 'POST',
             headers: {
               'Content-Type': 'application/json',
+              Accept: 'text/event-stream, application/json',
               'x-goog-api-key': apiKey,
             },
             body: JSON.stringify(body),
             signal: controller.signal,
           });
-          text = await res.text();
+          if (!res.ok) {
+            const errText = await res.text();
+            throw new Error(`Gemini API HTTP ${res.status}: ${redactSecrets(errText, [apiKey]).slice(0, 500)}`);
+          }
+          parsedGemini = await readGeminiResponseStreamOrJson({
+            res,
+            ctx,
+            apiKey,
+            chosenModel,
+            requestStartMs: reqStartMs,
+            waitHeartbeat: hb,
+          });
         } finally {
           hb.stop();
         }
-        if (!res.ok) {
-          throw new Error(`Gemini API HTTP ${res.status}: ${redactSecrets(text, [apiKey]).slice(0, 500)}`);
-        }
-        const json = JSON.parse(text) as {
-          candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
-        };
-        const out = json.candidates?.[0]?.content?.parts?.map((p) => p.text ?? '').join('') ?? '';
+        const out = parsedGemini.content;
         if (!out.trim()) {
           throw new Error('Gemini API returned empty content');
         }
         ctx.onLog?.('info', `[API] 已收到响应（Gemini / ${chosenModel}，${out.length} 字符）`);
         emitProgress(ctx, {
           phase: 'completed',
-          streaming: false,
-          firstTokenAt: new Date().toISOString(),
+          streaming: parsedGemini.streaming,
+          firstTokenAt: parsedGemini.firstTokenAt || new Date().toISOString(),
           lastEventText: `已完成响应（${out.length} 字符）`,
           answerPreview: capTextTail(out, apiKey),
         });
@@ -922,6 +1290,7 @@ export async function runApiAdapter(
             model: chosenModel,
             reasoningEffort: reasoningEffort || undefined,
             authSource: 'Gemini API Key',
+            usage: parsedGemini.usage,
           },
         };
       }
@@ -957,21 +1326,32 @@ export async function runApiAdapter(
         let res: Response;
         let text = '';
         try {
-          res = await fetch(url, {
+          res = await fetch(streamUrl, {
             method: 'POST',
             headers: {
               'Content-Type': 'application/json',
+              Accept: 'text/event-stream, application/json',
               'x-goog-api-key': apiKey,
             },
             body: JSON.stringify(body),
             signal: controller.signal,
           });
-          text = await res.text();
+          if (!res.ok) {
+            const errText = await res.text();
+            throw new Error(`Gemini API HTTP ${res.status}: ${redactSecrets(errText, [apiKey]).slice(0, 500)}`);
+          }
+          const parsedGem = await readGeminiResponseStreamOrJson({
+            res,
+            ctx,
+            apiKey,
+            chosenModel,
+            requestStartMs: reqStartMs,
+            toolRound: round,
+            waitHeartbeat: hb,
+          });
+          text = JSON.stringify({ candidates: [{ content: { parts: [{ text: parsedGem.content }] } }] });
         } finally {
           hb.stop();
-        }
-        if (!res.ok) {
-          throw new Error(`Gemini API HTTP ${res.status}: ${redactSecrets(text, [apiKey]).slice(0, 500)}`);
         }
         const json = JSON.parse(text) as {
           candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;

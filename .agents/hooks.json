@@ -1,0 +1,19 @@
+{
+  "auto-handoff-at-80-percent": {
+    "enabled": true,
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "node ./hooks/context-handoff-check.mjs",
+        "timeout": 10
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "node ./hooks/context-handoff-check.mjs",
+        "timeout": 10
+      }
+    ]
+  }
+}

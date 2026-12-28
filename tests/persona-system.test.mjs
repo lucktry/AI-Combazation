@@ -387,9 +387,37 @@ async function runHeadlessUiCheck(baseUrl) {
     // Open Notices modal -> verify HABAI182 / AI Girls Atlas & CC BY 4.0
     await evalJs(`window.aiAvatars.openNoticesModal()`);
     await waitUntil(() => evalJs(`Boolean(document.getElementById('aiNoticesModal'))`), 'Notices modal opened');
-    const noticeText = await evalJs(`document.getElementById('aiNoticesModal').innerText`);
-    assert.ok(noticeText.includes('HABAI182 / AI Girls Atlas'), 'Notices modal missing attribution');
-    assert.ok(noticeText.includes('CC BY 4.0'), 'Notices modal missing CC BY 4.0');
+    const noticeLayout = await evalJs(`(() => {
+      const modal = document.getElementById('aiNoticesModal');
+      const scrollBody = modal.querySelector('.ai-notices-scroll-body');
+      const items = Array.from(modal.querySelectorAll('.ai-notice-item'));
+      const badThumbs = [];
+      for (const item of items) {
+        const thumb = item.querySelector('.ai-notice-thumb-wrap');
+        const body = item.querySelector('.ai-notice-body');
+        if (!thumb || !body) {
+          badThumbs.push('missing-node');
+          continue;
+        }
+        const tr = thumb.getBoundingClientRect();
+        const br = body.getBoundingClientRect();
+        const ov = getComputedStyle(thumb).overflow;
+        if (tr.width > 76 || tr.height > 76 || ov !== 'hidden' || tr.right > br.left + 2) {
+          badThumbs.push({ w: tr.width, h: tr.height, ov, trRight: tr.right, brLeft: br.left });
+        }
+      }
+      return {
+        text: modal.innerText,
+        thumbCount: modal.querySelectorAll('.ai-notice-thumb-wrap').length,
+        badThumbs,
+        horizOverflow: scrollBody ? scrollBody.scrollWidth > scrollBody.clientWidth + 2 : true,
+      };
+    })()`);
+    assert.ok(noticeLayout.text.includes('HABAI182 / AI Girls Atlas'), 'Notices modal missing attribution');
+    assert.ok(noticeLayout.text.includes('CC BY 4.0'), 'Notices modal missing CC BY 4.0');
+    assert.equal(noticeLayout.thumbCount, 11, `Expected 11 notice thumbs, got ${noticeLayout.thumbCount}`);
+    assert.deepEqual(noticeLayout.badThumbs, [], `Notice thumbnails layout broken: ${JSON.stringify(noticeLayout.badThumbs)}`);
+    assert.equal(noticeLayout.horizOverflow, false, 'Notices modal scroll body must not overflow horizontally');
     await evalJs(`window.aiAvatars.closeNoticesModal()`);
 
     // Open Member Edit modal for legacy custom agent -> switch auto -> manual (kimi) -> verify systemPrompt untouched -> save -> reload -> verify persisted!

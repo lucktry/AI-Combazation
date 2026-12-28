@@ -91,6 +91,7 @@ export interface ModelDiscoveryRequest {
   apiFormat?: 'openai' | 'gemini' | 'ollama' | 'anthropic';
   apiBaseUrl?: string;
   apiKey?: string;
+  apiKeyRef?: string;
   agentId?: string;
   cliCommand?: string;
   dshBinPath?: string;
@@ -132,6 +133,7 @@ export interface SavedApiProvider {
   apiFormat: 'openai' | 'gemini' | 'ollama';
   apiBaseUrl: string;
   apiKey?: string;
+  apiKeyRef?: string;
   hasApiKey?: boolean;
   apiKeyMasked?: string;
   createdAt: string;

@@ -171,6 +171,7 @@ export interface AgentAdapterConfig {
   apiFormat?: 'openai' | 'gemini' | 'ollama' | 'anthropic';
   apiBaseUrl?: string;
   apiKey?: string;
+  apiKeyRef?: string;
   hasApiKey?: boolean;
   apiKeyMasked?: string;
   apiProviderId?: string;
@@ -230,7 +231,14 @@ export interface AgentConfig {
   config: AgentAdapterConfig;
 }
 
-export type StepType = 'work' | 'audit' | 'notify' | 'human_gate';
+export type StepType =
+  | 'work'
+  | 'audit'
+  | 'notify'
+  | 'human_gate'
+  | 'condition'
+  | 'parallel_fork'
+  | 'parallel_join';
 
 export type WaitingSource = 'human_gate' | 'file_relay' | 'manual_bridge' | 'clipboard_relay';
 
@@ -413,11 +421,30 @@ export interface PipelineStep {
   bindingMode?: StepBindingMode;
   roleSlot?: StandardRoleId | string;
   onFailure?: 'fail' | 'review_failed' | 'continue';
+  /** P2.3: condition & parallel fork/join control fields. */
+  conditionField?: 'last_verdict' | 'test_exit_code' | 'has_changed_files' | 'prev_output_contains';
+  conditionValue?: string;
+  trueTargetStepId?: string;
+  falseTargetStepId?: string;
+  parallelBranchStepIds?: string[];
+  joinStrategy?: 'all_settled' | 'all_success' | 'first_success';
+  maxConcurrency?: number;
+  joinTargetStepId?: string;
+  nextStepId?: string;
 }
 
-export type WorkflowGraphNodeKind = 'start' | 'work' | 'audit' | 'notify' | 'human_gate' | 'end';
+export type WorkflowGraphNodeKind =
+  | 'start'
+  | 'work'
+  | 'audit'
+  | 'notify'
+  | 'human_gate'
+  | 'condition'
+  | 'parallel_fork'
+  | 'parallel_join'
+  | 'end';
 
-export type WorkflowGraphSourcePort = 'out' | 'approve' | 'reject';
+export type WorkflowGraphSourcePort = 'out' | 'approve' | 'reject' | 'true' | 'false';
 
 export type WorkflowGraphTargetPort = 'in';
 
@@ -442,6 +469,10 @@ export interface WorkflowGraphNode {
   strictReadOnly?: boolean;
   onFailure?: 'fail' | 'review_failed' | 'continue';
   maxRounds?: number;
+  conditionField?: 'last_verdict' | 'test_exit_code' | 'has_changed_files' | 'prev_output_contains';
+  conditionValue?: string;
+  joinStrategy?: 'all_settled' | 'all_success' | 'first_success';
+  maxConcurrency?: number;
 }
 
 export interface WorkflowGraphEdge {
